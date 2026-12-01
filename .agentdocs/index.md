@@ -19,8 +19,8 @@
 - 拼音使用 pinyin4j（TinyPinyin 不在 Maven Central，已弃用该方案）。
 - UI 统一使用玻璃组件：容器用 `GlassPanel`，可聚焦元素用 `GlassSurface`，样式只从 `GlassStyles` 预设取（`ui/glass/`）；页面根节点必须包在 `GlassBackdrop` 内，否则玻璃没有模糊背景。不要在页面里自行写半透明背景或 RenderEffect。
 - Android TV 应用窗口上限为 1920×1080（框架 `maxUiWidth`），4K 电视上 UI 仍是 960×540dp；布局按此基准，不为 4K 单独适配。
-- 仓库为 `github.com/NZESupB/Music2KTV`（public），CI 见 `.github/workflows/android-build.yml`，push/PR 到 `main` 触发。
-- 发布：tag 为 `v` + versionName；Release 附件取合入 main 后 push 触发的 CI 签名 APK（PR 构建检出的是合并预览提交，不作发布物）。
+- 仓库为 `github.com/NZESupB/Music2KTV`（public），CI 见 `.github/workflows/android-build.yml`，push/PR 到 `main` 以及推送 `v*` tag 时触发。
+- 发布：tag 为 `v` + versionName；推送 `v*` tag 时 CI 会在签名校验通过后自动创建/更新 GitHub Release 并上传 `Music2KTV-<tag>.apk`（PR 构建与普通 `main` push 仅上传 Actions Artifact，不发布 Release）。
 - release 签名只在检测到 `ANDROID_KEYSTORE_PATH` 环境变量时才生效（见 `app/build.gradle.kts`）；无该变量时 release 构建为未签名但不报错，本地开发不必准备 keystore。
 - 签名四要素存于 GitHub Secrets：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。keystore 为 PKCS12 格式，其 key 密码与 store 密码在 PKCS12 下强制相同，两项 Secret 取值一致属预期行为，不是配置错误。
 - 本地 keystore 位于 `~/.android-keys/music2ktv-release.jks`（仓库外）。**该文件丢失将无法对已安装应用做覆盖升级，必须异地备份**；Secrets 只可写不可读回。
