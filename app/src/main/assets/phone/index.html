@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="theme-color" content="#100d23">
+  <meta name="color-scheme" content="dark">
+  <title>Music2KTV · 手机点歌</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header><div><span class="eyebrow">今晚，一起唱</span><h1>Music2KTV<span>手机点歌</span></h1></div><span id="connection" role="status">连接中</span></header>
+    <div id="pairing-error" class="notice" role="alert" hidden>请扫描电视「手机点歌」页的二维码进行配对。</div>
+    <section class="now glass" aria-label="正在演唱">
+      <span class="eyebrow">正在演唱</span><h2 id="now-title">还未开始</h2><p id="now-artist">在下方寻找今晚想唱的歌</p>
+      <div class="progress"><span id="time">00:00 / 00:00</span><span id="mode">原唱</span></div>
+      <div class="controls"><button data-control="pause" id="pause">播放 / 暂停</button><button data-control="next">下一首</button><button data-control="vocal">切换人声</button></div>
+    </section>
+    <label class="nickname">点歌昵称<input id="nickname" maxlength="24" placeholder="你的昵称" autocomplete="nickname" enterkeyhint="done"></label>
+    <nav aria-label="手机功能" class="glass"><button data-tab="songs" aria-selected="true">点歌</button><button data-tab="queue" aria-selected="false">已点 <span id="queue-count">0</span></button><button data-tab="tools" aria-selected="false">控制</button><button data-tab="sources" aria-selected="false">数据源</button><button data-tab="templates" aria-selected="false">模板</button></nav>
+    <main>
+      <section id="songs" aria-label="搜索点歌">
+        <label class="search"><span>⌕</span><input id="query" type="search" placeholder="歌名 / 歌手 / 拼音首字母" maxlength="100" enterkeyhint="search" autocomplete="off"></label>
+        <div class="section-head"><h2>想唱就点</h2><span id="search-count"></span></div>
+        <div id="song-list" class="list"></div><button id="more" class="wide" hidden>加载更多</button>
+      </section>
+      <section id="queue" aria-label="已点歌曲" hidden><div class="section-head"><h2>今晚的歌单</h2><button id="queue-refresh">刷新</button></div><div id="queue-list" class="list"></div></section>
+      <section id="tools" aria-label="播放控制" hidden>
+        <h2>演唱控制</h2><div class="glass tool-card"><div class="controls"><button data-control="play">开始播放</button><button data-control="restart">从头重唱</button><button data-control="seek" data-delta="-5000">快退 5 秒</button><button data-control="seek" data-delta="5000">快进 5 秒</button></div></div>
+        <h2>歌词纠偏</h2><div class="glass tool-card"><p id="offset">偏移 0ms · 正值提前</p><div class="controls"><button data-control="offset" data-delta="-100">−100ms</button><button data-control="offset" data-delta="100">+100ms</button><button data-control="lyrics-next">换一个歌词</button><button data-control="lyrics-refresh">重新查找</button></div></div>
+      </section>
+      <section id="sources" aria-label="数据源设置" hidden>
+        <div class="section-head"><h2>数据源</h2><button id="sources-refresh">刷新</button></div><div id="source-list" class="list"></div>
+        <form id="source-form" class="glass tool-card"><h2>添加数据源</h2>
+          <label>名称<input name="name" required maxlength="80" placeholder="例如：家里的 NAS"></label>
+          <label>类型<select name="type" id="source-type"><option value="webdav">WebDAV 网盘</option><option value="smb">SMB 局域网共享</option><option value="local">电视本地 / U 盘</option></select></label>
+          <label data-types="webdav">目录 URL<input name="url" type="url" placeholder="https://nas.example/dav/音乐/" autocapitalize="none" spellcheck="false"></label>
+          <label data-types="smb">主机<input name="host" placeholder="192.168.1.10" autocapitalize="none" spellcheck="false"></label>
+          <div class="fields" data-types="smb"><label>端口<input name="port" type="number" min="1" max="65535" value="445" inputmode="numeric"></label><label>共享名称<input name="share" placeholder="Music" autocapitalize="none"></label></div>
+          <label data-types="smb local">子目录 / 本地路径<input name="path" list="volumes" placeholder="SMB 可留空；本地请选择存储路径" autocapitalize="none" spellcheck="false"><datalist id="volumes"></datalist></label>
+          <label data-types="webdav smb">用户名<input name="username" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+          <label data-types="webdav smb">密码<input name="password" type="password" autocomplete="new-password"></label>
+          <label data-types="smb">域（可选）<input name="domain" autocapitalize="none"></label>
+          <p id="volume-help" hidden>先在电视上授予存储访问权限，再从路径建议中选择。可追加要扫描的子目录。</p>
+          <button type="submit" class="primary wide">测试连接并添加</button><p id="source-result" role="status"></p>
+        </form>
+      </section>
+      <section id="templates" aria-label="模板交换" hidden>
+        <h2>演唱模板</h2><div class="glass tool-card"><label>选择模板<select id="template-select"></select></label><div class="controls"><button id="template-use">应用到电视</button><button id="template-export">导出 JSON</button></div></div>
+        <div class="glass tool-card"><h2>导入 / 编辑 JSON</h2><label>选择模板文件<input id="template-file" type="file" accept="application/json,.json"></label><label>模板正文<textarea id="template-json" rows="14" spellcheck="false" autocapitalize="none"></textarea></label><button id="template-import" class="primary wide">导入为新模板并应用</button><p>导入会创建副本；内置模板可在电视模板编辑器中恢复。</p></div>
+      </section>
+    </main>
+    <footer>和电视同一个局域网，就能把喜欢的歌送上大屏。</footer>
+  </div>
+  <div id="toast" class="toast glass" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

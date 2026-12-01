@@ -1,6 +1,9 @@
 package com.music2ktv.engine.lyrics
 
+import kotlinx.serialization.Serializable
+
 /** 单个逐字片段；时间单位毫秒。 */
+@Serializable
 data class LyricWord(
     val startMs: Long,
     val endMs: Long,
@@ -8,6 +11,7 @@ data class LyricWord(
 )
 
 /** 一行歌词。[words] 为空表示只有行级时间。 */
+@Serializable
 data class LyricLine(
     val startMs: Long,
     val endMs: Long,
@@ -17,6 +21,7 @@ data class LyricLine(
 )
 
 /** 解析后的歌词。[synced] 为 false 时是无时间轴的纯文本，只能静态滚动显示。 */
+@Serializable
 data class Lyrics(
     val lines: List<LyricLine>,
     val synced: Boolean,
