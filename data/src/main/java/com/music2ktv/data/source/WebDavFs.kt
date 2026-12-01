@@ -1,0 +1,397 @@
+package com.music2ktv.data.source
+
+import com.music2ktv.engine.io.RandomAccessSource
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.SAXException
+import org.xml.sax.helpers.DefaultHandler
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
+import java.io.StringReader
+import java.net.UnknownHostException
+import java.text.ParseException
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import javax.net.ssl.SSLException
+import javax.xml.parsers.ParserConfigurationException
+import javax.xml.parsers.SAXParserFactory
+
+/**
+ * WebDAV 文件系统：PROPFIND（Depth: 1）逐级列目录，GET + Range 随机读。
+ *
+ * [config] 的 baseUrl 视为目录；传入 [client] 时复用其连接池，不在 [close] 中关闭它。
+ */
+class WebDavFs(
+    private val config: SourceConfig.WebDav,
+    client: OkHttpClient? = null,
+) : SourceFs {
+    private val ownsClient = client == null
+    private val baseUrl: HttpUrl = parseBaseUrl(config.baseUrl)
+    private val client: OkHttpClient =
+        (client ?: OkHttpClient()).let { base ->
+            val username = config.username
+            if (username.isNullOrEmpty()) {
+                base
+            } else {
+                val auth = WebDavAuthenticator(username, config.password.orEmpty())
+                base
+                    .newBuilder()
+                    .authenticator(auth)
+                    .addInterceptor(auth)
+                    .build()
+            }
+        }
+
+    override fun list(path: String): List<FsEntry> {
+        val dir = checkedPath(path)
+        val request =
+            Request
+                .Builder()
+                .url(resolve(dir, directory = true))
+                .header("Depth", "1")
+                .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_TYPE))
+                .build()
+        return execute(request).use { response ->
+            when (response.code) {
+                207 -> {
+                    val body = response.body.string()
+                    parseMultistatus(body, baseUrl, dir)
+                }
+
+                200 -> throw IOException("服务器未返回 WebDAV 目录列表（200），请检查地址是否为 WebDAV 目录")
+
+                else -> throw httpError(response.code, dir, directory = true)
+            }
+        }
+    }
+
+    override fun openRandomAccess(
+        path: String,
+        size: Long,
+    ): RandomAccessSource = RangeSource(resolve(checkedPath(path), directory = false), checkedPath(path), size)
+
+    override fun close() {
+        if (!ownsClient) return
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
+
+    private fun resolve(
+        path: String,
+        directory: Boolean,
+    ): HttpUrl {
+        val builder = baseUrl.newBuilder()
+        // addPathSegment 负责逐段百分号编码（中文、空格、#、? 等）
+        if (path.isNotEmpty()) path.split('/').forEach(builder::addPathSegment)
+        if (directory && path.isNotEmpty()) builder.addPathSegment("")
+        return builder.build()
+    }
+
+    private fun execute(request: Request): Response =
+        try {
+            client.newCall(request).execute()
+        } catch (e: UnknownHostException) {
+            throw IOException("无法解析 WebDAV 服务器地址 ${baseUrl.host}", e)
+        } catch (e: SSLException) {
+            throw IOException("WebDAV 服务器 SSL 连接失败（证书无效？）：${baseUrl.host}", e)
+        } catch (e: InterruptedIOException) {
+            throw IOException("连接 WebDAV 服务器超时 ${baseUrl.host}:${baseUrl.port}", e)
+        } catch (e: IOException) {
+            throw IOException("无法连接 WebDAV 服务器 ${baseUrl.host}:${baseUrl.port}", e)
+        }
+
+    private inner class RangeSource(
+        private val url: HttpUrl,
+        private val path: String,
+        private val size: Long,
+    ) : RandomAccessSource {
+        override val length: Long get() = size
+
+        override fun read(
+            position: Long,
+            buffer: ByteArray,
+            offset: Int,
+            length: Int,
+        ): Int {
+            require(position >= 0 && length >= 0) { "非法读取范围 position=$position length=$length" }
+            if (length == 0) return 0
+            if (size in 0..position) return -1
+            val request =
+                Request
+                    .Builder()
+                    .url(url)
+                    .header("Range", "bytes=$position-${position + length - 1}")
+                    .build()
+            return execute(request).use { response ->
+                when (response.code) {
+                    206 -> {
+                        val start = contentRangeStart(response.header("Content-Range")) ?: position
+                        if (start > position) throw IOException("WebDAV 服务器返回的数据范围不正确：$path")
+                        readBody(response.body.byteStream(), position - start, buffer, offset, length)
+                    }
+
+                    // 服务器忽略 Range：跳过前 position 字节（正确但慢）
+                    200 -> readBody(response.body.byteStream(), position, buffer, offset, length)
+
+                    416 -> -1
+
+                    else -> throw httpError(response.code, path, directory = false)
+                }
+            }
+        }
+    }
+
+    private companion object {
+        val XML_TYPE = "application/xml; charset=utf-8".toMediaType()
+        val PROPFIND_BODY =
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>
+            """.trimIndent()
+
+        fun parseBaseUrl(raw: String): HttpUrl {
+            val trimmed = raw.trim()
+            val url = (if (trimmed.endsWith("/")) trimmed else "$trimmed/").toHttpUrlOrNull()
+            return url ?: throw IOException("WebDAV 地址无效：$raw")
+        }
+
+        fun checkedPath(path: String): String {
+            val normalized = FsPaths.normalize(path)
+            require(normalized.split('/').none { it == ".." }) { "非法路径：$path" }
+            return normalized
+        }
+
+        fun httpError(
+            code: Int,
+            path: String,
+            directory: Boolean,
+        ): IOException {
+            val what = if (directory) "目录" else "文件"
+            val shown = path.ifEmpty { "/" }
+            return when (code) {
+                401 -> IOException("WebDAV 认证失败（401），请检查用户名和密码")
+                403 -> IOException("WebDAV 无访问权限（403）：$shown")
+                404 -> FileNotFoundException("WebDAV ${what}不存在（404）：$shown")
+                405 -> IOException("服务器不支持该 WebDAV 操作（405），请检查地址是否为 WebDAV 目录")
+                in 500..599 -> IOException("WebDAV 服务器错误（$code）")
+                else -> IOException("WebDAV 请求失败（$code）：$shown")
+            }
+        }
+
+        /** 解析 `bytes a-b/c` 的起点；缺失或格式不符返回 null。 */
+        fun contentRangeStart(header: String?): Long? =
+            header
+                ?.trim()
+                ?.removePrefix("bytes")
+                ?.trim()
+                ?.substringBefore('-')
+                ?.toLongOrNull()
+
+        /** 跳过 [skip] 字节后尽量读满 [length] 字节；跳过阶段即到达末尾或一字节未读到时返回 -1。 */
+        fun readBody(
+            input: InputStream,
+            skip: Long,
+            buffer: ByteArray,
+            offset: Int,
+            length: Int,
+        ): Int {
+            var remaining = skip
+            while (remaining > 0) {
+                val skipped = input.skip(remaining)
+                if (skipped <= 0) {
+                    if (input.read() == -1) return -1
+                    remaining--
+                } else {
+                    remaining -= skipped
+                }
+            }
+            var done = 0
+            while (done < length) {
+                val n = input.read(buffer, offset + done, length - done)
+                if (n == -1) break
+                done += n
+            }
+            return if (done == 0) -1 else done
+        }
+    }
+}
+
+/**
+ * 解析 PROPFIND 207 multistatus，返回 [dir] 的直接子项。
+ *
+ * href 可为绝对 URL 或绝对路径（百分号编码），按 [baseUrl] 计算源内相对路径；
+ * 只采用 status 为 200 的 propstat；跳过请求目录本身。
+ * 子项的 response 状态非 200 或没有任何成功的 propstat 时，以 [FsEntry.accessible] = false 返回。
+ */
+@Throws(IOException::class)
+internal fun parseMultistatus(
+    xml: String,
+    baseUrl: HttpUrl,
+    dir: String,
+): List<FsEntry> {
+    val handler = MultistatusHandler()
+    try {
+        val reader =
+            SAXParserFactory
+                .newInstance()
+                .apply { isNamespaceAware = true }
+                .newSAXParser()
+                .xmlReader
+        // 禁用外部实体防 XXE；load-external-dtd 仅 Xerces（JVM）识别，Android 的 Expat 不支持时忽略
+        reader.setFeature("http://xml.org/sax/features/external-general-entities", false)
+        reader.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        try {
+            reader.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+        } catch (_: SAXException) {
+            // Expat 不识别该特性；其外部实体已由上面两项关闭
+        }
+        reader.setEntityResolver { _, _ -> InputSource(StringReader("")) }
+        reader.contentHandler = handler
+        reader.parse(InputSource(StringReader(xml)))
+    } catch (e: SAXException) {
+        throw IOException("WebDAV 响应解析失败", e)
+    } catch (e: ParserConfigurationException) {
+        throw IOException("WebDAV 响应解析失败", e)
+    }
+    val baseSegments = baseUrl.pathSegments.filter { it.isNotEmpty() }
+    return handler.responses.mapNotNull { r ->
+        val href = r.href?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        // resolve 同时处理绝对 URL 与绝对路径；只比较路径，容忍代理改写主机名
+        val segments = baseUrl.resolve(href)?.pathSegments?.filter { it.isNotEmpty() } ?: return@mapNotNull null
+        if (segments.size <= baseSegments.size || segments.subList(0, baseSegments.size) != baseSegments) return@mapNotNull null
+        val path = segments.drop(baseSegments.size).joinToString("/")
+        if (path == dir || FsPaths.normalize(path.substringBeforeLast('/', "")) != dir) return@mapNotNull null
+        FsEntry(
+            path = path,
+            name = FsPaths.name(path),
+            isDirectory = r.isCollection,
+            size = if (r.isCollection) 0 else r.contentLength ?: -1,
+            modifiedMs = r.lastModified?.let(::parseHttpDate) ?: 0,
+            // 被拒绝的子项（如 403）也要返回，否则扫描器会把其下已有歌曲当作已删除
+            accessible = (r.status == null || r.status == 200) && r.hasProps,
+        )
+    }
+}
+
+/** RFC 1123 日期转毫秒；失败返回 0。SimpleDateFormat 非线程安全，每次新建。 */
+internal fun parseHttpDate(text: String): Long {
+    val format =
+        SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("GMT")
+            isLenient = false
+        }
+    return try {
+        format.parse(text.trim())?.time ?: 0
+    } catch (_: ParseException) {
+        0
+    }
+}
+
+private class MultistatusHandler : DefaultHandler() {
+    class Entry {
+        var href: String? = null
+        var status: Int? = null
+        var hasProps = false
+        var isCollection = false
+        var contentLength: Long? = null
+        var lastModified: String? = null
+    }
+
+    val responses = mutableListOf<Entry>()
+
+    private var current: Entry? = null
+    private var inPropstat = false
+    private var propstatStatus: Int? = null
+    private var propCollection = false
+    private var propLength: Long? = null
+    private var propModified: String? = null
+    private var inResourceType = false
+    private val text = StringBuilder()
+
+    override fun startElement(
+        uri: String?,
+        localName: String,
+        qName: String?,
+        attributes: Attributes?,
+    ) {
+        text.setLength(0)
+        if (uri != DAV) return
+        when (localName) {
+            "response" -> current = Entry()
+
+            "propstat" -> {
+                inPropstat = true
+                propstatStatus = null
+                propCollection = false
+                propLength = null
+                propModified = null
+            }
+
+            "resourcetype" -> inResourceType = true
+
+            "collection" -> if (inResourceType) propCollection = true
+        }
+    }
+
+    override fun characters(
+        ch: CharArray,
+        start: Int,
+        length: Int,
+    ) {
+        text.append(ch, start, length)
+    }
+
+    override fun endElement(
+        uri: String?,
+        localName: String,
+        qName: String?,
+    ) {
+        val entry = current
+        if (uri != DAV || entry == null) return
+        val value = text.toString().trim()
+        when (localName) {
+            "href" -> if (!inPropstat) entry.href = value
+
+            "status" -> if (inPropstat) propstatStatus = parseStatus(value) else entry.status = parseStatus(value)
+
+            "resourcetype" -> inResourceType = false
+
+            "getcontentlength" -> propLength = value.toLongOrNull()
+
+            "getlastmodified" -> propModified = value
+
+            "propstat" -> {
+                inPropstat = false
+                if (propstatStatus == 200) {
+                    entry.hasProps = true
+                    if (propCollection) entry.isCollection = true
+                    propLength?.let { entry.contentLength = it }
+                    propModified?.let { entry.lastModified = it }
+                }
+            }
+
+            "response" -> {
+                responses += entry
+                current = null
+            }
+        }
+        text.setLength(0)
+    }
+
+    /** `HTTP/1.1 200 OK` → 200。 */
+    private fun parseStatus(line: String): Int? = line.split(' ', '\t').getOrNull(1)?.toIntOrNull()
+
+    private companion object {
+        const val DAV = "DAV:"
+    }
+}

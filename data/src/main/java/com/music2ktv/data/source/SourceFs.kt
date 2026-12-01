@@ -1,0 +1,84 @@
+package com.music2ktv.data.source
+
+import com.music2ktv.engine.io.RandomAccessSource
+import java.io.Closeable
+import java.io.IOException
+
+/**
+ * 目录项；[path] 为源内相对路径。
+ *
+ * [accessible] 为 false 表示服务器列出了该项但拒绝访问（如 WebDAV 207 中的 403），
+ * 其类型与属性不可信，调用方不得把它当作普通文件或空目录。
+ */
+data class FsEntry(
+    val path: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val size: Long,
+    val modifiedMs: Long,
+    val accessible: Boolean = true,
+)
+
+/**
+ * 数据源文件系统（本地/U 盘、WebDAV、SMB 统一抽象）。
+ *
+ * 路径约定：源内相对路径，`/` 分隔，无前导与结尾斜杠，根目录为 `""`。
+ * 所有方法为阻塞调用，须在 IO 线程执行；实现须线程安全（扫描与播放可能并发访问）。
+ */
+interface SourceFs : Closeable {
+    /**
+     * 列出目录的直接子项（不含自身、`.`、`..`）；失败抛 [IOException]，消息可直接展示给用户。
+     * 被拒绝访问的子项必须以 [FsEntry.accessible] = false 返回，不得静默丢弃（扫描器据此保留其下已有歌曲）。
+     */
+    @Throws(IOException::class)
+    fun list(path: String): List<FsEntry>
+
+    /** 打开文件随机读，供标签解析；[size] 为列目录时得到的文件大小。读取失败抛 [IOException]。 */
+    fun openRandomAccess(
+        path: String,
+        size: Long,
+    ): RandomAccessSource
+}
+
+/** 数据源连接参数。密码只在内存中以明文存在，落库前经 [com.music2ktv.data.security.CredentialCipher] 加密。 */
+sealed interface SourceConfig {
+    /** 本地存储或 U 盘；[rootPath] 为卷内要扫描的绝对路径。 */
+    data class Local(
+        val rootPath: String,
+    ) : SourceConfig
+
+    /** [baseUrl] 指向要扫描的目录，如 `https://dav.jianguoyun.com/dav/音乐/`。 */
+    data class WebDav(
+        val baseUrl: String,
+        val username: String?,
+        val password: String?,
+    ) : SourceConfig
+
+    /** [path] 为共享内的起始目录（相对路径，可为空）。 */
+    data class Smb(
+        val host: String,
+        val port: Int = 445,
+        val share: String,
+        val path: String = "",
+        val username: String?,
+        val password: String?,
+        val domain: String?,
+    ) : SourceConfig
+}
+
+object FsPaths {
+    fun child(
+        parent: String,
+        name: String,
+    ): String = if (parent.isEmpty()) name else "$parent/$name"
+
+    fun name(path: String): String = path.substringAfterLast('/')
+
+    /** 规范化：统一分隔符、去掉首尾斜杠与空段。 */
+    fun normalize(path: String): String =
+        path
+            .replace('\\', '/')
+            .split('/')
+            .filter { it.isNotEmpty() && it != "." }
+            .joinToString("/")
+}

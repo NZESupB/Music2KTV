@@ -1,6 +1,7 @@
 package com.music2ktv.engine.lyrics
 
 import com.music2ktv.engine.text.Pinyin
+import kotlinx.serialization.Serializable
 import java.text.Normalizer
 import kotlin.math.abs
 
@@ -11,6 +12,7 @@ data class SongQuery(
 )
 
 /** 在线歌词搜索候选。[id] 为各 Provider 内部 id。 */
+@Serializable
 data class LyricCandidate(
     val provider: String,
     val id: String,

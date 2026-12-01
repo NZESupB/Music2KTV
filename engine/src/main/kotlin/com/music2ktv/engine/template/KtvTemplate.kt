@@ -56,6 +56,12 @@ enum class SpectrumStyle {
 }
 
 @Serializable
+enum class LyricFont { SANS, SERIF, MONOSPACE }
+
+@Serializable
+enum class SongInfoPosition { TOP, BOTTOM, HIDDEN }
+
+@Serializable
 data class BackgroundSpec(
     val type: BackgroundType = BackgroundType.BLURRED_COVER,
     /** 渐变/纯色使用的颜色（#RRGGBB 或 #AARRGGBB），纯色取第一个。 */
@@ -71,6 +77,7 @@ data class BackgroundSpec(
 data class LyricStyle(
     val layout: LyricLayout = LyricLayout.CLASSIC_TWO_LINE,
     val fontSizeSp: Int = 64,
+    val font: LyricFont = LyricFont.SANS,
     /** 已唱部分渐变色，至少一个。 */
     val sungColors: List<String> = listOf("#3FE0FF", "#FF4FD8"),
     val unsungColor: String = "#FFFFFF",
@@ -90,6 +97,7 @@ data class KtvTemplate(
     val background: BackgroundSpec = BackgroundSpec(),
     val lyric: LyricStyle = LyricStyle(),
     val spectrum: SpectrumStyle = SpectrumStyle.NONE,
+    val songInfoPosition: SongInfoPosition = SongInfoPosition.TOP,
     val showNextSong: Boolean = true,
     val showQrCode: Boolean = true,
 ) {
@@ -123,11 +131,12 @@ object TemplateCodec {
     }
 
     fun validate(t: KtvTemplate) {
-        require(t.id.isNotBlank()) { "模板 id 不能为空" }
-        require(t.name.isNotBlank()) { "模板名称不能为空" }
-        require(t.version <= KtvTemplate.CURRENT_VERSION) { "模板版本 ${t.version} 高于当前支持的 ${KtvTemplate.CURRENT_VERSION}" }
+        require(t.id.isNotBlank() && t.id.length <= 128) { "模板 id 需为 1..128 个字符" }
+        require(t.name.isNotBlank() && t.name.length <= 80) { "模板名称需为 1..80 个字符" }
+        require(t.version in 1..KtvTemplate.CURRENT_VERSION) { "不支持的模板版本：${t.version}" }
+        require(t.background.colors.size in 1..8) { "背景颜色需为 1..8 个" }
+        require(t.lyric.sungColors.size in 1..8) { "已唱颜色需为 1..8 个" }
         require(t.lyric.fontSizeSp in 24..160) { "字号需在 24..160 之间：${t.lyric.fontSizeSp}" }
-        require(t.lyric.sungColors.isNotEmpty()) { "已唱颜色至少需要一个" }
         val colors = t.background.colors + t.lyric.sungColors + t.lyric.unsungColor + t.lyric.strokeColor
         colors.forEach { require(colorPattern.matches(it)) { "颜色格式应为 #RRGGBB 或 #AARRGGBB：$it" } }
         if (t.background.type == BackgroundType.IMAGE) require(!t.background.imageUri.isNullOrBlank()) { "图片背景需要 imageUri" }

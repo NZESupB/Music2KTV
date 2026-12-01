@@ -3,8 +3,8 @@
 ## 模块
 | 模块 | 类型 | 职责 |
 |---|---|---|
-| `:engine` | Kotlin/JVM | 标签解析（`tags`）、歌词解析/匹配/染色进度（`lyrics`）、消人声与频谱 DSP（`dsp`）、拼音（`text`）、KTV 模板模型与 JSON（`template`）、随机读抽象（`io`） |
-| `:data` | Android library，api 依赖 engine | 数据源（Local/USB、WebDAV、SMB）、Room、WorkManager 扫描、Media3 播放服务与 AudioProcessor、歌词 Provider、局域网 HTTP 服务（Phase 2+ 实现） |
+| `:engine` | Kotlin/JVM | 玻璃背景模糊与颗粒（`image.ImageFilters`）、标签解析（`tags`）、歌词解析/匹配/染色进度（`lyrics`）、消人声与频谱 DSP（`dsp`）、拼音（`text`）、KTV 模板模型与 JSON（`template`）、随机读抽象（`io`） |
+| `:data` | Android library，api 依赖 engine | Local/USB、WebDAV、SMB；Room/进程内增量扫描；Media3 播放/频谱、歌词与模板仓库、局域网 HTTP/前台服务、录音返听与存储监听 |
 | `:app` | Android application | Compose for TV UI、导航、手写 AppContainer DI |
 
 包名根：`com.music2ktv`；engine 为 `com.music2ktv.engine.*`。
@@ -13,7 +13,7 @@
 - Gradle 8.14（wrapper）、AGP 8.13.2、Kotlin 2.3.20、KSP 2.3.13、JDK 17。
 - minSdk 24 / targetSdk 35 / compileSdk 36；ABI 仅 `armeabi-v7a`、`arm64-v8a`。
 - 版本集中在 `gradle/libs.versions.toml`。androidx 版本被 compileSdk 36 + AGP 8.13 限制（见 index 记忆）。
-- 质量门禁：`./gradlew ktlintCheck lint testDebugUnitTest :engine:test assembleDebug`。
+- 质量门禁：先单独执行 `./gradlew ktlintFormat`，再执行 `./gradlew ktlintCheck lint testDebugUnitTest :engine:test assembleDebug`；交付 Release 另执行 `assembleRelease` 并验证压缩后运行。
 
 ## engine 关键 API
 - `io.RandomAccessSource`：`length` + `read(position, buf, off, len)`；`CachedSource` 按 64KB 块缓存，远程源的零散小读会合并。
@@ -28,9 +28,16 @@
 - `dsp.SpectrumAnalyzer`：汉宁窗 FFT，60–16kHz 对数 32 段，dB 归一化 0..1，快升慢降。
 - `template.KtvTemplate` + `TemplateCodec`（kotlinx.serialization，`ignoreUnknownKeys`，带校验与可读错误）+ `BuiltinTemplates`（经典 KTV / 滚动歌词 / 霓虹频谱）。
 
-## 子系统设计（待实施部分以计划为准）
-- 数据源：统一 `SourceFs`（list / openDataSource / RandomAccessSource）。WebDAV 用 OkHttp 自写 PROPFIND（逐级 Depth:1）；SMB 用 smbj；本地/U 盘用 StorageManager + 文件路径（不依赖 SAF）。凭据用 Keystore AES-GCM。
-- 播放：Media3 `MediaSessionService` + ExoPlayer；AudioProcessor 链 VocalCut → Tee(SpectrumAnalyzer)。ffmpeg 解码扩展需与 media3 版本对齐（jellyfin 1.9.0+1 对应 media3 1.9.x，Phase 3 决定是否下调 media3）。
-- 歌词 Provider 链：内嵌 SYLT/带时间 USLT → 网易云(yrc/lrc/tlyric) → QQ(lrc) → LRCLIB → 内嵌纯文本；结果与偏移按歌曲缓存于 Room。非官方接口失败只记日志并降级到下一来源。
-- 局域网：NanoHTTPD + assets 网页 + 随机 token；所有点歌/切歌写同一 QueueRepo。
-- 麦克风：HDMI/ARC 不回传话筒信号；仅 USB/蓝牙输入可采集，返听为默认关闭的实验功能。
+## 子系统设计
+- 数据源：`SourceFs` 统一提供 `list / openRandomAccess`；`list` 不得静默丢弃被拒绝访问的子项，须以 `FsEntry.accessible = false` 返回，扫描器把该位置计入 `failedDirs` 并保留其本身及其下歌曲（WebDAV 207 中子项 response 状态非 200 或没有成功的 propstat 即按此处理）；生产调用通过 `SourceRepository.openFs(config)`（实例方法）创建并负责关闭。WebDAV 使用 OkHttp 5.3.2（受 compileSdk 36 限制），逐级 Depth:1 PROPFIND、Range 随机读、Basic/Digest；SMB 用 smbj 0.15.0，显式仅启用 NTLM（用户名/密码/可选域），连接断开时重连一次。本地/U 盘由应用专属目录反推卷根路径，不依赖 SAF，跳过卷根 Android/；凭据用 Keystore AES-GCM。
+- 本地权限：Android 7–10 请求 READ_EXTERNAL_STORAGE，11+ 请求 MANAGE_EXTERNAL_STORAGE。`StorageVolumes.hasAccess` 由 UI 与文件系统入口共用；未授权时不提供存储卷，重新扫描前若权限已撤销则明确失败并保留曲库。应用定位为侧载 TV 应用；网络安全配置允许用户配置的 HTTP WebDAV。
+- 曲库与队列：Room 2.8.5 + KSP，schema 在 `data/schemas/`。按路径/大小/修改时间增量读取标签；子目录或单文件失败时保留已有歌曲，根目录失败终止。`Library.search` 统一文字/拼音首字母搜索，支持歌手、数据源和直接父目录筛选；歌手/目录组从数据库生成，TV 每页 100 首。队列追加/置顶使用 DAO 事务。
+- 扫描调度：`ScanManager` 在进程内运行，每个数据源至多一个任务，StateFlow 提供进度，结束状态写回数据源。替代原计划的 ScanWorker，当前不保证进程退出后继续扫描；需周期性后台扫描时再引入 WorkManager。
+- 播放：Media3 1.9.0 + Jellyfin FFmpeg 1.9.0+1（GPLv3）；单个主线程 ExoPlayer，`PlaybackService` 注册 MediaSession，在 onStartCommand 立即进入前台，防止快速暂停触发前台服务超时。`SourceDataSource` 用 ktv://song/{id} 解析源并随机读。`KaraokeAudioProcessor` 同时处理消人声与频谱。Room 是队列真源：start 读取最新 Room 快照，结束/next 删除当前项并推进，当前项移除时清空 MediaItem，重排不打断当前歌曲。
+- 歌词：`LyricsRepository` 链为内嵌 SYLT/同步 USLT → 启用并排序的网易云(yrc/lrc/tlyric)/QQ/LRCLIB → 内嵌纯文本。完整 `LyricDocument`（逐字/翻译/候选）与偏移以 Room 缓存，24h 指纹缓存；逐曲偏移 ±30s，正值提前。Room v2 非破坏迁移新增 lyrics_cache/template，v1→v2 已在模拟器保留数据实测。
+- 模板与图片：`TemplateRepository` 将 Room 覆盖层叠加内置模板，导入生成 UUID 副本并应用。`KtvScene` 共用于演唱/编辑器，绘制阶段插值时间与染色，缓存文本测量；描边复用 Paragraph 画笔，后续未唱/已唱两层必须显式指定 drawStyle=Fill，避免继承 Stroke 形成空心字。`ArtworkRepository` 按需读取封面或 HTTP(S)/file/content 图片，8MiB 上限；解码/降采样/模糊在后台线程。
+- 局域网：`LanController`/`LanService` 显式开启，端口 8765–8775，Wi-Fi/以太网 IPv4；`LanHttpServer` 基于 NanoHTTPD，`RepositoryLanActions` 接同一 Library/Player/Lyrics/Template/Source 仓库。Token 为内存随机 32 字节，常量时间校验，重置即失效；手机用 fragment 接收后转 sessionStorage 和 Bearer header。6 并发、128KiB JSON、同源检查、30s 动作超时、CSP/no-store；服务不随进程重启恢复。
+- 麦克风：HDMI/ARC 不回传音箱话筒信号。`MicrophoneMonitor` 用 AudioRecord/AudioTrack 采集系统输入，实验返听默认关闭且不持久化；前台页面间保留，Activity.onStop/切换输入/断开停止。48kHz 或蓝牙 SCO 16kHz，10ms 块，API26+ 请求低延迟输出；增益/轻混响用 engine.MonitorDsp，不引入 Oboe/C++，实际延迟待硬件测量。
+- 存储：`StorageMonitor` 监听挂载/移除并刷新卷列表，授权的已有源挂载后重扫；移除取消扫描/报告播放离线，保留曲库与队列。
+- R8：保留 SMB 上 `@Handler` 事件方法、注解及 `ReflectiveHandlerInvocation(SubscriptionContext)` 构造函数，见 app/proguard-rules.pro；后者为注解默认类型的反射入口，缺少时 Debug 正常但 Release 扫描崩溃。仅对可选桌面 JGSS/EL 使用窄范围 dontwarn；不能删除规则后只验证 Debug。
+- 第三方许可：FFmpeg 扩展 GPLv3；pinyin4j 2.5.1 POM 标 BSD，但源码头声明 GPL-2.0-or-later。归属及证据见根目录 THIRD_PARTY_NOTICES.md；自有代码发行许可尚由项目所有者确定。
