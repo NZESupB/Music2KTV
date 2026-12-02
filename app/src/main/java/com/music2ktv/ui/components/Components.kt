@@ -27,6 +27,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -35,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.ToastMessage
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
@@ -44,11 +46,12 @@ import com.music2ktv.ui.theme.Palette
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
-/** 返回一个 FocusRequester，并在 [key] 变化时（含首次组合）请求焦点；目标元素须始终在组合中。 */
+/** 返回一个 FocusRequester，并在非触屏模式下于 [key] 变化时（含首次组合）请求焦点；目标元素须始终在组合中。 */
 @Composable
 fun rememberFocusOn(key: Any): FocusRequester {
     val requester = remember { FocusRequester() }
-    LaunchedEffect(key) { requester.requestFocus() }
+    val isTouch = LocalIsTouch.current
+    LaunchedEffect(key, isTouch) { if (!isTouch) requester.requestFocus() }
     return requester
 }
 
@@ -60,8 +63,18 @@ fun CapsuleButton(
     modifier: Modifier = Modifier,
     selected: Boolean = false,
 ) {
-    GlassSurface(onClick = onClick, modifier = modifier.height(32.dp), style = GlassStyles.Capsule, selected = selected) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.align(Alignment.Center).padding(horizontal = 14.dp))
+    val isTouch = LocalIsTouch.current
+    GlassSurface(
+        onClick = onClick,
+        modifier = modifier.height(if (isTouch) 44.dp else 32.dp),
+        style = GlassStyles.Capsule,
+        selected = selected,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = if (isTouch) 18.dp else 14.dp),
+        )
     }
 }
 
@@ -116,6 +129,9 @@ fun GlassTextField(
     password: Boolean = false,
     keyboardType: KeyboardType = KeyboardType.Text,
 ) {
+    val isTouch = LocalIsTouch.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val fieldHeight = if (isTouch) 44.dp else 40.dp
     var editing by remember { mutableStateOf(false) }
     // 0 = 尚未编辑过；每次退出编辑递增，用于把焦点还给按钮
     var exitCount by remember { mutableIntStateOf(0) }
@@ -130,8 +146,9 @@ fun GlassTextField(
     LaunchedEffect(editing, exitCount) {
         if (editing) {
             fieldFocus.requestFocus()
+            if (isTouch) keyboardController?.show()
         } else if (exitCount > 0) {
-            surfaceFocus.requestFocus()
+            if (isTouch) keyboardController?.hide() else surfaceFocus.requestFocus()
         }
     }
 
@@ -140,7 +157,7 @@ fun GlassTextField(
     val rowModifier = Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = 12.dp)
 
     if (!editing) {
-        GlassSurface(onClick = { editing = true }, modifier = modifier.height(40.dp).focusRequester(surfaceFocus)) {
+        GlassSurface(onClick = { editing = true }, modifier = modifier.height(fieldHeight).focusRequester(surfaceFocus)) {
             Row(rowModifier, verticalAlignment = Alignment.CenterVertically) {
                 Label()
                 val shown = if (password) "•".repeat(value.length) else value
@@ -157,7 +174,7 @@ fun GlassTextField(
     var hadFocus by remember { mutableStateOf(false) }
     Row(
         modifier
-            .height(40.dp)
+            .height(fieldHeight)
             .glass(GlassStyles.Card, focused = true)
             .background(Brush.horizontalGradient(listOf(Palette.Magenta.copy(alpha = 0.22f), Palette.Cyan.copy(alpha = 0.08f))))
             .then(rowModifier),

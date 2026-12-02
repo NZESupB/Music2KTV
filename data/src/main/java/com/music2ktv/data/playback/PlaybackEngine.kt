@@ -133,7 +133,12 @@ class PlaybackEngine(
 
     fun seekBy(deltaMs: Long) {
         val p = instance ?: return
-        p.seekTo((p.currentPosition + deltaMs).coerceIn(0, _state.value.durationMs.coerceAtLeast(0)))
+        seekTo(p.currentPosition + deltaMs)
+    }
+
+    fun seekTo(positionMs: Long) {
+        val p = instance ?: return
+        p.seekTo(positionMs.coerceIn(0, _state.value.durationMs.coerceAtLeast(0)))
     }
 
     fun restart() {

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -42,6 +43,7 @@ import com.music2ktv.engine.template.LyricFont
 import com.music2ktv.engine.template.LyricLayout
 import com.music2ktv.engine.template.SongInfoPosition
 import com.music2ktv.engine.template.SpectrumStyle
+import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.GlassTextField
@@ -70,6 +72,7 @@ fun TemplateEditorScreen(
     val settings by vm.settings.collectAsStateWithLifecycle()
     var draft by remember(selected) { mutableStateOf(selected) }
     var confirmation by remember { mutableStateOf<TemplateAction?>(null) }
+    val isTouch = LocalIsTouch.current
     val dirty = draft != selected
     LaunchedEffect(dirty) { onDirtyChange(dirty) }
     val first = rememberFocusOn(focusToken)
@@ -93,7 +96,10 @@ fun TemplateEditorScreen(
             )
         }
         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Column(Modifier.width(230.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                Modifier.width(if (isTouch) 244.dp else 230.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 GlassTextField(draft.name, { draft = draft.copy(name = it.take(80)) }, "名称")
                 PropertyRow("背景", backgroundName(draft.background.type)) { d ->
                     draft =
@@ -208,7 +214,10 @@ fun TemplateEditorScreen(
                 PropertyRow("下一首", onOff(draft.showNextSong)) { draft = draft.copy(showNextSong = !draft.showNextSong) }
                 PropertyRow("二维码", onOff(draft.showQrCode)) { draft = draft.copy(showQrCode = !draft.showQrCode) }
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                Modifier.weight(1f).let { if (isTouch) it.verticalScroll(rememberScrollState()) else it },
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clipToBounds()) {
                     val scale = maxWidth / 960.dp
                     val density = LocalDensity.current
@@ -244,7 +253,14 @@ fun TemplateEditorScreen(
                         }
                     }
                 }
-                Text(art.error ?: "↑↓选属性 · ←→改值 · OK 切换；JSON 可在手机端精确编辑颜色。", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    art.error ?: if (isTouch) {
+                        "点 − / + 调整属性；JSON 可在手机端精确编辑颜色。"
+                    } else {
+                        "↑↓选属性 · ←→改值 · OK 切换；JSON 可在手机端精确编辑颜色。"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CapsuleButton("保存", { vm.saveTemplate(draft) })
                     CapsuleButton("复制", { vm.copyTemplate(draft) })
@@ -253,7 +269,7 @@ fun TemplateEditorScreen(
                 confirmation?.let { action ->
                     Dialog(onDismissRequest = {
                         confirmation = null
-                        first.requestFocus()
+                        if (!isTouch) first.requestFocus()
                     }) {
                         val cancel = rememberFocusOn(action)
                         GlassPanel(style = GlassStyles.Sheet) {
@@ -271,10 +287,10 @@ fun TemplateEditorScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     CapsuleButton("取消", {
                                         confirmation = null
-                                        first.requestFocus()
+                                        if (!isTouch) first.requestFocus()
                                     }, Modifier.focusRequester(cancel))
                                     CapsuleButton("确认", {
-                                        first.requestFocus()
+                                        if (!isTouch) first.requestFocus()
                                         confirmation = null
                                         if (action == TemplateAction.SWITCH) {
                                             vm.cycleTemplate()
@@ -299,6 +315,23 @@ private fun PropertyRow(
     value: String,
     change: (Int) -> Unit,
 ) {
+    if (LocalIsTouch.current) {
+        GlassPanel(Modifier.fillMaxWidth().heightIn(min = 52.dp), style = GlassStyles.Card) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    Text(value, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                }
+                CapsuleButton("−", { change(-1) })
+                CapsuleButton("+", { change(1) })
+            }
+        }
+        return
+    }
     GlassSurface(
         onClick = { change(1) },
         modifier =

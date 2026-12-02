@@ -164,10 +164,12 @@ class MainViewModel(
     private val _addState = MutableStateFlow<AddSourceState>(AddSourceState.Idle)
     val addState: StateFlow<AddSourceState> = _addState.asStateFlow()
 
-    fun typeKey(key: Char) {
+    fun setQuery(text: String) {
         _browse.value = _browse.value.copy(page = 0)
-        if (_query.value.length < MAX_QUERY) _query.value += key
+        _query.value = normalizeQuery(text)
     }
+
+    fun typeKey(key: Char) = setQuery(_query.value + key)
 
     fun deleteKey() {
         _browse.value = _browse.value.copy(page = 0)
@@ -244,6 +246,35 @@ class MainViewModel(
     companion object {
         const val PAGE_SIZE = 100
         const val MAX_QUERY = 8
+
+        internal data class NormalizedQueryState(
+            val text: String,
+            val selectionStart: Int,
+            val selectionEnd: Int,
+        )
+
+        internal fun normalizeQuery(raw: String): String =
+            raw
+                .uppercase()
+                .filter { it in 'A'..'Z' || it in '0'..'9' || it == ' ' }
+                .take(MAX_QUERY)
+
+        /** 规范化输入文本并把原始光标选区（锚点/焦点）映射到新文本偏移，共用同一过滤规则。 */
+        internal fun normalizeQueryWithSelection(
+            raw: String,
+            selectionStart: Int,
+            selectionEnd: Int,
+        ): NormalizedQueryState {
+            val normalized = normalizeQuery(raw)
+            val mapOffset: (Int) -> Int = { offset ->
+                normalizeQuery(raw.take(offset.coerceIn(0, raw.length))).length.coerceAtMost(normalized.length)
+            }
+            return NormalizedQueryState(
+                text = normalized,
+                selectionStart = mapOffset(selectionStart),
+                selectionEnd = mapOffset(selectionEnd),
+            )
+        }
 
         val Factory =
             viewModelFactory {

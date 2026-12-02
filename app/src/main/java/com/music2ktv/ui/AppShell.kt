@@ -7,13 +7,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -100,10 +106,18 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
         return
     }
 
+    val isTouch = LocalIsTouch.current
+    val rootPadding =
+        if (isTouch) {
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(12.dp)
+        } else {
+            Modifier.padding(horizontal = 48.dp, vertical = 27.dp)
+        }
+
     GlassBackdrop(source = AppBackdrop, modifier = Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 27.dp)) {
+        Row(Modifier.fillMaxSize().then(rootPadding)) {
             NavRail(current = screen, queueSize = queue.size, onSelect = navigate)
-            Spacer(Modifier.width(20.dp))
+            Spacer(Modifier.width(if (isTouch) 12.dp else 20.dp))
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 when (screen) {
                     AppScreen.HOME -> HomeScreen(vm, focusToken, onNavigate = navigate)
@@ -161,8 +175,13 @@ private fun NavRail(
     queueSize: Int,
     onSelect: (AppScreen) -> Unit,
 ) {
-    GlassPanel(Modifier.width(132.dp).fillMaxHeight()) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val isTouch = LocalIsTouch.current
+    val columnModifier =
+        Modifier
+            .padding(if (isTouch) 8.dp else 10.dp)
+            .let { if (isTouch) it.verticalScroll(rememberScrollState()) else it }
+    GlassPanel(Modifier.width(if (isTouch) 96.dp else 132.dp).fillMaxHeight()) {
+        Column(columnModifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Music2KTV", style = MaterialTheme.typography.titleMedium, maxLines = 1, modifier = Modifier.padding(6.dp))
             Spacer(Modifier.height(4.dp))
             AppScreen.entries.forEach { item ->
@@ -172,7 +191,7 @@ private fun NavRail(
                     modifier =
                         Modifier
                             .fillMaxWidth()
-                            .height(36.dp)
+                            .height(if (isTouch) 44.dp else 36.dp)
                             // 侧栏首尾不向上/下越界，避免焦点按几何就近跳进内容区
                             .focusProperties {
                                 if (item == AppScreen.entries.first()) up = FocusRequester.Cancel
@@ -195,7 +214,8 @@ private fun NavRail(
                     Text(
                         label,
                         style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.align(Alignment.CenterStart).padding(start = 16.dp),
+                        maxLines = 1,
+                        modifier = Modifier.align(Alignment.CenterStart).padding(start = if (isTouch) 12.dp else 16.dp),
                     )
                 }
             }

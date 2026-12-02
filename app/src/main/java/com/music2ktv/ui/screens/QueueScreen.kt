@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.EmptyHint
@@ -39,6 +40,7 @@ fun QueueScreen(
     onPickSongs: () -> Unit,
     onPlay: () -> Unit,
 ) {
+    val isTouch = LocalIsTouch.current
     val primary = rememberFocusOn(focusToken)
     val focusManager = LocalFocusManager.current
     val queue by vm.queue.collectAsStateWithLifecycle()
@@ -50,14 +52,18 @@ fun QueueScreen(
             CapsuleButton("+ 继续点歌", onClick = onPickSongs, modifier = Modifier.focusRequester(primary))
         }
         if (queue.isEmpty()) {
-            EmptyHint("还没有点歌", "到「点歌」页用首字母找歌，按 OK 加入队列", Modifier.fillMaxSize())
+            EmptyHint(
+                "还没有点歌",
+                if (isTouch) "到「点歌」页搜索歌曲并点按加入队列" else "到「点歌」页用首字母找歌，按 OK 加入队列",
+                Modifier.fillMaxSize(),
+            )
         } else {
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
             ) {
                 itemsIndexed(queue, key = { _, item -> item.queueId }) { index, item ->
-                    GlassPanel(Modifier.fillMaxWidth().height(48.dp), style = GlassStyles.Card) {
+                    GlassPanel(Modifier.fillMaxWidth().height(if (isTouch) 56.dp else 48.dp), style = GlassStyles.Card) {
                         Row(
                             Modifier.fillMaxSize().padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -88,13 +94,13 @@ fun QueueScreen(
                             if (index > 0) {
                                 CapsuleButton("置顶", onClick = {
                                     // 首行没有「置顶」：先把焦点移到本行「移除」，随该行一起移到顶部
-                                    focusManager.moveFocus(FocusDirection.Right)
+                                    if (!isTouch) focusManager.moveFocus(FocusDirection.Right)
                                     vm.moveToTop(item)
                                 })
                             }
                             CapsuleButton("移除", onClick = {
                                 // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
-                                if (!focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
+                                if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
                                 vm.removeFromQueue(item)
                             })
                         }

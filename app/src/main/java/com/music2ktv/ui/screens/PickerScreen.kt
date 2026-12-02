@@ -1,6 +1,7 @@
 package com.music2ktv.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,11 +16,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -27,6 +44,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.db.SongRow
 import com.music2ktv.ui.BrowseMode
+import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.Badge
 import com.music2ktv.ui.components.CapsuleButton
@@ -46,6 +64,7 @@ fun PickerScreen(
     vm: MainViewModel,
     focusToken: Int,
 ) {
+    val isTouch = LocalIsTouch.current
     val firstKey = rememberFocusOn(focusToken)
     val query by vm.query.collectAsStateWithLifecycle()
     val results by vm.results.collectAsStateWithLifecycle()
@@ -56,11 +75,15 @@ fun PickerScreen(
     val folders by vm.folders.collectAsStateWithLifecycle()
     val groups = browse.mode != BrowseMode.SEARCH && browse.artist == null && browse.folder == null
     BackHandler(browse.artist != null || browse.folder != null) {
-        firstKey.requestFocus()
+        if (!isTouch) firstKey.requestFocus()
         vm.browseMode(browse.mode)
     }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (isTouch) 8.dp else 12.dp)) {
+        // 触屏搜索框置顶，避免横屏打开输入法时被标题和模式行压缩到可视区域之外
+        if (isTouch && browse.mode == BrowseMode.SEARCH) {
+            TouchSearchField(query, onQueryChange = vm::setQuery, onClear = vm::clearQuery)
+        }
         Row(verticalAlignment = Alignment.Bottom) {
             Text("点歌", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
             Text("已点 ${queue.size} 首", style = MaterialTheme.typography.labelMedium)
@@ -78,8 +101,8 @@ fun PickerScreen(
                 CapsuleButton("返回分类", { vm.browseMode(browse.mode) })
             }
         }
-        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            if (browse.mode == BrowseMode.SEARCH) {
+        Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (browse.mode == BrowseMode.SEARCH && !isTouch) {
                 Column(Modifier.width(236.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     GlassPanel(Modifier.fillMaxWidth().height(40.dp), style = GlassStyles.Panel) {
                         Text(
@@ -106,16 +129,18 @@ fun PickerScreen(
             }
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        when {
-                            browse.artist != null -> "歌手：${browse.artist?.ifEmpty { "未知歌手" }}"
-                            browse.folder != null -> "${browse.folder?.sourceName} / ${browse.folder?.path?.ifEmpty { "根目录" }}"
-                            browse.mode == BrowseMode.ARTIST -> "选择歌手 · ${artists.size} 位"
-                            browse.mode == BrowseMode.FOLDER -> "选择文件夹 · ${folders.size} 个"
-                            else -> "首字母搜索"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    if (!(isTouch && browse.mode == BrowseMode.SEARCH)) {
+                        Text(
+                            when {
+                                browse.artist != null -> "歌手：${browse.artist?.ifEmpty { "未知歌手" }}"
+                                browse.folder != null -> "${browse.folder?.sourceName} / ${browse.folder?.path?.ifEmpty { "根目录" }}"
+                                browse.mode == BrowseMode.ARTIST -> "选择歌手 · ${artists.size} 位"
+                                browse.mode == BrowseMode.FOLDER -> "选择文件夹 · ${folders.size} 个"
+                                else -> "首字母搜索"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                     when {
                         songCount == 0 -> EmptyHint("曲库为空", "先到「数据源」添加并扫描歌曲", Modifier.weight(1f))
                         groups ->
@@ -127,14 +152,14 @@ fun PickerScreen(
                                 if (browse.mode == BrowseMode.ARTIST) {
                                     items(artists, key = { it.name }) { artist ->
                                         BrowseRow(artist.name.ifEmpty { "未知歌手" }, "${artist.count} 首") {
-                                            firstKey.requestFocus()
+                                            if (!isTouch) firstKey.requestFocus()
                                             vm.browseArtist(artist.name)
                                         }
                                     }
                                 } else {
                                     items(folders, key = { "${it.sourceId}/${it.path}" }) { folder ->
                                         BrowseRow("${folder.sourceName} / ${folder.path.ifEmpty { "根目录" }}", "${folder.count} 首") {
-                                            firstKey.requestFocus()
+                                            if (!isTouch) firstKey.requestFocus()
                                             vm.browseFolder(folder)
                                         }
                                     }
@@ -159,6 +184,90 @@ fun PickerScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TouchSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onClear: () -> Unit,
+) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var field by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
+    LaunchedEffect(query) {
+        if (field.text != query) {
+            field = TextFieldValue(query, TextRange(query.length))
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlassPanel(
+            Modifier
+                .weight(1f)
+                .height(44.dp)
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = {
+                            focusRequester.requestFocus()
+                            keyboardController?.show()
+                        },
+                    )
+                },
+            style = GlassStyles.Panel,
+        ) {
+            BasicTextField(
+                value = field,
+                onValueChange = { next ->
+                    val mapped =
+                        MainViewModel.normalizeQueryWithSelection(
+                            next.text,
+                            next.selection.start,
+                            next.selection.end,
+                        )
+                    field =
+                        TextFieldValue(
+                            text = mapped.text,
+                            selection = TextRange(mapped.selectionStart, mapped.selectionEnd),
+                            composition = null,
+                        )
+                    if (mapped.text != query) {
+                        onQueryChange(mapped.text)
+                    }
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.titleMedium.copy(color = Palette.Ink, letterSpacing = 2.sp),
+                cursorBrush = SolidColor(Palette.Magenta),
+                keyboardOptions =
+                    KeyboardOptions(
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Done,
+                        capitalization = KeyboardCapitalization.Characters,
+                        autoCorrectEnabled = false,
+                    ),
+                keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
+                decorationBox = { innerTextField ->
+                    Box(Modifier.fillMaxSize().padding(horizontal = 12.dp), contentAlignment = Alignment.CenterStart) {
+                        if (field.text.isEmpty()) {
+                            Text(
+                                "输入歌名或歌手首字母（如 CSWF）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Palette.InkDim.copy(alpha = 0.7f),
+                            )
+                        }
+                        innerTextField()
+                    }
+                },
+                modifier = Modifier.fillMaxSize().focusRequester(focusRequester),
+            )
+        }
+        if (field.text.isNotEmpty()) {
+            CapsuleButton("清空", onClick = onClear)
         }
     }
 }

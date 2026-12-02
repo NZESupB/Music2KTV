@@ -33,15 +33,7 @@ output-metadata.json
 Thumbs.db
 
 # 代理/会话临时文件
-.agents/skills/.skill-learning/queue/
-.agents/skills/.skill-learning/*.json
-.agents/skills/.skill-learning/enqueue.log
-
-# 跨项目生成的无关本地技能（本项目自有技能已跟踪入库）
-.agents/skills/go-windows-pe-resource-build/
-.agents/skills/wails3-app-release-version-audit/
-.agents/skills/wails3-version-upgrade-verification/
-.agents/skills/word-audio-asset-generation/
+.agents/skills/
 
 # 本机 UI 验证截图（仅本机留存，不入库，见 .agentdocs/ui-design.md）
 design/glass/

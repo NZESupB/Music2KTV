@@ -1,4 +1,4 @@
-# TV 界面设计规范
+# 界面设计规范（TV 遥控器 / 手机触屏）
 
 ## 设计稿
 - AI 概念图：`design/concepts/`（01 首页、02 点歌、05 模板编辑器、06 手机点歌页）——早期霓虹扁平方向，**已被玻璃质感方向取代**，仅作布局参考。
@@ -35,6 +35,14 @@
 - 队列置顶前将焦点移到该行的「移除」，焦点随带稳定 key 的行移动；删除队列或数据源前先将焦点交给相邻行，末行向上回退。
 - 数据源表单的 `GlassTextField` 按 OK 才进入编辑并打开系统输入法，完成或失焦退出编辑，避免方向键一聚焦即被输入法困住。点歌页保持自有首字母键盘。
 - 扫描状态用青色表示正常、琥珀色表示部分失败、粉红色表示错误；删除数据源需在同一焦点下按两次确认。未授权时隐藏本地存储卷，提供系统授权入口。
+
+## 手机触屏（`LocalIsTouch`）
+
+- 判定：`MainActivity` 用 `hasSystemFeature(FEATURE_TOUCHSCREEN) && !hasSystemFeature("android.software.leanback")` 注入 `LocalIsTouch`；带触摸屏的电视/盒子因 leanback 仍走遥控器分支，**TV 行为不受影响**。
+- 可点基元统一是 `GlassSurface`（内部 `pointerInput` + `detectTapGestures`，按下缩放 0.98 反馈）；**禁止改用 `Modifier.clickable`**，也不要向 tv-material `interactionSource` emit 交互事件。
+- 焦点视觉（1.06 放大、描边、辉光）只在 `!isTouch` 时启用；触摸下按钮 44dp 高、导航项 44dp，文本输入框 44dp。
+- 根容器触摸时 `WindowInsets.safeDrawing` + `imePadding()`，外边距 12dp；Manifest 锁定横屏，不做竖屏布局。
+- 歌词区翻行与进度条 seek 用独立 `pointerInput` 放在背景层，避免吞掉底栏/浮层事件；触摸文案统一用「点按 / 轻触」而非「按 OK」。
 
 ## 播放页遥控器
 | 键 | 功能 |

@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,6 +39,7 @@ import com.music2ktv.data.library.ScanState
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceInfo
 import com.music2ktv.ui.AddSourceState
+import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.Badge
 import com.music2ktv.ui.components.CapsuleButton
@@ -80,6 +83,7 @@ fun SourcesScreen(
         AddSourcePanel(vm, focusKey, onDone = { setAdding(false) })
         return
     }
+    val isTouch = LocalIsTouch.current
     val addButton = rememberFocusOn(focusKey)
     val scans by vm.scans.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
@@ -98,7 +102,7 @@ fun SourcesScreen(
                 items(sources, key = { it.id }) { source ->
                     SourceRow(source, scans[source.id], onScan = { vm.scan(source.id) }, onDelete = {
                         // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
-                        if (!focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
+                        if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
                         vm.deleteSource(source)
                     })
                 }
@@ -114,7 +118,8 @@ private fun SourceRow(
     onScan: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    GlassPanel(Modifier.fillMaxWidth().height(64.dp), style = GlassStyles.Card) {
+    val isTouch = LocalIsTouch.current
+    GlassPanel(Modifier.fillMaxWidth().height(if (isTouch) 72.dp else 64.dp), style = GlassStyles.Card) {
         Row(
             Modifier.fillMaxSize().padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -189,13 +194,17 @@ private fun AddSourcePanel(
     focusKey: Any,
     onDone: () -> Unit,
 ) {
+    val isTouch = LocalIsTouch.current
     val firstType = rememberFocusOn(focusKey)
     val state by vm.addState.collectAsStateWithLifecycle()
     var type by rememberSaveable { mutableStateOf(AddType.WEBDAV) }
     LaunchedEffect(Unit) { vm.resetAddState() }
     LaunchedEffect(state) { if (state == AddSourceState.Added) onDone() }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(
+        Modifier.fillMaxSize().let { if (isTouch) it.verticalScroll(rememberScrollState()) else it },
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("添加数据源", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
             Text("返回键取消", style = MaterialTheme.typography.labelMedium)
@@ -220,6 +229,7 @@ private fun AddSourcePanel(
 
 @Composable
 private fun LocalForm(vm: MainViewModel) {
+    val isTouch = LocalIsTouch.current
     val permission = rememberStoragePermission()
     var settingsMissing by remember { mutableStateOf(false) }
     val volumes by vm.storage.volumes.collectAsStateWithLifecycle()
@@ -257,7 +267,7 @@ private fun LocalForm(vm: MainViewModel) {
                             Text(volume.label, style = MaterialTheme.typography.titleMedium)
                             Text(volume.path, style = MaterialTheme.typography.labelMedium)
                         }
-                        Text("按 OK 添加并扫描", style = MaterialTheme.typography.labelMedium, color = Palette.Cyan)
+                        Text(if (isTouch) "点按添加并扫描" else "按 OK 添加并扫描", style = MaterialTheme.typography.labelMedium, color = Palette.Cyan)
                     }
                 }
             }

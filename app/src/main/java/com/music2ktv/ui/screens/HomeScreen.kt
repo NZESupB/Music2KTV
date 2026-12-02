@@ -27,6 +27,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.db.SongRow
 import com.music2ktv.ui.AppScreen
+import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.Badge
 import com.music2ktv.ui.components.EmptyHint
@@ -46,6 +47,7 @@ fun HomeScreen(
     val recent by vm.recent.collectAsStateWithLifecycle()
     val sources by vm.sources.collectAsStateWithLifecycle()
     val playback by vm.playback.collectAsStateWithLifecycle()
+    val isTouch = LocalIsTouch.current
     val heroFocus = rememberFocusOn(focusToken)
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -64,7 +66,13 @@ fun HomeScreen(
                         AppScreen.KTV,
                     )
                 songCount == 0 -> HeroText("开始使用", "添加数据源", "从 U 盘、WebDAV 网盘或局域网共享导入 mp3 / flac", AppScreen.SOURCES)
-                queue.isEmpty() -> HeroText("已点为空", "去点歌", "用遥控器输入歌名或歌手的拼音首字母", AppScreen.PICKER)
+                queue.isEmpty() ->
+                    HeroText(
+                        "已点为空",
+                        "去点歌",
+                        if (isTouch) "输入歌名或歌手的拼音首字母" else "用遥控器输入歌名或歌手的拼音首字母",
+                        AppScreen.PICKER,
+                    )
                 else -> {
                     val next = queue.first()
                     HeroText("开始演唱 · 已点 ${queue.size} 首", next.title, next.artist ?: "未知歌手", AppScreen.KTV)

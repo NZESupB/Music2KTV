@@ -2,13 +2,14 @@
 
 ## 架构文档
 `architecture.md` - 模块划分、依赖版本约束、各子系统设计（数据源/播放/歌词/模板/局域网），修改任何代码前必读
-`ui-design.md` - TV 视觉规范、焦点与遥控器交互、各页面布局与设计稿位置，修改界面时必读
+`ui-design.md` - 视觉规范、焦点与遥控器交互、手机触屏（`LocalIsTouch`）约定、各页面布局与设计稿位置，修改界面时必读
 
 ## 当前任务文档
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
 
 ## 已归档任务
 `workflow/done/261106-music2ktv-mvp.md` - MVP Phase 0–8 本地实施与验收记录、关键修复及实体硬件验证边界
+`workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界
 
 ## 全局重要记忆
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
@@ -20,7 +21,7 @@
 - UI 统一使用玻璃组件：容器用 `GlassPanel`，可聚焦元素用 `GlassSurface`，样式只从 `GlassStyles` 预设取（`ui/glass/`）；页面根节点必须包在 `GlassBackdrop` 内，否则玻璃没有模糊背景。不要在页面里自行写半透明背景或 RenderEffect。
 - Android TV 应用窗口上限为 1920×1080（框架 `maxUiWidth`），4K 电视上 UI 仍是 960×540dp；布局按此基准，不为 4K 单独适配。
 - 仓库为 `github.com/NZESupB/Music2KTV`（public），CI 见 `.github/workflows/android-build.yml`，push/PR 到 `main` 以及推送 `v*` tag 时触发。
-- 发布：tag 为 `v` + versionName；推送 `v*` tag 时 CI 会在签名校验通过后自动创建/更新 GitHub Release 并上传 `Music2KTV-<tag>.apk`（PR 构建与普通 `main` push 仅上传 Actions Artifact，不发布 Release）。
+- 发布：tag 为 `v` + versionName；推送 `v*` tag 时 CI 会在签名校验通过后自动创建/更新 GitHub Release 并按 ABI 上传 `Music2KTV-<tag>-<abi>.apk`（两个 APK：`arm64-v8a`、`armeabi-v7a`；PR 构建与普通 `main` push 仅上传 Actions Artifact，不发布 Release）。
 - release 签名只在检测到 `ANDROID_KEYSTORE_PATH` 环境变量时才生效（见 `app/build.gradle.kts`）；无该变量时 release 构建为未签名但不报错，本地开发不必准备 keystore。
 - 签名四要素存于 GitHub Secrets：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。keystore 为 PKCS12 格式，其 key 密码与 store 密码在 PKCS12 下强制相同，两项 Secret 取值一致属预期行为，不是配置错误。
 - 本地 keystore 位于 `~/.android-keys/music2ktv-release.jks`（仓库外）。**该文件丢失将无法对已安装应用做覆盖升级，必须异地备份**；Secrets 只可写不可读回。
@@ -34,4 +35,4 @@
 - Release 的 SMB 事件反射依赖 app/proguard-rules.pro 保留 @Handler 方法/注解，以及 ReflectiveHandlerInvocation(SubscriptionContext) 构造函数；缺少后者会在 Release 扫描时崩溃，不能只跑 Debug 验证。
 - 歌词描边后复用 Paragraph 画笔，未唱和已唱两层绘制必须显式 drawStyle=Fill，避免继承 Stroke 出现空心字。
 - pinyin4j 2.5.1 源码声明 GPL-2.0-or-later（POM BSD 标注冲突），内含 Sparta LGPL-2.1-or-later；FFmpeg 扩展 GPLv3。已保留原文和源码链接；自有代码发行许可尚未选择，正式发布前需确认兼容授权与完整对应源码材料。
-- 本地 app-release-local-test.apk 是 Android 调试密钥签名的 R8 Release 验收副本；app-release-unsigned.apk 原样保留，不把测试签名描述为正式发布签名。
+- Release 已启用 ABI 拆分（arm64-v8a、armeabi-v7a）：无 keystore 时产出 `app-arm64-v8a-release-unsigned.apk` 与 `app-armeabi-v7a-release-unsigned.apk`，配置 keystore 后产出 `app-arm64-v8a-release.apk` 与 `app-armeabi-v7a-release.apk`；不把本地调试/测试签名描述为正式发布签名。

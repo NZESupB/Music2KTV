@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -17,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.PairingQr
@@ -28,11 +31,15 @@ fun PhoneScreen(
     vm: MainViewModel,
     focusToken: Int,
 ) {
+    val isTouch = LocalIsTouch.current
     val state by vm.lan.state.collectAsStateWithLifecycle()
     val first = rememberFocusOn(focusToken)
     var addressIndex by remember { mutableIntStateOf(0) }
     val url = state.urls.getOrNull(addressIndex % state.urls.size.coerceAtLeast(1))
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    Column(
+        Modifier.fillMaxSize().let { if (isTouch) it.verticalScroll(rememberScrollState()) else it },
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
         Text("手机点歌", style = MaterialTheme.typography.titleLarge)
         CapsuleButton(if (state.running || state.starting) "关闭手机点歌" else "开启手机点歌", {
             if (state.running || state.starting) vm.lan.stop() else vm.lan.start()

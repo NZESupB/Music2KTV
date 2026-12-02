@@ -33,16 +33,18 @@ export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
 
 | 构建产物 | 路径 | 用途 |
 |---|---|---|
-| Debug | `app/build/outputs/apk/debug/app-debug.apk` | 开发安装，使用 Android 调试签名 |
-| Release（无签名环境变量） | `app/build/outputs/apk/release/app-release-unsigned.apk` | 已经 R8 压缩，需签名后安装 |
-| 本次本地验收副本 | `app/build/outputs/apk/release/app-release-local-test.apk` | 使用本机 Android 调试密钥签署的 Release；仅供本地测试 |
+| Debug（按 ABI 拆分） | `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`<br>`app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk` | 开发安装，使用 Android 调试签名 |
+| Release（无签名环境变量） | `app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk`<br>`app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk` | 已经 R8 压缩，需签名后安装 |
+| Release（配置签名后） | `app/build/outputs/apk/release/app-arm64-v8a-release.apk`<br>`app/build/outputs/apk/release/app-armeabi-v7a-release.apk` | 已签名正式包（与 GitHub Release 按 ABI 对应） |
+
+按电视/盒子 CPU 架构选择 APK：64 位设备优先选 `arm64-v8a`，32 位旧设备选 `armeabi-v7a`。
 
 配置 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 后，Release 构建使用指定密钥；不要将密钥、密码或包含它们的配置提交到仓库。测试签名不能代替正式发布签名，覆盖升级要求应用 ID 和签名证书一致。
 
-已连接并授权 ADB 的设备可安装 Debug 或已签名的本地验收包，例如：
+已连接并授权 ADB 的设备可安装对应架构的 Debug 或已签名 Release 包，例如：
 
 ```bash
-adb install -r app/build/outputs/apk/release/app-release-local-test.apk
+adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 ```
 
 普通电视可用其文件管理器安装已签名 APK，并按系统提示允许相应应用“安装未知应用”。

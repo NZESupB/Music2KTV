@@ -70,14 +70,68 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew :app:assembleRelease --stacktrace
 
+      - name: Verify ABI splits
+        id: verify_abi
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.signing.outputs.available }}" = "true" ]; then
+            SUFFIX="-release.apk"
+          else
+            SUFFIX="-release-unsigned.apk"
+          fi
+          shopt -s nullglob
+          APKS=(app/build/outputs/apk/release/*.apk)
+          if [ "${#APKS[@]}" -ne 2 ]; then
+            echo "::error::期望 2 个 Release APK 产物，实际为 ${#APKS[@]}: ${APKS[*]:-none}"
+            exit 1
+          fi
+          SEEN_ABIS=()
+          APK_PAIRS=()
+          for APK in "${APKS[@]}"; do
+            BASE=$(basename "$APK")
+            if [[ "$BASE" != app-*"$SUFFIX" ]]; then
+              echo "::error::Release APK 文件名不符合 app-<abi>$SUFFIX: $BASE"
+              exit 1
+            fi
+            ABI=${BASE#app-}
+            ABI=${ABI%"$SUFFIX"}
+            if [ "$ABI" != "arm64-v8a" ] && [ "$ABI" != "armeabi-v7a" ]; then
+              echo "::error::不允许的 ABI '$ABI'（仅允许 arm64-v8a、armeabi-v7a）: $BASE"
+              exit 1
+            fi
+            if [ "${#SEEN_ABIS[@]}" -gt 0 ]; then
+              for SEEN in "${SEEN_ABIS[@]}"; do
+                if [ "$SEEN" = "$ABI" ]; then
+                  echo "::error::检测到重复的 ABI '$ABI': $BASE"
+                  exit 1
+                fi
+              done
+            fi
+            INNER_ABIS=$(unzip -l "$APK" | awk '$4 ~ /^lib\/[^\/]+\// { sub(/^lib\//, "", $4); sub(/\/.*/, "", $4); print $4 }' | sort -u)
+            if [ "$INNER_ABIS" != "$ABI" ]; then
+              echo "::error::APK 内 native-code ABI 与文件名不一致（文件名=${ABI}，包内=$(echo "$INNER_ABIS" | tr '\n' ',')）: ${BASE}"
+              exit 1
+            fi
+            SEEN_ABIS+=("$ABI")
+            APK_PAIRS+=("${ABI}=${APK}")
+          done
+          SORTED_ABIS=$(printf '%s\n' "${SEEN_ABIS[@]}" | sort | paste -sd ',' -)
+          if [ "$SORTED_ABIS" != "arm64-v8a,armeabi-v7a" ]; then
+            echo "::error::Release ABI 集合必须精确等于 {arm64-v8a, armeabi-v7a}，实际为: $SORTED_ABIS"
+            exit 1
+          fi
+          echo "pairs=${APK_PAIRS[*]}" >> "$GITHUB_OUTPUT"
+
       - name: Verify APK signature
         if: steps.signing.outputs.available == 'true'
         run: |
           set -euo pipefail
-          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
-          echo "APK: $APK"
           APKSIGNER="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner"
-          "$APKSIGNER" verify --print-certs "$APK"
+          for PAIR in ${{ steps.verify_abi.outputs.pairs }}; do
+            APK=${PAIR#*=}
+            echo "APK: $APK"
+            "$APKSIGNER" verify --print-certs "$APK"
+          done
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
@@ -93,22 +147,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Release tag 格式无效：'$TAG'。必须以 v 开头且仅包含 [A-Za-z0-9._-]（例如 v0.1.0 或 v0.1.0-rc1）"
+            exit 1
+          fi
           if [ "${{ steps.signing.outputs.available }}" != "true" ]; then
             echo "::error::发布 GitHub Release 需要有效的签名 Secrets，当前不可用"
             exit 1
           fi
-          APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -1)
-          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
-            echo "::error::未找到 Release APK 产物"
-            exit 1
-          fi
-          TAG="${GITHUB_REF_NAME}"
-          RELEASE_APK="$RUNNER_TEMP/Music2KTV-${TAG}.apk"
-          cp "$APK" "$RELEASE_APK"
+          RELEASE_APKS=()
+          for PAIR in ${{ steps.verify_abi.outputs.pairs }}; do
+            ABI=${PAIR%%=*}
+            APK=${PAIR#*=}
+            RELEASE_APK="$RUNNER_TEMP/Music2KTV-${TAG}-${ABI}.apk"
+            cp "$APK" "$RELEASE_APK"
+            RELEASE_APKS+=("$RELEASE_APK")
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$RELEASE_APK" --clobber
+            gh release upload "$TAG" "${RELEASE_APKS[@]}" --clobber
           else
-            gh release create "$TAG" "$RELEASE_APK" --title "$TAG" --generate-notes
+            gh release create "$TAG" "${RELEASE_APKS[@]}" --title "$TAG" --generate-notes
           fi
 
       - name: Upload test reports on failure
