@@ -22,10 +22,11 @@
 - Android TV 应用窗口上限为 1920×1080（框架 `maxUiWidth`），4K 电视上 UI 仍是 960×540dp；布局按此基准，不为 4K 单独适配。
 - 仓库为 `github.com/NZESupB/Music2KTV`（public），CI 见 `.github/workflows/android-build.yml`，push/PR 到 `main` 以及推送 `v*` tag 时触发。
 - 发布：tag 为 `v` + versionName；推送 `v*` tag 时 CI 会在签名校验通过后自动创建/更新 GitHub Release 并按 ABI 上传 `Music2KTV-<tag>-<abi>.apk`（两个 APK：`arm64-v8a`、`armeabi-v7a`；PR 构建与普通 `main` push 仅上传 Actions Artifact，不发布 Release）。
+- 同版本号重发 Release（删除旧 tag/Release 后重推）必须先提升 `versionCode`，否则已安装设备无法覆盖升级；v0.1.0 重发时 `versionCode` 已由 1 升为 2。tag 若已存在需先 `gh release delete <tag> --cleanup-tag` 再重推，CI 只靠 tag 推送事件触发。
 - release 签名只在检测到 `ANDROID_KEYSTORE_PATH` 环境变量时才生效（见 `app/build.gradle.kts`）；无该变量时 release 构建为未签名但不报错，本地开发不必准备 keystore。
 - 签名四要素存于 GitHub Secrets：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。keystore 为 PKCS12 格式，其 key 密码与 store 密码在 PKCS12 下强制相同，两项 Secret 取值一致属预期行为，不是配置错误。
 - 本地 keystore 位于 `~/.android-keys/music2ktv-release.jks`（仓库外）。**该文件丢失将无法对已安装应用做覆盖升级，必须异地备份**；Secrets 只可写不可读回。
-- MVP 功能和本地 Phase 8 交付已完成：歌手/目录浏览、TV/手机联调、Room 迁移、三源 MP3/FLAC 播放与压缩 Release 验证通过；最终 engine 74 + data 40 项测试。README.md 为用户指南，THIRD_PARTY_NOTICES.md 与 docs/ 为许可资料。实体 TV/API24、USB/麦克风、真实手机触控及低端 GPU 性能未验收。
+- MVP 功能和本地 Phase 8 交付已完成：歌手/目录浏览、TV/手机联调、Room 迁移、三源 MP3/FLAC 播放与压缩 Release 验证通过；最终 engine 74 + data 42 + app 4 项测试。README.md 为用户指南，THIRD_PARTY_NOTICES.md 与 docs/ 为许可资料。实体 TV/API24、USB/麦克风、真实手机触控及低端 GPU 性能未验收。
 - 生产文件系统统一由 `SourceRepository.openFs(config)` 实例方法创建，调用方负责关闭；本地权限判断复用 `StorageVolumes.hasAccess`，撤权时扫描必须报错并保留曲库。
 - OkHttp 使用 5.3.2 以兼容当前 compileSdk；不要直接升级到要求更高 SDK 的版本。
 - TV 页面只在侧栏按 OK 时切换；删除/置顶会移除焦点节点时，操作前先显式移动焦点。数据源文本输入按 OK 进入编辑。

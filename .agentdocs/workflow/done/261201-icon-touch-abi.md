@@ -207,16 +207,16 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
 - Release 无 keystore 产出恰好两个包：`app-arm64-v8a-release-unsigned.apk`、`app-armeabi-v7a-release-unsigned.apk`，各自 `lib/` 只含本 ABI。
 - 手机横屏模拟器（Pixel 7 API 35）：侧栏 tap 切页、搜索框 IME 弹出且输入框/光标不被遮挡、列表点选、KTV 控制层与长按快捷设置、纯文本歌词上下滑动翻行、进度条 tap/拖动 seek、跨曲目切换后拖动不再误 seek。
 - 图标：五档前景 PNG 非透明区域均为 264×264 居中；Pixel 7 应用抽屉中圆形图标主体完整。
+- 真实 GitHub Actions（run 46792880125，tag `v0.1.0`）：`Verify ABI splits` 校验两个包的文件名/包内 `lib/<abi>/`/集合，`Verify APK signature` 对两个包分别 `apksigner verify --print-certs` 通过（证书 SHA-256 `864928ad…75eee7`），`Publish GitHub Release` 成功。下载回验：两个资产各只含本 ABI，`aapt2 dump badging` 显示 `versionCode=2`、`versionName=0.1.0`，Manifest 的 `banner`/`roundIcon` 均已接线。
 
 仍未在真实环境验证（不要当成已通过）：
 
 - P3-1 的自然切歌瞬时松手竞态（`queueId` 变化与拖动状态提交的交错）只做了代码层收敛，未做实时压测。
 - TV 模拟器/真机的 `320×180` banner 实际展示与 D-pad 布局回归（本地未起 TV 实例）。
-- 真实 GitHub Actions 带 keystore 的 `apksigner` 校验与 `gh release` 发布链路（仅本地用等价 shell 逻辑演练）。
 
 ## 关键约束
 
 - 未使用 `LocalIsTouch` 分支的改动不得改变 TV 现有行为。
 - 禁止 `Modifier.clickable`；禁止向 tv-material `interactionSource` emit 交互事件。
 - 只改本任务相关文件；`proguard-rules.pro`、签名配置、lint/ktlint 配置保持不动。
-- 不执行 `git add/commit/push`。
+- 发布：v0.1.0 已按用户决定重新发布（`versionCode` 升为 2，删除旧 Release/tag 后重建），后续同版本号重发也需提升 `versionCode` 才能覆盖安装。
