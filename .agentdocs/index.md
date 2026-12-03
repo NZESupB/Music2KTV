@@ -9,8 +9,8 @@
 
 ## 已归档任务
 `workflow/done/261106-music2ktv-mvp.md` - MVP Phase 0–8 本地实施与验收记录、关键修复及实体硬件验证边界
-`workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界
-`workflow/done/261202-phone-ui-playback-polish.md` - 全设备移除首页、触屏返回按钮、点歌多列自适应网格、演唱 `SIDE_COVER` 布局（旋转封面/氛围背景/跳动音符/字号适配）、设置即时自动保存反馈与手机点歌前台自动启动；含触屏右上二维码歌词避让修复、手机横屏/TV 实测与门禁验收记录
+`workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界，v0.2.0 已发布
+`workflow/done/261202-phone-ui-playback-polish.md` - 全设备移除首页、触屏返回按钮、点歌多列自适应网格、演唱 `SIDE_COVER` 布局（旋转封面/氛围背景/跳动音符/字号适配）、设置即时自动保存反馈与手机点歌前台自动启动；含触屏右上二维码歌词避让修复、手机横屏/TV 实测与门禁验收记录，已随 v0.2.0 发布
 
 ## 全局重要记忆
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
@@ -24,6 +24,7 @@
 - 仓库为 `github.com/NZESupB/Music2KTV`（public），CI 见 `.github/workflows/android-build.yml`，push/PR 到 `main` 以及推送 `v*` tag 时触发。
 - 发布：tag 为 `v` + versionName；推送 `v*` tag 时 CI 会在签名校验通过后自动创建/更新 GitHub Release 并按 ABI 上传 `Music2KTV-<tag>-<abi>.apk`（两个 APK：`arm64-v8a`、`armeabi-v7a`；PR 构建与普通 `main` push 仅上传 Actions Artifact，不发布 Release）。
 - 同版本号重发 Release（删除旧 tag/Release 后重推）必须先提升 `versionCode`，否则已安装设备无法覆盖升级；v0.1.0 重发时 `versionCode` 已由 1 升为 2。tag 若已存在需先 `gh release delete <tag> --cleanup-tag` 再重推，CI 只靠 tag 推送事件触发。
+- v0.2.0（2026-12-03）已发布：PR #3 squash 合并为 `f9e04a3`，`versionCode = 3`、`versionName = "0.2.0"`；tag/Release 流水线全步骤通过，产物 `Music2KTV-v0.2.0-arm64-v8a.apk`（6.46MB）与 `Music2KTV-v0.2.0-armeabi-v7a.apk`（6.36MB）；下载回验 `versionCode='3'`、`versionName='0.2.0'`，两包 `native-code` 分别为 `arm64-v8a`、`armeabi-v7a`。本次未新增依赖，`THIRD_PARTY_NOTICES.md` / `docs/dependency-licenses.md` 的 0.1.0 解析结果仍适用。
 - release 签名只在检测到 `ANDROID_KEYSTORE_PATH` 环境变量时才生效（见 `app/build.gradle.kts`）；无该变量时 release 构建为未签名但不报错，本地开发不必准备 keystore。
 - 签名四要素存于 GitHub Secrets：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。keystore 为 PKCS12 格式，其 key 密码与 store 密码在 PKCS12 下强制相同，两项 Secret 取值一致属预期行为，不是配置错误。
 - 本地 keystore 位于 `~/.android-keys/music2ktv-release.jks`（仓库外）。**该文件丢失将无法对已安装应用做覆盖升级，必须异地备份**；Secrets 只可写不可读回。
