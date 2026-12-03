@@ -26,6 +26,7 @@ import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.EmptyHint
+import com.music2ktv.ui.components.TouchBackButton
 import com.music2ktv.ui.components.formatDuration
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
@@ -37,6 +38,7 @@ import com.music2ktv.ui.theme.Palette
 fun QueueScreen(
     vm: MainViewModel,
     focusToken: Int,
+    onBack: () -> Unit,
     onPickSongs: () -> Unit,
     onPlay: () -> Unit,
 ) {
@@ -46,9 +48,10 @@ fun QueueScreen(
     val queue by vm.queue.collectAsStateWithLifecycle()
     val playback by vm.playback.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TouchBackButton(onBack)
             Text("已点 ${queue.size} 首", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            if (queue.isNotEmpty()) CapsuleButton("开始演唱", onPlay, Modifier.padding(end = 12.dp))
+            if (queue.isNotEmpty()) CapsuleButton("开始演唱", onPlay)
             CapsuleButton("+ 继续点歌", onClick = onPickSongs, modifier = Modifier.focusRequester(primary))
         }
         if (queue.isEmpty()) {

@@ -66,8 +66,6 @@ class Library(
                 .sortedWith(compareBy({ it.sourceName }, { it.path }))
         }.flowOn(Dispatchers.Default)
 
-    fun recent(limit: Int = 12): Flow<List<SongRow>> = db.songDao().recent(limit)
-
     fun songCount(): Flow<Int> = db.songDao().observeCount()
 
     suspend fun song(id: Long): SongEntity? = db.songDao().get(id)

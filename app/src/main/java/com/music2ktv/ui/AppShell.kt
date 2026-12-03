@@ -49,7 +49,6 @@ import com.music2ktv.ui.glass.GlassBackdrop
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.glass.GlassSurface
-import com.music2ktv.ui.screens.HomeScreen
 import com.music2ktv.ui.screens.KtvScreen
 import com.music2ktv.ui.screens.MicrophoneScreen
 import com.music2ktv.ui.screens.PhoneScreen
@@ -63,7 +62,6 @@ import com.music2ktv.ui.theme.Palette
 enum class AppScreen(
     val label: String,
 ) {
-    HOME("首页"),
     PICKER("点歌"),
     QUEUE("已点"),
     SOURCES("数据源"),
@@ -77,12 +75,12 @@ enum class AppScreen(
 /**
  * 应用外壳：左侧玻璃导航栏 + 右侧内容。导航项按 OK 切换页面（不随焦点切换：内容区节点被移除时
  * 系统会把焦点交给侧栏，随焦点切换会导致页面跳回）。每次切换后焦点进入新页面的主要元素。
- * 非首页按返回键回到首页，首页按返回键退出应用。
+ * 非点歌页按返回键回到点歌，点歌页按返回键退出应用。
  */
 @Composable
 fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
-    var screen by rememberSaveable { mutableStateOf(AppScreen.HOME) }
-    // 每次导航递增，新页面据此把焦点放到自己的主要元素上（初值 1：启动时聚焦首页）
+    var screen by rememberSaveable { mutableStateOf(AppScreen.PICKER) }
+    // 每次导航递增，新页面据此把焦点放到自己的主要元素上（初值 1：启动时聚焦点歌）
     var focusToken by remember { mutableIntStateOf(1) }
     var templateDirty by remember { mutableStateOf(false) }
     var pendingScreen by remember { mutableStateOf<AppScreen?>(null) }
@@ -95,21 +93,20 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
             focusToken++
         }
     }
+    val backToPicker: () -> Unit = { navigate(AppScreen.PICKER) }
     val toast by vm.toast.collectAsStateWithLifecycle()
     val queue by vm.queue.collectAsStateWithLifecycle()
-    BackHandler(enabled = screen != AppScreen.HOME && screen != AppScreen.KTV) { navigate(AppScreen.HOME) }
+    BackHandler(enabled = screen != AppScreen.PICKER && screen != AppScreen.KTV) { backToPicker() }
 
     if (screen == AppScreen.KTV) {
-        KtvScreen(vm, onExit = {
-            navigate(AppScreen.HOME)
-        }, onEditor = { navigate(AppScreen.TEMPLATE) }, onPhone = { navigate(AppScreen.PHONE) })
+        KtvScreen(vm, onExit = backToPicker, onEditor = { navigate(AppScreen.TEMPLATE) }, onPhone = { navigate(AppScreen.PHONE) })
         return
     }
 
     val isTouch = LocalIsTouch.current
     val rootPadding =
         if (isTouch) {
-            Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(12.dp)
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(horizontal = 12.dp, vertical = 8.dp)
         } else {
             Modifier.padding(horizontal = 48.dp, vertical = 27.dp)
         }
@@ -120,20 +117,25 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
             Spacer(Modifier.width(if (isTouch) 12.dp else 20.dp))
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 when (screen) {
-                    AppScreen.HOME -> HomeScreen(vm, focusToken, onNavigate = navigate)
                     AppScreen.PICKER -> PickerScreen(vm, focusToken)
                     AppScreen.QUEUE ->
-                        QueueScreen(vm, focusToken, onPickSongs = { navigate(AppScreen.PICKER) }, onPlay = {
+                        QueueScreen(vm, focusToken, onBack = backToPicker, onPickSongs = backToPicker, onPlay = {
                             vm.startPlayback()
                             navigate(AppScreen.KTV)
                         })
-                    AppScreen.SOURCES -> SourcesScreen(vm, focusToken)
+                    AppScreen.SOURCES -> SourcesScreen(vm, focusToken, onBack = backToPicker)
                     AppScreen.KTV -> Unit
-                    AppScreen.TEMPLATE -> TemplateEditorScreen(vm, focusToken, onDirtyChange = { templateDirty = it })
-                    AppScreen.PHONE -> PhoneScreen(vm, focusToken)
-                    AppScreen.MICROPHONE -> MicrophoneScreen(vm, focusToken)
+                    AppScreen.TEMPLATE ->
+                        TemplateEditorScreen(
+                            vm,
+                            focusToken,
+                            onBack = backToPicker,
+                            onDirtyChange = { templateDirty = it },
+                        )
+                    AppScreen.PHONE -> PhoneScreen(vm, focusToken, onBack = backToPicker)
+                    AppScreen.MICROPHONE -> MicrophoneScreen(vm, focusToken, onBack = backToPicker)
                     AppScreen.SETTINGS ->
-                        SettingsScreen(vm, focusToken, onEditor = {
+                        SettingsScreen(vm, focusToken, onBack = backToPicker, onEditor = {
                             navigate(AppScreen.TEMPLATE)
                         }, onMicrophone = { navigate(AppScreen.MICROPHONE) })
                 }

@@ -13,6 +13,7 @@ import androidx.core.app.ServiceCompat
 
 class LanService : Service() {
     private val controller get() = (application as LanOwner).lanController
+    private var foregroundReady = false
 
     override fun onCreate() {
         super.onCreate()
@@ -40,18 +41,30 @@ class LanService : Service() {
                     },
                 ).setOngoing(true)
                 .build()
-        ServiceCompat.startForeground(
-            this,
-            1002,
-            notification,
-            if (Build.VERSION.SDK_INT >=
-                29
-            ) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            } else {
-                0
-            },
-        )
+        try {
+            ServiceCompat.startForeground(
+                this,
+                1002,
+                notification,
+                if (Build.VERSION.SDK_INT >=
+                    29
+                ) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                } else {
+                    0
+                },
+            )
+            foregroundReady = true
+        } catch (e: IllegalStateException) {
+            controller.failForegroundStart("系统拒绝将手机点歌置入前台", e)
+            stopSelf()
+        } catch (e: SecurityException) {
+            controller.failForegroundStart("缺少手机点歌前台服务权限", e)
+            stopSelf()
+        } catch (e: RuntimeException) {
+            controller.failForegroundStart("手机点歌前台服务初始化失败", e)
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(
@@ -59,6 +72,10 @@ class LanService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
+        if (!foregroundReady) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         controller.open()
         return START_NOT_STICKY
     }
