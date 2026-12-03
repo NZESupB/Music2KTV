@@ -19,7 +19,7 @@ object AmbientPalette {
     private const val HUE_BINS = 24
     private const val MIN_ALPHA = 128
 
-    /** 提取失败（空数组或全透明）时返回 null，由调用方退回模板默认渐变。 */
+    /** 提取失败（空数组或全透明）时返回 null，由调用方退回默认渐变。 */
     fun extract(pixels: IntArray): AmbientColors? {
         if (pixels.isEmpty()) return null
 

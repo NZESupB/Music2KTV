@@ -26,6 +26,7 @@ import java.util.EnumSet
  */
 class SmbFs(
     private val config: SourceConfig.Smb,
+    private val onBytesRead: ((Int) -> Unit)? = null,
 ) : SourceFs {
     private val lock = Any()
     private var client: SMBClient? = null
@@ -96,6 +97,7 @@ class SmbFs(
                             null,
                         ).use { it.read(buffer, position, offset, length) }
                 }
+            if (n > 0) onBytesRead?.invoke(n)
             return if (n <= 0) -1 else n
         }
     }

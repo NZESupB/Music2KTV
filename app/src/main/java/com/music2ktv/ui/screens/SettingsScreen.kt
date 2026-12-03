@@ -17,6 +17,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.engine.ktv.LyricFont
+import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.TouchBackButton
@@ -29,7 +31,6 @@ fun SettingsScreen(
     vm: MainViewModel,
     focusToken: Int,
     onBack: () -> Unit,
-    onEditor: () -> Unit,
     onMicrophone: () -> Unit,
 ) {
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -61,8 +62,44 @@ fun SettingsScreen(
                 color = Palette.Danger,
             )
         }
+        Text("演唱歌词显示", style = MaterialTheme.typography.titleMedium)
+        GlassPanel(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("歌词字号", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    CapsuleButton("−", { vm.setLyricFontSize(settings.lyricFontSizeSp - LyricLayoutMetrics.FONT_SIZE_STEP_SP) })
+                    Text("${settings.lyricFontSizeSp}sp", style = MaterialTheme.typography.titleMedium)
+                    CapsuleButton("+", { vm.setLyricFontSize(settings.lyricFontSizeSp + LyricLayoutMetrics.FONT_SIZE_STEP_SP) })
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("字体家族", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    CapsuleButton("黑体", { vm.setLyricFont(LyricFont.SANS) }, selected = settings.lyricFont == LyricFont.SANS)
+                    CapsuleButton("衬线", { vm.setLyricFont(LyricFont.SERIF) }, selected = settings.lyricFont == LyricFont.SERIF)
+                    CapsuleButton("等宽", { vm.setLyricFont(LyricFont.MONOSPACE) }, selected = settings.lyricFont == LyricFont.MONOSPACE)
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("歌词翻译", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    CapsuleButton(
+                        if (settings.showTranslation) "已开启" else "已关闭",
+                        { vm.setShowTranslation(!settings.showTranslation) },
+                        selected = settings.showTranslation,
+                    )
+                }
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            CapsuleButton("编辑当前模板", onEditor)
             CapsuleButton("麦克风接线与实验返听", onMicrophone)
         }
         Text("在线歌词来源 · 从上到下优先", style = MaterialTheme.typography.titleMedium)
@@ -88,7 +125,7 @@ fun SettingsScreen(
                 }
             }
         }
-        Text("内嵌同步歌词优先；更改来源后，在演唱快捷设置中选择「重新查找歌词」。在线接口不可用时会继续尝试其他来源。", style = MaterialTheme.typography.bodyMedium)
+        Text("内嵌同步歌词优先；更改来源后，在演唱快捷设置中选择「重新查找」。在线接口不可用时会继续尝试其他来源。", style = MaterialTheme.typography.bodyMedium)
         Text("消人声使用中置声道抵消，效果取决于歌曲混音；单声道保持原样。", style = MaterialTheme.typography.bodyMedium)
         Text("Music2KTV · FFmpeg 解码扩展以 GPLv3 分发；第三方许可与源码链接见随附说明。", style = MaterialTheme.typography.bodyMedium)
     }

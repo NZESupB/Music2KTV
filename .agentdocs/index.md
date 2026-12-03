@@ -1,7 +1,7 @@
 # Music2KTV 代理文档索引
 
 ## 架构文档
-`architecture.md` - 模块划分、依赖版本约束、各子系统设计（数据源/播放/歌词/模板/局域网），修改任何代码前必读
+`architecture.md` - 模块划分、依赖版本约束、各子系统设计（数据源/播放与缓冲测速/歌词/固定演唱布局/局域网），修改任何代码前必读
 `ui-design.md` - 视觉规范、焦点与遥控器交互、手机触屏（`LocalIsTouch`）约定、各页面布局与设计稿位置，修改界面时必读
 
 ## 当前任务文档
@@ -11,11 +11,15 @@
 `workflow/done/261106-music2ktv-mvp.md` - MVP Phase 0–8 本地实施与验收记录、关键修复及实体硬件验证边界
 `workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界，v0.2.0 已发布
 `workflow/done/261202-phone-ui-playback-polish.md` - 全设备移除首页、触屏返回按钮、点歌多列自适应网格、演唱 `SIDE_COVER` 布局（旋转封面/氛围背景/跳动音符/字号适配）、设置即时自动保存反馈与手机点歌前台自动启动；含触屏右上二维码歌词避让修复、手机横屏/TV 实测与门禁验收记录，已随 v0.2.0 发布
+`workflow/done/261203-phone-landscape-singing.md` - 原生手机横屏演唱体验（v0.3.0 / versionCode=4，待合入发布）：手机沉浸式全屏、WebDAV/SMB 实际播放字节单调时钟缓冲测速与展示、固定 40/60 封面歌词氛围布局、全端移除用户模板功能并非破坏迁移 Room v2→v3，含手机 API35 升级/限速/全屏与 TV API34 D-pad 实测记录
 
 ## 全局重要记忆
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
 - compileSdk 固定 36、AGP 8.13.x：androidx 最新版（core 1.19+、activity 1.13+、compose-bom 2026.06+）要求 compileSdk 37 + AGP 9.1，升级前必须整体评估，不要单独升某个库。
-- 纯逻辑（解析、匹配、DSP、模板模型）一律放 `:engine`（纯 JVM，可直接 JUnit），不要放进 Android 模块。
+- 纯逻辑（解析、匹配、DSP、KTV 布局度量、缓冲测速）一律放 `:engine`（纯 JVM，可直接 JUnit），不要放进 Android 模块。
+- Room 当前版本为 v3（`MIGRATION_2_3` 非破坏删除 `template` 表）；`Preferences` 移除 `templateId` 并以 `lyricFontSizeSp`（`24..72sp`）、`lyricFont`、`showTranslation` 持久化歌词显示偏好。
+- 手机沉浸式全屏由 `MainActivity`（仅 `isTouchDevice`）在 `onCreate`/`onResume`/`onWindowFocusChanged(true)` 及 `WindowInsets.ime` 收起后重施；TV `KtvScene` 的 `root.focusable` 仅在 `overlay == PlaybackOverlay.NONE` 时启用，避免嵌套焦点在浮层开启时消费首次返回键。
+- 远程缓冲测速回调 `onRemoteBytesRead` 仅允许由播放链路 `SourceDataSource` 传给 `WebDavFs` / `SmbFs` 实际载荷读取，不得计入 `LocalFs`、`CachedSource` 内存命中或扫描/封面/内嵌歌词请求。
 - 标签解析统一走 `TagReader` + `RandomAccessSource`；远程源只需实现 `RandomAccessSource`，禁止为某个来源单独写解析逻辑。
 - 歌词统一解析为 `Lyrics`（`LrcParser`），候选匹配统一用 `LyricMatcher`，UI 染色进度统一用 `KaraokeProgress`。
 - 拼音使用 pinyin4j（TinyPinyin 不在 Maven Central，已弃用该方案）。

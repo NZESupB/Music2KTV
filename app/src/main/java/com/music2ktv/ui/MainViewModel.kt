@@ -15,7 +15,7 @@ import com.music2ktv.data.library.ScanState
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceInfo
 import com.music2ktv.data.source.StorageVolumeInfo
-import com.music2ktv.engine.template.KtvTemplate
+import com.music2ktv.engine.ktv.LyricFont
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -78,9 +78,6 @@ class MainViewModel(
     val lyrics = lyricRepository.state
     val preferences = app.preferences
     val settings = preferences.state
-    val templateRepository = app.templates
-    val templates = templateRepository.all
-    val template = templateRepository.selected
     val artwork = app.artwork
     val lan = app.lan
     val microphone = app.microphone
@@ -166,37 +163,26 @@ class MainViewModel(
         }
     }
 
-    fun cycleTemplate() {
-        val all = templates.value
-        val next = (all.indexOfFirst { it.id == template.value.id } + 1) % all.size
-        preferences.selectTemplate(all[next].id)
+    fun setLyricFontSize(sizeSp: Int) {
+        preferences.lyricFontSize(sizeSp)
+        toast("已自动保存")
     }
 
-    fun saveTemplate(value: KtvTemplate) =
-        viewModelScope.launch {
-            try {
-                templateRepository.save(value)
-                toast("模板已保存")
-            } catch (e: IllegalArgumentException) {
-                toast(e.message ?: "模板无效")
-            }
-        }
+    fun setLyricFont(font: LyricFont) {
+        preferences.lyricFont(font)
+        toast("已自动保存")
+    }
 
-    fun copyTemplate(value: KtvTemplate) =
-        viewModelScope.launch {
-            try {
-                templateRepository.duplicate(value)
-                toast("已创建模板副本")
-            } catch (e: IllegalArgumentException) {
-                toast(e.message ?: "模板无效")
-            }
-        }
+    fun cycleLyricFont() {
+        val entries = LyricFont.entries
+        val next = entries[(entries.indexOf(settings.value.lyricFont) + 1) % entries.size]
+        setLyricFont(next)
+    }
 
-    fun resetTemplate(id: String) =
-        viewModelScope.launch {
-            templateRepository.reset(id)
-            toast("模板已重置")
-        }
+    fun setShowTranslation(enabled: Boolean) {
+        preferences.showTranslation(enabled)
+        toast("已自动保存")
+    }
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()

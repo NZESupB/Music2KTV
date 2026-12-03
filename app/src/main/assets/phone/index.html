@@ -19,7 +19,7 @@
       <div class="controls"><button data-control="pause" id="pause">播放 / 暂停</button><button data-control="next">下一首</button><button data-control="vocal">切换人声</button></div>
     </section>
     <label class="nickname">点歌昵称<input id="nickname" maxlength="24" placeholder="你的昵称" autocomplete="nickname" enterkeyhint="done"></label>
-    <nav aria-label="手机功能" class="glass"><button data-tab="songs" aria-selected="true">点歌</button><button data-tab="queue" aria-selected="false">已点 <span id="queue-count">0</span></button><button data-tab="tools" aria-selected="false">控制</button><button data-tab="sources" aria-selected="false">数据源</button><button data-tab="templates" aria-selected="false">模板</button></nav>
+    <nav aria-label="手机功能" class="glass"><button data-tab="songs" aria-selected="true">点歌</button><button data-tab="queue" aria-selected="false">已点 <span id="queue-count">0</span></button><button data-tab="tools" aria-selected="false">控制</button><button data-tab="sources" aria-selected="false">数据源</button></nav>
     <main>
       <section id="songs" aria-label="搜索点歌">
         <label class="search"><span>⌕</span><input id="query" type="search" placeholder="歌名 / 歌手 / 拼音首字母" maxlength="100" enterkeyhint="search" autocomplete="off"></label>
@@ -46,10 +46,6 @@
           <p id="volume-help" hidden>先在电视上授予存储访问权限，再从路径建议中选择。可追加要扫描的子目录。</p>
           <button type="submit" class="primary wide">测试连接并添加</button><p id="source-result" role="status"></p>
         </form>
-      </section>
-      <section id="templates" aria-label="模板交换" hidden>
-        <h2>演唱模板</h2><div class="glass tool-card"><label>选择模板<select id="template-select"></select></label><div class="controls"><button id="template-use">应用到电视</button><button id="template-export">导出 JSON</button></div></div>
-        <div class="glass tool-card"><h2>导入 / 编辑 JSON</h2><label>选择模板文件<input id="template-file" type="file" accept="application/json,.json"></label><label>模板正文<textarea id="template-json" rows="14" spellcheck="false" autocapitalize="none"></textarea></label><button id="template-import" class="primary wide">导入为新模板并应用</button><p>导入会创建副本；内置模板可在电视模板编辑器中恢复。</p></div>
       </section>
     </main>
     <footer>和电视同一个局域网，就能把喜欢的歌送上大屏。</footer>

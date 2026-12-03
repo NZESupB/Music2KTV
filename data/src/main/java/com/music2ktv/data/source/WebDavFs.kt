@@ -34,6 +34,7 @@ import javax.xml.parsers.SAXParserFactory
 class WebDavFs(
     private val config: SourceConfig.WebDav,
     client: OkHttpClient? = null,
+    private val onBytesRead: ((Int) -> Unit)? = null,
 ) : SourceFs {
     private val ownsClient = client == null
     private val baseUrl: HttpUrl = parseBaseUrl(config.baseUrl)
@@ -137,11 +138,11 @@ class WebDavFs(
                     206 -> {
                         val start = contentRangeStart(response.header("Content-Range")) ?: position
                         if (start > position) throw IOException("WebDAV 服务器返回的数据范围不正确：$path")
-                        readBody(response.body.byteStream(), position - start, buffer, offset, length)
+                        readBody(response.body.byteStream(), position - start, buffer, offset, length, onBytesRead)
                     }
 
                     // 服务器忽略 Range：跳过前 position 字节（正确但慢）
-                    200 -> readBody(response.body.byteStream(), position, buffer, offset, length)
+                    200 -> readBody(response.body.byteStream(), position, buffer, offset, length, onBytesRead)
 
                     416 -> -1
 
@@ -204,6 +205,7 @@ class WebDavFs(
             buffer: ByteArray,
             offset: Int,
             length: Int,
+            onBytesRead: ((Int) -> Unit)? = null,
         ): Int {
             var remaining = skip
             while (remaining > 0) {
@@ -219,6 +221,7 @@ class WebDavFs(
             while (done < length) {
                 val n = input.read(buffer, offset + done, length - done)
                 if (n == -1) break
+                if (n > 0) onBytesRead?.invoke(n)
                 done += n
             }
             return if (done == 0) -1 else done

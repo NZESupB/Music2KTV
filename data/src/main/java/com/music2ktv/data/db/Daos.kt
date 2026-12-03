@@ -165,15 +165,3 @@ interface LyricsDao {
         selected: Int,
     )
 }
-
-@Dao
-interface TemplateDao {
-    @Query("SELECT * FROM template ORDER BY id")
-    fun observe(): Flow<List<TemplateEntity>>
-
-    @Upsert
-    suspend fun save(entity: TemplateEntity)
-
-    @Query("DELETE FROM template WHERE id = :id")
-    suspend fun delete(id: String)
-}

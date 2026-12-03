@@ -18,6 +18,7 @@ import java.io.IOException
 class SourceDataSource(
     private val library: Library,
     private val sources: SourceRepository,
+    private val onRemoteBytesRead: ((Int) -> Unit)? = null,
 ) : BaseDataSource(true) {
     private var fs: SourceFs? = null
     private var source: CachedSource? = null
@@ -32,7 +33,7 @@ class SourceDataSource(
             val id = dataSpec.uri.lastPathSegment?.toLongOrNull() ?: throw IOException("无效歌曲地址")
             val song = runBlocking(Dispatchers.IO) { library.song(id) } ?: throw IOException("歌曲已被移除")
             val config = runBlocking(Dispatchers.IO) { sources.config(song.sourceId) }
-            val fileSystem = sources.openFs(config)
+            val fileSystem = sources.openFs(config, onRemoteBytesRead)
             fs = fileSystem
             source = CachedSource(fileSystem.openRandomAccess(song.path, song.size))
             if (dataSpec.position > song.size) throw IOException("播放位置超过文件长度")
