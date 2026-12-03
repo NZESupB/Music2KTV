@@ -119,4 +119,80 @@ class BufferingSpeedTrackerTest {
         assertEquals("512 KB/s", BufferingSpeedTracker.formatSpeed(512L * 1024L))
         assertEquals("1.5 MB/s", BufferingSpeedTracker.formatSpeed((1.5 * 1024 * 1024).toLong()))
     }
+
+    @Test
+    fun slowWholeBlockReadsReportActualRateAndHoldWhileNextBlockInFlight() {
+        var nowNs = 0L
+        val tracker = BufferingSpeedTracker(clockNs = { nowNs })
+        tracker.setBuffering(true)
+
+        // 首块 64 KiB 尚未返回前（~4s）必须返回 null，不能凭空伪造中间速率
+        tracker.setBlockingReadInFlight(true)
+        for (probeMs in listOf(0L, 1_000L, 2_500L, 3_900L)) {
+            nowNs = probeMs * 1_000_000L
+            assertNull("expected null before first block returns at ${probeMs}ms", tracker.sampleBytesPerSecond())
+        }
+
+        // 第 1 块耗时 4.0s 返回 65_536 B：实际速率为 16_384 B/s，绝不应按 250ms 最小窗虚高成 ~256 KB/s
+        nowNs = 4_000_000_000L
+        tracker.onTimedBytesRead(bytes = 65_536, elapsedNs = 4_000_000_000L)
+        tracker.setBlockingReadInFlight(false)
+        assertEquals(16_384L, tracker.sampleBytesPerSecond())
+
+        // 紧接着第 2 块开始阻塞读取（4.0s..8.0s），即使超过 2s 常规停滞阈值仍应稳态维持 16 KB/s
+        tracker.setBlockingReadInFlight(true)
+        for (probeMs in listOf(4_400L, 5_200L, 6_000L, 7_600L)) {
+            nowNs = probeMs * 1_000_000L
+            assertEquals("expected steady 16 KB/s during in-flight block 2 at ${probeMs}ms", 16_384L, tracker.sampleBytesPerSecond())
+        }
+
+        nowNs = 8_000_000_000L
+        tracker.onTimedBytesRead(bytes = 65_536, elapsedNs = 4_000_000_000L)
+        tracker.setBlockingReadInFlight(false)
+        assertEquals(16_384L, tracker.sampleBytesPerSecond())
+
+        // 若无后续块在途，超过默认 2s 停滞阈值即归空
+        nowNs += BufferingSpeedTracker.DEFAULT_STALL_TIMEOUT_NS
+        assertNull(tracker.sampleBytesPerSecond())
+
+        // 恢复后若第 3 块长期假死超过 2x 上一慢块容限（4s * 2 = 8s），仍会触发真停滞归空
+        nowNs += 500_000_000L
+        tracker.onTimedBytesRead(bytes = 65_536, elapsedNs = 4_000_000_000L)
+        assertEquals(16_384L, tracker.sampleBytesPerSecond())
+        tracker.setBlockingReadInFlight(true)
+        nowNs += 8_100_000_000L
+        assertNull(tracker.sampleBytesPerSecond())
+    }
+
+    @Test
+    fun fastWholeBlocksSeekAndPauseBehaveConsistently() {
+        var nowNs = 0L
+        val tracker = BufferingSpeedTracker(clockNs = { nowNs })
+        tracker.setBuffering(true)
+
+        // 正常快速整块读取：每 50ms 完成 65_536 B -> ~1.25 MB/s (1_310_720 B/s)
+        repeat(10) { step ->
+            nowNs = (step + 1) * 50_000_000L
+            tracker.onTimedBytesRead(bytes = 65_536, elapsedNs = 50_000_000L)
+        }
+        val fastRate = tracker.sampleBytesPerSecond()!!
+        assertTrue("expected ~1.31 MB/s but was $fastRate", fastRate in 1_250_000L..1_400_000L)
+
+        // 验证切到慢块后执行 seek 与暂停均能立刻清除在途状态与已确认速率
+        nowNs += 4_000_000_000L
+        tracker.onTimedBytesRead(bytes = 65_536, elapsedNs = 4_000_000_000L)
+        assertEquals(16_384L, tracker.sampleBytesPerSecond())
+
+        tracker.setBlockingReadInFlight(true)
+        tracker.resetForSeek()
+        assertNull(tracker.sampleBytesPerSecond())
+
+        nowNs += 4_000_000_000L
+        tracker.onTimedBytesRead(bytes = 65_536, elapsedNs = 4_000_000_000L)
+        tracker.setBlockingReadInFlight(true)
+        assertEquals(16_384L, tracker.sampleBytesPerSecond())
+
+        tracker.setBuffering(false)
+        assertNull(tracker.sampleBytesPerSecond())
+    }
 }

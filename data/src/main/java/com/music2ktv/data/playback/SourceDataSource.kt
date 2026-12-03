@@ -12,18 +12,42 @@ import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceFs
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.io.CachedSource
+import com.music2ktv.engine.io.RemoteReadObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.net.URI
 
+/** 提供给 [SourceDataSource] 的文件系统打开器，可透传整块或流式读取观测器。 */
+internal fun interface ObservedFsOpener {
+    fun open(
+        config: SourceConfig,
+        observer: RemoteReadObserver?,
+    ): SourceFs
+}
+
 /** Media3 加载线程使用，URI 只含数据库歌曲 id 与临时加载令牌，凭据不会出现在播放地址里。 */
 class SourceDataSource internal constructor(
     private val loadSong: suspend (Long) -> SongEntity?,
     private val loadConfig: suspend (Long) -> SourceConfig,
-    private val openFs: (SourceConfig, ((Int) -> Unit)?) -> SourceFs,
+    private val openObservedFs: ObservedFsOpener,
     private val sessionOpener: ((Long?) -> RemoteReadSession?)? = null,
 ) : BaseDataSource(true) {
+    internal constructor(
+        loadSong: suspend (Long) -> SongEntity?,
+        loadConfig: suspend (Long) -> SourceConfig,
+        openFs: (SourceConfig, ((Int) -> Unit)?) -> SourceFs,
+        sessionOpener: ((Long?) -> RemoteReadSession?)? = null,
+    ) : this(
+        loadSong = loadSong,
+        loadConfig = loadConfig,
+        openObservedFs =
+            ObservedFsOpener { config, observer ->
+                openFs(config, observer?.let { obs -> obs::onBytesRead })
+            },
+        sessionOpener = sessionOpener,
+    )
+
     internal constructor(
         library: Library,
         sources: SourceRepository,
@@ -31,7 +55,10 @@ class SourceDataSource internal constructor(
     ) : this(
         loadSong = library::song,
         loadConfig = sources::config,
-        openFs = sources::openFs,
+        openObservedFs =
+            ObservedFsOpener { config, observer ->
+                sources.openFs(config, readObserver = observer)
+            },
         sessionOpener = monitor::openRemoteSession,
     )
 
@@ -97,14 +124,29 @@ class SourceDataSource internal constructor(
             val config = runBlocking(Dispatchers.IO) { loadConfig(song.sourceId) }
             val session = if (config is SourceConfig.Local) null else sessionOpener?.invoke(loadToken)
             readSession = session
-            val onBytes: ((Int) -> Unit)? =
+            val observer: RemoteReadObserver? =
                 session?.let { boundSession ->
-                    { bytes ->
-                        val epoch = activeCallEpoch.get()
-                        if (epoch != null) boundSession.recordBytes(epoch, bytes)
+                    object : RemoteReadObserver {
+                        override fun onBytesRead(bytes: Int) {
+                            val epoch = activeCallEpoch.get()
+                            if (epoch != null) boundSession.recordBytes(epoch, bytes)
+                        }
+
+                        override fun setBlockingReadInFlight(inFlight: Boolean) {
+                            val epoch = activeCallEpoch.get()
+                            if (epoch != null) boundSession.setBlockingReadInFlight(epoch, inFlight)
+                        }
+
+                        override fun onTimedBytesRead(
+                            bytes: Int,
+                            elapsedNs: Long,
+                        ) {
+                            val epoch = activeCallEpoch.get()
+                            if (epoch != null) boundSession.recordTimedBytes(epoch, bytes, elapsedNs)
+                        }
                     }
                 }
-            val fileSystem = openFs(config, onBytes)
+            val fileSystem = openObservedFs.open(config, observer)
             fs = fileSystem
             source = CachedSource(fileSystem.openRandomAccess(song.path, song.size))
             if (startPosition < 0 || startPosition > song.size) throw IOException("播放位置超过文件长度")

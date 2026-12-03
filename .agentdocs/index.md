@@ -19,7 +19,7 @@
 - 纯逻辑（解析、匹配、DSP、KTV 布局度量、缓冲测速）一律放 `:engine`（纯 JVM，可直接 JUnit），不要放进 Android 模块。
 - Room 当前版本为 v3（`MIGRATION_2_3` 非破坏删除 `template` 表）；`Preferences` 移除 `templateId` 并以 `lyricFontSizeSp`（`24..72sp`）、`lyricFont`、`showTranslation` 持久化歌词显示偏好。
 - 手机沉浸式全屏由 `MainActivity`（仅 `isTouchDevice`）在 `onCreate`/`onResume`/`onWindowFocusChanged(true)` 及 `WindowInsets.ime` 收起后重施；TV `KtvScene` 的 `root.focusable` 仅在 `overlay == PlaybackOverlay.NONE` 时启用，避免嵌套焦点在浮层开启时消费首次返回键。
-- 远程缓冲测速回调 `onRemoteBytesRead` 仅允许由播放链路 `SourceDataSource` 传给 `WebDavFs` / `SmbFs` 实际载荷读取，不得计入 `LocalFs`、`CachedSource` 内存命中或扫描/封面/内嵌歌词请求。
+- 远程缓冲测速仅允许由播放链路 `SourceDataSource` 经 `PlaybackBufferingMonitor`（绑定 `mediaToken`/`openToken`/`readEpoch`）与 `RemoteReadObserver` 接入 `WebDavFs` / `SmbFs` 实际载荷（含 200/早起 206 跳过字节与 SMB 整块耗时），不得计入 `LocalFs`、`CachedSource` 内存命中或扫描/封面/内嵌歌词请求。
 - 标签解析统一走 `TagReader` + `RandomAccessSource`；远程源只需实现 `RandomAccessSource`，禁止为某个来源单独写解析逻辑。
 - 歌词统一解析为 `Lyrics`（`LrcParser`），候选匹配统一用 `LyricMatcher`，UI 染色进度统一用 `KaraokeProgress`。
 - 拼音使用 pinyin4j（TinyPinyin 不在 Maven Central，已弃用该方案）。

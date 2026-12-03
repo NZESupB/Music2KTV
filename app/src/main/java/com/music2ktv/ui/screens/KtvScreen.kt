@@ -65,7 +65,6 @@ import com.music2ktv.ui.ktv.KtvScene
 import com.music2ktv.ui.ktv.rememberArtwork
 import com.music2ktv.ui.theme.Palette
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlin.math.abs
 import android.view.KeyEvent as AndroidKeyEvent
 
 private enum class PlaybackOverlay { NONE, CONTROLS, QUICK, EXIT }
@@ -115,6 +114,7 @@ fun KtvScreen(
     val position = rememberPlaybackPosition(playback)
     var overlay by remember { mutableStateOf(PlaybackOverlay.NONE) }
     var plainOffset by remember(playback.song?.id) { mutableIntStateOf(0) }
+    var plainPageCount by remember(playback.song?.id, lyric.lyrics) { mutableIntStateOf(lyric.lyrics.lines.size) }
     val root = remember { FocusRequester() }
     var longPress by remember { mutableStateOf(false) }
     LaunchedEffect(overlay, isTouch) { if (!isTouch && overlay == PlaybackOverlay.NONE) root.requestFocus() }
@@ -163,11 +163,12 @@ fun KtvScreen(
                     !lyric.lyrics.synced &&
                     code in listOf(AndroidKeyEvent.KEYCODE_DPAD_UP, AndroidKeyEvent.KEYCODE_DPAD_DOWN) -> {
                     if (down) {
+                        val maxIdx = (maxOf(plainPageCount, lyric.lyrics.lines.size) - 1).coerceAtLeast(0)
                         plainOffset =
                             (
                                 plainOffset +
                                     if (code == AndroidKeyEvent.KEYCODE_DPAD_UP) -1 else 1
-                            ).coerceIn(0, (lyric.lyrics.lines.size - 1).coerceAtLeast(0))
+                            ).coerceIn(0, maxIdx)
                     }
                     true
                 }
@@ -198,13 +199,17 @@ fun KtvScreen(
         ambient = artwork.ambient,
         animate = animateScene,
         plainOffset = plainOffset,
+        onPlainPageCount = { count ->
+            plainPageCount = count
+            if (count > 0 && plainOffset >= count) plainOffset = count - 1
+        },
         bottomHudReserveDp = bottomHudReserveDp,
         topEndQrWidthDp = if (qrUrl != null) qrWidthDp else 0f,
         topEndQrHeightDp = if (qrUrl != null) qrHeightDp else 0f,
     ) {
         if (isTouch) {
-            val plainLinesCount = lyric.lyrics.lines.size
-            val enablePlainSwipe = !lyric.lyrics.synced && plainLinesCount > 0
+            val plainTotalPages = maxOf(plainPageCount, lyric.lyrics.lines.size)
+            val enablePlainSwipe = !lyric.lyrics.synced && plainTotalPages > 0
             Box(
                 Modifier
                     .fillMaxSize()
@@ -222,33 +227,27 @@ fun KtvScreen(
                                 if (overlay == PlaybackOverlay.NONE) overlay = PlaybackOverlay.QUICK
                             },
                         )
-                    }.pointerInput(enablePlainSwipe, plainLinesCount) {
+                    }.pointerInput(enablePlainSwipe, plainTotalPages) {
                         if (!enablePlainSwipe) return@pointerInput
                         val thresholdPx = 48.dp.toPx()
                         var totalDrag = 0f
-                        var flipped = false
                         detectVerticalDragGestures(
-                            onDragStart = {
-                                totalDrag = 0f
-                                flipped = false
-                            },
+                            onDragStart = { totalDrag = 0f },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
                                 totalDrag += dragAmount
-                                if (!flipped && abs(totalDrag) >= thresholdPx) {
-                                    val delta = if (totalDrag < 0f) 1 else -1
-                                    plainOffset = (plainOffset + delta).coerceIn(0, (plainLinesCount - 1).coerceAtLeast(0))
-                                    flipped = true
+                                val maxIdx = (plainTotalPages - 1).coerceAtLeast(0)
+                                while (totalDrag <= -thresholdPx) {
+                                    plainOffset = (plainOffset + 1).coerceIn(0, maxIdx)
+                                    totalDrag += thresholdPx
+                                }
+                                while (totalDrag >= thresholdPx) {
+                                    plainOffset = (plainOffset - 1).coerceIn(0, maxIdx)
+                                    totalDrag -= thresholdPx
                                 }
                             },
-                            onDragEnd = {
-                                totalDrag = 0f
-                                flipped = false
-                            },
-                            onDragCancel = {
-                                totalDrag = 0f
-                                flipped = false
-                            },
+                            onDragEnd = { totalDrag = 0f },
+                            onDragCancel = { totalDrag = 0f },
                         )
                     },
             )
@@ -328,7 +327,10 @@ fun KtvScreen(
                     )
                     Text(
                         if (!lyric.lyrics.synced && lyric.lyrics.lines.isNotEmpty()) {
-                            if (isTouch) "纯文本歌词 · 上下滑动翻行" else "纯文本歌词 · ↑↓翻行"
+                            val totalPages = maxOf(plainPageCount, lyric.lyrics.lines.size)
+                            val shownPage = (plainOffset + 1).coerceIn(1, totalPages)
+                            val baseHint = if (isTouch) "纯文本歌词 $shownPage/$totalPages · 上下滑动翻页" else "纯文本歌词 $shownPage/$totalPages · ↑↓翻页"
+                            baseHint
                         } else if (isTouch) {
                             "轻触控制 · 长按快捷设置 · 拖动进度条"
                         } else {

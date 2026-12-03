@@ -15,6 +15,8 @@ import com.hierynomus.smbj.auth.NtlmAuthenticator
 import com.hierynomus.smbj.common.SMBRuntimeException
 import com.hierynomus.smbj.share.DiskShare
 import com.music2ktv.engine.io.RandomAccessSource
+import com.music2ktv.engine.io.RemoteReadObserver
+import com.music2ktv.engine.io.asRemoteReadObserver
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.EnumSet
@@ -24,10 +26,35 @@ import java.util.EnumSet
  *
  * 共享状态（client/share）由 [lock] 保护；IO 操作在锁外执行，smbj 的同一会话支持并发请求。
  */
-class SmbFs(
+class SmbFs internal constructor(
     private val config: SourceConfig.Smb,
-    private val onBytesRead: ((Int) -> Unit)? = null,
+    private val readObserver: RemoteReadObserver?,
+    private val clockNs: () -> Long,
+    private val readBlockOverride: (
+        (path: String, smbPath: String, position: Long, buffer: ByteArray, offset: Int, length: Int) -> Int
+    )?,
 ) : SourceFs {
+    constructor(
+        config: SourceConfig.Smb,
+        onBytesRead: ((Int) -> Unit)? = null,
+    ) : this(
+        config = config,
+        readObserver = onBytesRead?.asRemoteReadObserver(),
+        clockNs = System::nanoTime,
+        readBlockOverride = null,
+    )
+
+    internal constructor(
+        config: SourceConfig.Smb,
+        readObserver: RemoteReadObserver?,
+        clockNs: () -> Long = System::nanoTime,
+    ) : this(
+        config = config,
+        readObserver = readObserver,
+        clockNs = clockNs,
+        readBlockOverride = null,
+    )
+
     private val lock = Any()
     private var client: SMBClient? = null
     private var share: DiskShare? = null
@@ -86,7 +113,11 @@ class SmbFs(
             if (length == 0) return 0
             if (size in 0..position) return -1
             val n =
-                withShare(path) { share ->
+                readBlockOverride?.let { reader ->
+                    measureBlockingRead(readObserver, clockNs) {
+                        reader(path, smbPath, position, buffer, offset, length)
+                    }
+                } ?: withShare(path) { share ->
                     share
                         .openFile(
                             smbPath,
@@ -95,10 +126,30 @@ class SmbFs(
                             SMB2ShareAccess.ALL,
                             SMB2CreateDisposition.FILE_OPEN,
                             null,
-                        ).use { it.read(buffer, position, offset, length) }
+                        ).use { file ->
+                            measureBlockingRead(readObserver, clockNs) {
+                                file.read(buffer, position, offset, length)
+                            }
+                        }
                 }
-            if (n > 0) onBytesRead?.invoke(n)
             return if (n <= 0) -1 else n
+        }
+    }
+
+    private inline fun measureBlockingRead(
+        observer: RemoteReadObserver?,
+        clock: () -> Long,
+        block: () -> Int,
+    ): Int {
+        observer?.setBlockingReadInFlight(true)
+        val startedNs = clock()
+        return try {
+            val n = block()
+            val elapsedNs = (clock() - startedNs).coerceAtLeast(0L)
+            if (n > 0) observer?.onTimedBytesRead(n, elapsedNs)
+            n
+        } finally {
+            observer?.setBlockingReadInFlight(false)
         }
     }
 

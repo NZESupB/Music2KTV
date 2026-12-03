@@ -1,5 +1,8 @@
 package com.music2ktv.engine.ktv
 
+import com.music2ktv.engine.lyrics.KaraokeProgress
+import com.music2ktv.engine.lyrics.LyricLine
+import com.music2ktv.engine.lyrics.LyricWord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -141,5 +144,98 @@ class KtvLayoutMetricsTest {
         assertEquals(listOf(1), planTiny.visibleIndices)
         assertTrue(planTiny.translationMaxLines >= 1)
         assertTrue(usedHeight(planTiny, 2f, scaledLine, scaledTrans) <= 88.5f)
+    }
+
+    @Test
+    fun longSyncedCurrentLinePagesReachFinalCharacterWithoutTruncationInNarrow340dpColumn() {
+        // 340dp 窄歌词栏、36sp 字号（即使缩到 65%=23.4sp，全角字每行约 14 字，80 字需 ~6 行 > maxLines=3）
+        val narrowWidthDp = 340f
+        val baseSp = 36f
+        val shrunkSp = maxOf(14f, baseSp * 0.65f)
+        val maxLines = 3
+        val long80 = "晚".repeat(79) + "角"
+        val long600 = "星".repeat(599) + "末"
+
+        fun wrapLineStarts(
+            text: String,
+            sp: Float,
+            widthDp: Float,
+        ): List<Int> {
+            val charsPerLine = (widthDp / sp).toInt().coerceAtLeast(1)
+            val starts = ArrayList<Int>()
+            var pos = 0
+            while (pos < text.length) {
+                starts += pos
+                pos += charsPerLine
+            }
+            return starts
+        }
+
+        // 先证实在 340dp 窄栏下即使缩到 65%（23.4sp），80 个全角字也超过 3 行（无法靠单页缩字完整显示）
+        assertTrue(wrapLineStarts(long80, shrunkSp, narrowWidthDp).size > maxLines)
+
+        for (sample in listOf(long80, long600)) {
+            val lineStarts = wrapLineStarts(sample, baseSp, narrowWidthDp)
+            assertTrue("expected multi-page wrap for len=${sample.length}", lineStarts.size > maxLines)
+
+            val pages = LyricPagePlanner.paginate(lineStarts, sample.length, maxLines)
+            assertTrue(pages.size >= 3)
+            assertEquals(0, pages.first().charStart)
+            assertEquals(sample.length, pages.last().charEndExclusive)
+            // 验证所有页连续拼接覆盖完整全文，无任何截断字符
+            val reconstructed = pages.joinToString("") { sample.substring(it.charStart, it.charEndExclusive) }
+            assertEquals(sample, reconstructed)
+            assertTrue(pages.all { (it.lineEndExclusive - it.lineStart) <= maxLines })
+
+            val lineTimed = LyricLine(startMs = 1_000L, endMs = 11_000L, text = sample)
+            // 起始时刻：显示第 0 页，尚未切换到末尾页
+            val startPage = LyricPagePlanner.pageForChars(pages, KaraokeProgress.sungChars(lineTimed, 1_000L))
+            assertEquals(pages.first(), startPage)
+
+            // 临近末尾时刻与结束时刻：可见子页已切换到末页，最后一个字落入可见区间内并可完成染色
+            val nearEndChars = KaraokeProgress.sungChars(lineTimed, 10_985L)
+            val nearEndPage = LyricPagePlanner.pageForChars(pages, nearEndChars)
+            val lastCharIndex = sample.length - 1
+            assertTrue(lastCharIndex in nearEndPage.charStart until nearEndPage.charEndExclusive)
+            assertEquals(sample.last(), sample[lastCharIndex])
+            assertTrue(nearEndChars > nearEndPage.charStart)
+            assertTrue(nearEndChars < sample.length)
+
+            // 全行时间轴推演至少命中首页与末页，不会跳过任何分页字符区间
+            val visitedPages =
+                (1_000L..11_000L step 50L)
+                    .map { pos -> LyricPagePlanner.pageForChars(pages, KaraokeProgress.sungChars(lineTimed, pos)) }
+                    .toSet()
+            assertEquals(pages.toSet(), visitedPages)
+
+            val endChars = KaraokeProgress.sungChars(lineTimed, 11_000L)
+            val endPage = LyricPagePlanner.pageForChars(pages, endChars)
+            assertEquals(pages.last(), endPage)
+            assertEquals(sample.length.toFloat(), endChars, 0.001f)
+        }
+
+        // 逐字时间轴（YRC/增强 LRC）同样在对应字时间点切入末页并覆盖最后一个字
+        val wordText = "风".repeat(79) + "尾"
+        val words =
+            wordText.mapIndexed { idx, ch ->
+                LyricWord(startMs = idx * 100L, endMs = (idx + 1) * 100L, text = ch.toString())
+            }
+        val wordLine = LyricLine(startMs = 0L, endMs = 8_000L, text = wordText, words = words)
+        val wordPages = LyricPagePlanner.paginate(wrapLineStarts(wordText, baseSp, narrowWidthDp), wordText.length, maxLines)
+        val atLastWord = LyricPagePlanner.pageForChars(wordPages, KaraokeProgress.sungChars(wordLine, 7_950L))
+        assertEquals(wordPages.last(), atLastWord)
+        assertTrue((wordText.length - 1) in atLastWord.charStart until atLastWord.charEndExclusive)
+    }
+
+    @Test
+    fun plainTextPaginationSplitsOverlongLinesWithoutDroppingCharacters() {
+        val text = "甲".repeat(80) + "终"
+        val charsPerLine = 9 // ~340dp / 36sp
+        val starts = (0 until text.length step charsPerLine).toList()
+        val pages = LyricPagePlanner.paginate(starts, text.length, maxLinesPerPage = 2)
+        assertTrue(pages.size >= 4)
+        val slices = pages.map { text.substring(it.charStart, it.charEndExclusive) }
+        assertEquals(text, slices.joinToString(""))
+        assertEquals('终', slices.last().last())
     }
 }

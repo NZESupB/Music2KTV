@@ -11,6 +11,19 @@ internal interface RemoteReadSession : Closeable {
         callEpoch: Long,
         bytes: Int,
     )
+
+    fun setBlockingReadInFlight(
+        callEpoch: Long,
+        inFlight: Boolean,
+    ) {}
+
+    fun recordTimedBytes(
+        callEpoch: Long,
+        bytes: Int,
+        elapsedNs: Long,
+    ) {
+        recordBytes(callEpoch, bytes)
+    }
 }
 
 /**
@@ -165,22 +178,44 @@ internal class PlaybackBufferingMonitor(
                 }
             }
 
+        private fun isCallValidLocked(callEpoch: Long): Boolean =
+            !closed &&
+                meteringAllowed &&
+                mediaToken == activeMediaToken &&
+                openToken == activeOpenToken &&
+                callEpoch != INVALID_EPOCH &&
+                callEpoch == readEpoch
+
         override fun recordBytes(
             callEpoch: Long,
             bytes: Int,
         ) {
             if (bytes <= 0) return
             synchronized(lock) {
-                if (closed ||
-                    !meteringAllowed ||
-                    mediaToken != activeMediaToken ||
-                    openToken != activeOpenToken ||
-                    callEpoch == INVALID_EPOCH ||
-                    callEpoch != readEpoch
-                ) {
-                    return@synchronized
-                }
+                if (!isCallValidLocked(callEpoch)) return@synchronized
                 tracker.onBytesRead(bytes)
+            }
+        }
+
+        override fun setBlockingReadInFlight(
+            callEpoch: Long,
+            inFlight: Boolean,
+        ) {
+            synchronized(lock) {
+                if (!isCallValidLocked(callEpoch)) return@synchronized
+                tracker.setBlockingReadInFlight(inFlight)
+            }
+        }
+
+        override fun recordTimedBytes(
+            callEpoch: Long,
+            bytes: Int,
+            elapsedNs: Long,
+        ) {
+            if (bytes <= 0) return
+            synchronized(lock) {
+                if (!isCallValidLocked(callEpoch)) return@synchronized
+                tracker.onTimedBytesRead(bytes, elapsedNs)
             }
         }
 

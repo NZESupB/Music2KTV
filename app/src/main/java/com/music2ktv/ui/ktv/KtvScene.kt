@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -71,6 +72,8 @@ import com.music2ktv.engine.image.AmbientColors
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.ktv.LyricLineSlot
+import com.music2ktv.engine.ktv.LyricPage
+import com.music2ktv.engine.ktv.LyricPagePlanner
 import com.music2ktv.engine.ktv.SpectrumLevels
 import com.music2ktv.engine.lyrics.KaraokeProgress
 import com.music2ktv.engine.lyrics.LyricLine
@@ -107,6 +110,7 @@ fun KtvScene(
     ambient: AmbientColors? = null,
     animate: Boolean = true,
     plainOffset: Int = 0,
+    onPlainPageCount: (Int) -> Unit = {},
     bottomHudReserveDp: Float = 0f,
     topEndQrWidthDp: Float = 0f,
     topEndQrHeightDp: Float = 0f,
@@ -326,6 +330,7 @@ fun KtvScene(
                             showTranslation = showTranslation,
                             index = index,
                             plainOffset = plainOffset,
+                            onPlainPageCount = onPlainPageCount,
                             positionMs = positionMs,
                             availableWidth = rightPaneWidth,
                             availableHeight = lyricsAvailableHeight,
@@ -487,6 +492,7 @@ private fun LyricColumn(
     showTranslation: Boolean,
     index: Int,
     plainOffset: Int,
+    onPlainPageCount: (Int) -> Unit,
     positionMs: () -> Long,
     availableWidth: Dp,
     availableHeight: Dp,
@@ -496,6 +502,7 @@ private fun LyricColumn(
     if (availableHeight <= 0.dp || availableWidth <= 0.dp) return
     val density = LocalDensity.current
     if (lyrics.lines.isEmpty()) {
+        LaunchedEffect(Unit) { onPlainPageCount(0) }
         val symbolSize = minOf(64f, (availableHeight.value * 0.34f) / density.fontScale.coerceAtLeast(1f)).coerceAtLeast(18f).sp
         Box(modifier, contentAlignment = Alignment.CenterStart) {
             Text("♪", color = Color.White.copy(alpha = 0.55f), fontSize = symbolSize)
@@ -508,16 +515,68 @@ private fun LyricColumn(
             LyricFont.SERIF -> FontFamily.Serif
             LyricFont.MONOSPACE -> FontFamily.Monospace
         }
+    val measurer = rememberTextMeasurer(cacheSize = 24)
+    val widthPx = with(density) { availableWidth.roundToPx().coerceAtLeast(1) }
+    val plainChunkMaxLines =
+        when {
+            availableHeight.value < 120f -> 1
+            availableHeight.value < 230f -> 2
+            else -> 3
+        }
+    val displayLines =
+        remember(lyrics, fontSizeSp, fontFamily, widthPx, plainChunkMaxLines, density.fontScale, density.density) {
+            if (lyrics.synced) {
+                lyrics.lines
+            } else {
+                val style =
+                    TextStyle(
+                        fontSize = fontSizeSp.toFloat().coerceAtLeast(14f).sp,
+                        lineHeight = (fontSizeSp.toFloat().coerceAtLeast(14f) * LyricLayoutMetrics.LINE_HEIGHT_FACTOR).sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = fontFamily,
+                    )
+                lyrics.lines.flatMap { line ->
+                    if (line.text.isEmpty()) {
+                        listOf(line)
+                    } else {
+                        val measured =
+                            measurer.measure(
+                                text = AnnotatedString(line.text),
+                                style = style,
+                                softWrap = true,
+                                overflow = TextOverflow.Clip,
+                                maxLines = Int.MAX_VALUE,
+                                constraints = Constraints(maxWidth = widthPx),
+                            )
+                        if (measured.lineCount <= plainChunkMaxLines) {
+                            listOf(line)
+                        } else {
+                            val starts = List(measured.lineCount) { measured.getLineStart(it) }
+                            LyricPagePlanner.paginate(starts, line.text.length, plainChunkMaxLines).map { page ->
+                                LyricLine(0L, 0L, line.text.substring(page.charStart, page.charEndExclusive))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    val effectivePlainOffset =
+        if (lyrics.synced) {
+            0
+        } else {
+            LaunchedEffect(displayLines.size) { onPlainPageCount(displayLines.size) }
+            plainOffset.coerceIn(0, (displayLines.size - 1).coerceAtLeast(0))
+        }
     val candidateIndices =
-        remember(lyrics.synced, lyrics.lines.size, index, plainOffset) {
+        remember(lyrics.synced, displayLines.size, index, effectivePlainOffset) {
             when {
-                !lyrics.synced -> (plainOffset until minOf(plainOffset + 4, lyrics.lines.size)).toList()
+                !lyrics.synced -> (effectivePlainOffset until minOf(effectivePlainOffset + 4, displayLines.size)).toList()
                 else -> listOf(index - 1, index, index + 1, index + 2).filter { it >= 0 }
-            }.filter { it in lyrics.lines.indices }
+            }.filter { it in displayLines.indices }
         }
     val candidates =
-        remember(candidateIndices, lyrics, showTranslation, index, plainOffset) {
-            val activeIdx = if (lyrics.synced) index else plainOffset
+        remember(candidateIndices, displayLines, lyrics.synced, showTranslation, index, effectivePlainOffset) {
+            val activeIdx = if (lyrics.synced) index else effectivePlainOffset
             candidateIndices.map { n ->
                 val active = n == activeIdx
                 val weight =
@@ -529,7 +588,7 @@ private fun LyricColumn(
                 val hasTranslation =
                     showTranslation &&
                         active &&
-                        !lyrics.lines[n].translation.isNullOrBlank()
+                        !displayLines[n].translation.isNullOrBlank()
                 LyricLineSlot(
                     lineIndex = n,
                     isCurrent = active,
@@ -538,17 +597,15 @@ private fun LyricColumn(
                 )
             }
         }
-    val measurer = rememberTextMeasurer(cacheSize = 24)
-    val widthPx = with(density) { availableWidth.roundToPx().coerceAtLeast(1) }
     val plan =
-        remember(fontSizeSp, fontFamily, availableHeight, availableWidth, density.fontScale, candidates, lyrics) {
+        remember(fontSizeSp, fontFamily, availableHeight, availableWidth, density.fontScale, candidates, displayLines) {
             LyricLayoutMetrics.plan(
                 requestedSp = fontSizeSp,
                 availableHeightDp = availableHeight.value,
                 fontScale = density.fontScale,
                 candidates = candidates,
                 measureLineDp = { lineIndex, lineSp, isCurrent, maxLines ->
-                    val text = lyrics.lines[lineIndex].text.take(500)
+                    val text = displayLines[lineIndex].text
                     val style =
                         TextStyle(
                             fontSize = lineSp.sp,
@@ -561,7 +618,7 @@ private fun LyricColumn(
                             text = AnnotatedString(text),
                             style = style,
                             softWrap = true,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = if (isCurrent) TextOverflow.Clip else TextOverflow.Ellipsis,
                             maxLines = maxLines,
                             constraints = Constraints(maxWidth = widthPx),
                         )
@@ -572,7 +629,7 @@ private fun LyricColumn(
                     }
                 },
                 measureTranslationDp = { lineIndex, translationSp, maxLines ->
-                    val trans = lyrics.lines[lineIndex].translation.orEmpty()
+                    val trans = displayLines[lineIndex].translation.orEmpty()
                     if (trans.isEmpty() || maxLines <= 0) return@plan 0f
                     val style =
                         TextStyle(
@@ -598,7 +655,7 @@ private fun LyricColumn(
             )
         }
     val slotByIndex = remember(candidates) { candidates.associateBy { it.lineIndex } }
-    val activeIdx = if (lyrics.synced) index else plainOffset
+    val activeIdx = if (lyrics.synced) index else effectivePlainOffset
     Column(modifier, verticalArrangement = Arrangement.spacedBy(plan.lineSpacingDp.dp)) {
         plan.visibleIndices.forEach { n ->
             val slot = slotByIndex.getValue(n)
@@ -606,7 +663,7 @@ private fun LyricColumn(
             val maxLines = if (slot.isCurrent) plan.lyricMaxLines else plan.contextMaxLines
             val contextAlpha = if (n == activeIdx + 1) 0.48f else 0.34f
             KaraokeLine(
-                line = lyrics.lines[n],
+                line = displayLines[n],
                 fontFamily = fontFamily,
                 fontSizeSp = lineSp,
                 maxLines = maxLines,
@@ -618,7 +675,7 @@ private fun LyricColumn(
                 accentColor = accentColor,
             )
             if (slot.hasTranslation && plan.translationMaxLines > 0) {
-                lyrics.lines[n].translation?.let { trans ->
+                displayLines[n].translation?.let { trans ->
                     Text(
                         text = trans,
                         color = Color.White.copy(alpha = 0.82f),
@@ -640,6 +697,12 @@ private fun LyricColumn(
     }
 }
 
+private data class MeasuredKaraokeText(
+    val layout: androidx.compose.ui.text.TextLayoutResult,
+    val pages: List<LyricPage>,
+    val canvasHeightPx: Int,
+)
+
 @Composable
 private fun KaraokeLine(
     line: LyricLine,
@@ -655,37 +718,89 @@ private fun KaraokeLine(
 ) {
     val measurer = rememberTextMeasurer(cacheSize = 12)
     val density = LocalDensity.current
-    val text = line.text.take(500)
-    val layout =
+    val text = line.text
+    val presentation =
         remember(text, fontFamily, fontSizeSp, maxLines, widthPx, isCurrent, density.fontScale, density.density) {
             val weight = if (isCurrent) FontWeight.Bold else FontWeight.Medium
 
-            fun measureAt(sp: Float) =
-                measurer.measure(
-                    text = AnnotatedString(text),
-                    style =
-                        TextStyle(
-                            fontSize = sp.sp,
-                            lineHeight = (sp * LyricLayoutMetrics.LINE_HEIGHT_FACTOR).sp,
-                            fontWeight = weight,
-                            fontFamily = fontFamily,
-                        ),
-                    softWrap = true,
-                    overflow = TextOverflow.Ellipsis,
-                    maxLines = maxLines,
-                    constraints = Constraints(maxWidth = widthPx),
+            fun measureClipped(
+                sp: Float,
+                lineCap: Int,
+                overflow: TextOverflow,
+            ) = measurer.measure(
+                text = AnnotatedString(text),
+                style =
+                    TextStyle(
+                        fontSize = sp.sp,
+                        lineHeight = (sp * LyricLayoutMetrics.LINE_HEIGHT_FACTOR).sp,
+                        fontWeight = weight,
+                        fontFamily = fontFamily,
+                    ),
+                softWrap = true,
+                overflow = overflow,
+                maxLines = lineCap,
+                constraints = Constraints(maxWidth = widthPx),
+            )
+
+            val first = measureClipped(fontSizeSp, maxLines, TextOverflow.Ellipsis)
+            if (!first.hasVisualOverflow) {
+                MeasuredKaraokeText(
+                    layout = first,
+                    pages = listOf(LyricPage(0, first.lineCount.coerceAtLeast(1), 0, text.length)),
+                    canvasHeightPx = first.size.height,
                 )
-            val first = measureAt(fontSizeSp)
-            if (!first.hasVisualOverflow || fontSizeSp <= 14f) {
-                first
+            } else if (!isCurrent) {
+                val chosen =
+                    if (fontSizeSp <= 14f) {
+                        first
+                    } else {
+                        var lo = maxOf(14f, fontSizeSp * 0.65f)
+                        var hi = fontSizeSp
+                        repeat(6) {
+                            val mid = (lo + hi) * 0.5f
+                            if (measureClipped(mid, maxLines, TextOverflow.Ellipsis).hasVisualOverflow) hi = mid else lo = mid
+                        }
+                        measureClipped(lo, maxLines, TextOverflow.Ellipsis)
+                    }
+                MeasuredKaraokeText(
+                    layout = chosen,
+                    pages = listOf(LyricPage(0, chosen.lineCount.coerceAtLeast(1), 0, text.length)),
+                    canvasHeightPx = chosen.size.height,
+                )
             } else {
-                var lo = maxOf(14f, fontSizeSp * 0.65f)
-                var hi = fontSizeSp
-                repeat(6) {
-                    val mid = (lo + hi) * 0.5f
-                    if (measureAt(mid).hasVisualOverflow) hi = mid else lo = mid
+                // 当前行优先微缩以求单页完整；若缩至 65% 仍溢出则不截断，改用原规划字号整句分页
+                val minShrinkSp = maxOf(14f, fontSizeSp * 0.65f)
+                val shrunkFits =
+                    fontSizeSp > 14f && !measureClipped(minShrinkSp, maxLines, TextOverflow.Ellipsis).hasVisualOverflow
+                if (shrunkFits) {
+                    var lo = minShrinkSp
+                    var hi = fontSizeSp
+                    repeat(6) {
+                        val mid = (lo + hi) * 0.5f
+                        if (measureClipped(mid, maxLines, TextOverflow.Ellipsis).hasVisualOverflow) hi = mid else lo = mid
+                    }
+                    val chosen = measureClipped(lo, maxLines, TextOverflow.Clip)
+                    MeasuredKaraokeText(
+                        layout = chosen,
+                        pages = listOf(LyricPage(0, chosen.lineCount.coerceAtLeast(1), 0, text.length)),
+                        canvasHeightPx = chosen.size.height,
+                    )
+                } else {
+                    val full = measureClipped(fontSizeSp, Int.MAX_VALUE, TextOverflow.Clip)
+                    val starts = List(full.lineCount) { full.getLineStart(it) }
+                    val pages = LyricPagePlanner.paginate(starts, text.length, maxLines)
+                    val pageHeight =
+                        pages.maxOfOrNull { page ->
+                            val top = full.getLineTop(page.lineStart)
+                            val bottom = full.getLineBottom(page.lineEndExclusive - 1)
+                            kotlin.math.ceil((bottom - top).toDouble()).toInt()
+                        } ?: full.size.height
+                    MeasuredKaraokeText(
+                        layout = full,
+                        pages = pages,
+                        canvasHeightPx = pageHeight.coerceAtLeast(1),
+                    )
                 }
-                measureAt(lo)
             }
         }
     val unsungColor =
@@ -701,39 +816,55 @@ private fun KaraokeLine(
             if (isCurrent) Shadow(Color.Black.copy(alpha = 0.45f), Offset(0f, 1.5f), 4f) else null
         }
     val sungGlow = remember(accentColor) { Shadow(accentColor.copy(alpha = 0.85f), blurRadius = 10f) }
-    val canvasHeightDp = with(density) { layout.size.height.toDp() }
+    val canvasHeightDp = with(density) { presentation.canvasHeightPx.toDp() }
+    val layout = presentation.layout
+    val pages = presentation.pages
     Canvas(Modifier.fillMaxWidth().height(canvasHeightDp)) {
-        drawText(layout, unsungColor, topLeft = Offset.Zero, shadow = baseShadow, drawStyle = Fill)
-        if (isCurrent && synced && text.isNotEmpty()) {
-            val chars = KaraokeProgress.sungChars(line, positionMs()).coerceIn(0f, text.length.toFloat())
-            for (lineIdx in 0 until layout.lineCount) {
-                val lineStart = layout.getLineStart(lineIdx)
-                val lineEnd = layout.getLineEnd(lineIdx, visibleEnd = true)
-                if (chars <= lineStart) break
-                val top = layout.getLineTop(lineIdx)
-                val bottom = layout.getLineBottom(lineIdx)
-                val left = layout.getLineLeft(lineIdx)
-                val right = layout.getLineRight(lineIdx)
-                val sungRight =
-                    if (chars >= lineEnd || lineEnd <= lineStart) {
-                        right
-                    } else {
-                        val whole = chars.toInt().coerceIn(lineStart, (lineEnd - 1).coerceAtLeast(lineStart))
-                        val frac = (chars - whole).coerceIn(0f, 1f)
-                        val l = layout.getHorizontalPosition(whole, true)
-                        val r =
-                            if (whole + 1 < lineEnd &&
-                                whole + 1 <= text.length
-                            ) {
-                                layout.getHorizontalPosition(whole + 1, true)
-                            } else {
+        val chars =
+            if (isCurrent && synced && text.isNotEmpty()) {
+                KaraokeProgress.sungChars(line, positionMs()).coerceIn(0f, text.length.toFloat())
+            } else {
+                0f
+            }
+        val activePage = if (pages.size <= 1) pages.first() else LyricPagePlanner.pageForChars(pages, chars)
+        val pageTop = layout.getLineTop(activePage.lineStart)
+        val pageBottom = layout.getLineBottom(activePage.lineEndExclusive - 1)
+        val clipTop = if (activePage.lineStart == 0) -16f else 0f
+        val clipBottom = (pageBottom - pageTop) + if (activePage.lineEndExclusive == layout.lineCount) 16f else 0f
+        clipRect(left = -16f, top = clipTop, right = size.width + 16f, bottom = clipBottom) {
+            translate(top = -pageTop) {
+                drawText(layout, unsungColor, topLeft = Offset.Zero, shadow = baseShadow, drawStyle = Fill)
+                if (isCurrent && synced && text.isNotEmpty()) {
+                    for (lineIdx in activePage.lineStart until activePage.lineEndExclusive) {
+                        val lineStart = layout.getLineStart(lineIdx)
+                        val lineEnd = layout.getLineEnd(lineIdx, visibleEnd = true)
+                        if (chars <= lineStart) break
+                        val top = layout.getLineTop(lineIdx)
+                        val bottom = layout.getLineBottom(lineIdx)
+                        val left = layout.getLineLeft(lineIdx)
+                        val right = layout.getLineRight(lineIdx)
+                        val sungRight =
+                            if (chars >= lineEnd || lineEnd <= lineStart) {
                                 right
+                            } else {
+                                val whole = chars.toInt().coerceIn(lineStart, (lineEnd - 1).coerceAtLeast(lineStart))
+                                val frac = (chars - whole).coerceIn(0f, 1f)
+                                val l = layout.getHorizontalPosition(whole, true)
+                                val r =
+                                    if (whole + 1 < lineEnd &&
+                                        whole + 1 <= text.length
+                                    ) {
+                                        layout.getHorizontalPosition(whole + 1, true)
+                                    } else {
+                                        right
+                                    }
+                                (l + (r - l) * frac).coerceIn(left, right)
                             }
-                        (l + (r - l) * frac).coerceIn(left, right)
-                    }
-                if (sungRight > left) {
-                    clipRect(left = left, top = top, right = sungRight, bottom = bottom) {
-                        drawText(layout, Color.White, topLeft = Offset.Zero, shadow = sungGlow, drawStyle = Fill)
+                        if (sungRight > left) {
+                            clipRect(left = left, top = top, right = sungRight, bottom = bottom) {
+                                drawText(layout, Color.White, topLeft = Offset.Zero, shadow = sungGlow, drawStyle = Fill)
+                            }
+                        }
                     }
                 }
             }

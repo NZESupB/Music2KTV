@@ -44,6 +44,55 @@ data class KtvSceneVerticalSpace(
     val compactNotes: Boolean,
 )
 
+/** 换行后当前行或纯文本分页切片：字符区间为半开区间 `[charStart, charEndExclusive)`。 */
+data class LyricPage(
+    val lineStart: Int,
+    val lineEndExclusive: Int,
+    val charStart: Int,
+    val charEndExclusive: Int,
+)
+
+/** 按可用行数上限切分已换行视觉行，并根据卡拉 OK 已唱字符进度定位当前可见子页。 */
+object LyricPagePlanner {
+    fun paginate(
+        lineStarts: List<Int>,
+        totalChars: Int,
+        maxLinesPerPage: Int,
+    ): List<LyricPage> {
+        val safeTotal = totalChars.coerceAtLeast(0)
+        if (lineStarts.isEmpty()) {
+            return listOf(LyricPage(0, 1, 0, safeTotal))
+        }
+        val cap = maxLinesPerPage.coerceAtLeast(1)
+        val pages = ArrayList<LyricPage>((lineStarts.size + cap - 1) / cap)
+        var start = 0
+        while (start < lineStarts.size) {
+            val end = minOf(start + cap, lineStarts.size)
+            val charStart = lineStarts[start].coerceIn(0, safeTotal)
+            val charEnd =
+                if (end < lineStarts.size) {
+                    lineStarts[end].coerceIn(charStart, safeTotal)
+                } else {
+                    safeTotal
+                }
+            pages += LyricPage(start, end, charStart, charEnd)
+            start = end
+        }
+        return pages
+    }
+
+    fun pageForChars(
+        pages: List<LyricPage>,
+        sungChars: Float,
+    ): LyricPage {
+        if (pages.isEmpty()) return LyricPage(0, 1, 0, 0)
+        for (i in 0 until pages.lastIndex) {
+            if (sungChars < pages[i].charEndExclusive) return pages[i]
+        }
+        return pages.last()
+    }
+}
+
 /** 固定演唱布局的垂直留白与多行换行歌词预算规划。 */
 object LyricLayoutMetrics {
     const val DEFAULT_FONT_SIZE_SP = 36

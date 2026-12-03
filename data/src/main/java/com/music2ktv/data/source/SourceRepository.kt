@@ -5,6 +5,8 @@ import com.music2ktv.data.db.MusicDatabase
 import com.music2ktv.data.db.SourceEntity
 import com.music2ktv.data.db.SourceType
 import com.music2ktv.data.security.CredentialCipher
+import com.music2ktv.engine.io.RemoteReadObserver
+import com.music2ktv.engine.io.asRemoteReadObserver
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import java.io.IOException
@@ -109,13 +111,19 @@ class SourceRepository(
     fun openFs(
         config: SourceConfig,
         onRemoteBytesRead: ((Int) -> Unit)? = null,
+    ): SourceFs = openFs(config, readObserver = onRemoteBytesRead?.asRemoteReadObserver())
+
+    internal fun openFs(
+        config: SourceConfig,
+        readObserver: RemoteReadObserver?,
+        clockNs: () -> Long = System::nanoTime,
     ): SourceFs =
         when (config) {
             is SourceConfig.Local -> {
                 if (!StorageVolumes.hasAccess(context)) throw IOException("缺少存储权限，请在「添加数据源 → U 盘 / 本地」中重新授权")
                 LocalFs(java.io.File(config.rootPath))
             }
-            is SourceConfig.WebDav -> WebDavFs(config, onBytesRead = onRemoteBytesRead)
-            is SourceConfig.Smb -> SmbFs(config, onBytesRead = onRemoteBytesRead)
+            is SourceConfig.WebDav -> WebDavFs(config, onBytesRead = readObserver?.let { obs -> obs::onBytesRead })
+            is SourceConfig.Smb -> SmbFs(config, readObserver = readObserver, clockNs = clockNs)
         }
 }

@@ -3,6 +3,7 @@ package com.music2ktv.data.playback
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.source.FsEntry
 import com.music2ktv.data.source.LocalFs
+import com.music2ktv.data.source.SmbFs
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceFs
 import com.music2ktv.data.source.WebDavFs
@@ -535,6 +536,261 @@ class PlaybackBufferingMonitorTest {
         } finally {
             executor.shutdownNow()
             source.close()
+        }
+    }
+
+    @Test
+    fun slowSmbWholeBlockThroughMonitorReportsTrueRateExcludesCacheHitsAndResetsOnSeek() {
+        val nowNs = AtomicLong(0L)
+        val monitor =
+            PlaybackBufferingMonitor(
+                clockNs = { nowNs.get() },
+                publishIntervalNs = 0L,
+                tracker = BufferingSpeedTracker(clockNs = { nowNs.get() }),
+            )
+        val blockSize = 64 * 1024
+        val totalSize = blockSize * 4L
+        val smbConfig = SourceConfig.Smb("192.168.1.20", 445, "music", "", null, null, null)
+        val song = testSong(id = 91L, sourceId = 3L, path = "/smb_slow.mp3", size = totalSize)
+
+        var duringBlock0Checked = false
+        var duringBlock1MidRate: Long? = null
+        val source =
+            SourceDataSource(
+                loadSong = { id -> if (id == song.id) song else null },
+                loadConfig = { smbConfig },
+                openObservedFs = { config, observer ->
+                    SmbFs(
+                        config = config as SourceConfig.Smb,
+                        readObserver = observer,
+                        clockNs = { nowNs.get() },
+                        readBlockOverride = { _, _, position, buffer, offset, length ->
+                            when (position) {
+                                0L -> {
+                                    // 第 0 块尚未读完时推进 3s，UI 轮询必须为 null
+                                    nowNs.addAndGet(3_000_000_000L)
+                                    duringBlock0Checked = monitor.syncState(true) == null
+                                    nowNs.addAndGet(1_000_000_000L)
+                                }
+                                else -> {
+                                    // 第 1 块读到第 2.5s 时虽已超过默认 2s stallTimeout，仍在途维持 ~16 KB/s
+                                    nowNs.addAndGet(2_500_000_000L)
+                                    duringBlock1MidRate = monitor.syncState(true)
+                                    nowNs.addAndGet(1_500_000_000L)
+                                }
+                            }
+                            for (i in 0 until length) {
+                                buffer[offset + i] = ((position + i) and 0xFF).toByte()
+                            }
+                            length
+                        },
+                    )
+                },
+                sessionOpener = monitor::openRemoteSession,
+            )
+
+        try {
+            val token = monitor.prepareSongLoad()
+            monitor.activateMedia(token)
+            source.openRequest(SourceDataSource.buildSongUri(song.id, token))
+            assertNull(monitor.syncState(true))
+
+            // 读第 0 块头 1024B 触发 CachedSource 拉取整块 64 KiB（耗时 4s）
+            val small = ByteArray(1024)
+            assertEquals(1024, source.read(small, 0, small.size))
+            assertTrue("expected null before first SMB block completed", duringBlock0Checked)
+            val rateAfterBlock0 = monitor.syncState(true)!!
+            assertEquals("16 KB/s", BufferingSpeedTracker.formatSpeed(rateAfterBlock0))
+            assertEquals(16_384L, rateAfterBlock0)
+
+            // 同块缓存命中不再触发底层 read，也不能污染速率；空转 2.5s 触发无在途停滞归 null
+            assertEquals(1024, source.read(small, 0, small.size))
+            nowNs.addAndGet(2_500_000_000L)
+            assertNull(monitor.syncState(true))
+
+            // 读完剩余缓存后触发第 1 块：先重新获得 1 块确认速率，再跨入第 2 块在途保持
+            val restOfBlock0 = ByteArray(blockSize - 2048)
+            assertEquals(restOfBlock0.size, source.read(restOfBlock0, 0, restOfBlock0.size))
+            // 此处读第 1 块（4s）
+            val block1Read = ByteArray(blockSize)
+            assertEquals(blockSize, source.read(block1Read, 0, block1Read.size))
+            assertEquals(16_384L, monitor.syncState(true))
+
+            // 读第 2 块（耗时 4s），途中第 2.5s 采样仍应维持 16_384 B/s
+            assertEquals(blockSize, source.read(block1Read, 0, block1Read.size))
+            assertEquals(16_384L, duringBlock1MidRate)
+            assertEquals(16_384L, monitor.syncState(true))
+
+            // Seek 必须立刻清空已确认的 16 KB/s，且在就绪/暂停时彻底归空
+            monitor.onSeek(activateIfPlaying = true)
+            assertNull(monitor.syncState(true))
+            assertNull(monitor.syncState(false))
+        } finally {
+            source.close()
+        }
+    }
+
+    @Test
+    fun staleInFlightSlowSmbBlockIsDiscardedOnSeekAndSongSwitch() {
+        val nowNs = AtomicLong(0L)
+        val monitor =
+            PlaybackBufferingMonitor(
+                clockNs = { nowNs.get() },
+                publishIntervalNs = 0L,
+                tracker = BufferingSpeedTracker(clockNs = { nowNs.get() }),
+            )
+        val blockSize = 64 * 1024
+        val smbConfig = SourceConfig.Smb("192.168.1.20", 445, "music", "", null, null, null)
+        val smbSong = testSong(id = 92L, sourceId = 3L, path = "/smb_stale.mp3", size = blockSize * 2L)
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "m2k-smb-switch-${System.nanoTime()}").apply { mkdirs() }
+        val localFile = File(tempDir, "local.mp3").apply { writeBytes(ByteArray(blockSize) { 7 }) }
+        val localConfig = SourceConfig.Local(tempDir.absolutePath)
+        val localSong = testSong(id = 93L, sourceId = 4L, path = localFile.name, size = blockSize.toLong())
+
+        val block1Entered = CountDownLatch(1)
+        val releaseBlock1 = CountDownLatch(1)
+        val block1Done = CountDownLatch(1)
+        val smbSource =
+            SourceDataSource(
+                loadSong = { id -> if (id == smbSong.id) smbSong else localSong },
+                loadConfig = { sid -> if (sid == smbSong.sourceId) smbConfig else localConfig },
+                openObservedFs = { cfg, obs ->
+                    SmbFs(
+                        config = cfg as SourceConfig.Smb,
+                        readObserver = obs,
+                        clockNs = { nowNs.get() },
+                        readBlockOverride = { _, _, position, buffer, offset, length ->
+                            if (position == 0L) {
+                                nowNs.addAndGet(4_000_000_000L)
+                            } else {
+                                block1Entered.countDown()
+                                assertTrue(releaseBlock1.await(5, TimeUnit.SECONDS))
+                                nowNs.addAndGet(4_000_000_000L)
+                            }
+                            buffer.fill(3, offset, offset + length)
+                            length
+                        },
+                    )
+                },
+                sessionOpener = monitor::openRemoteSession,
+            )
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val smbToken = monitor.prepareSongLoad()
+            monitor.activateMedia(smbToken)
+            smbSource.openRequest(SourceDataSource.buildSongUri(smbSong.id, smbToken))
+
+            val buf = ByteArray(blockSize)
+            assertEquals(blockSize, smbSource.read(buf, 0, buf.size))
+            assertEquals(16_384L, monitor.syncState(true))
+
+            executor.submit {
+                try {
+                    smbSource.read(buf, 0, buf.size)
+                } finally {
+                    block1Done.countDown()
+                }
+            }
+            assertTrue(block1Entered.await(5, TimeUnit.SECONDS))
+
+            // 切歌到本地并关闭旧媒体作用域：在途慢 SMB 块稍后完成也不得污染新本地曲目
+            val localToken = monitor.prepareSongLoad()
+            monitor.activateMedia(localToken)
+            releaseBlock1.countDown()
+            assertTrue(block1Done.await(5, TimeUnit.SECONDS))
+            assertNull(monitor.syncState(true))
+        } finally {
+            releaseBlock1.countDown()
+            executor.shutdownNow()
+            smbSource.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun webDavIgnoredRange200SamplesRateDuringSkipBeforeTargetBytesAndExcludesCacheHit() {
+        val baseUrl = server.url("/dav/").toString()
+        val prefixBytes = 48 * 1024
+        val targetBytes = 16 * 1024
+        val payload = ByteArray(prefixBytes + targetBytes) { idx -> ((idx * 17) and 0xFF).toByte() }
+        // 限速 32 KB/s 返回完整 HTTP 200（忽略 Range），逼使跳过前 48 KiB 耗时 ~1.5s
+        server.enqueue(
+            MockResponse
+                .Builder()
+                .code(200)
+                .throttleBody(8L * 1024L, 250, TimeUnit.MILLISECONDS)
+                .body(okio.Buffer().write(payload))
+                .build(),
+        )
+
+        val nowNs = AtomicLong(0L)
+        val totalReadCount = AtomicInteger(0)
+        val prefixEnoughLatch = CountDownLatch(1)
+        val finishSkipLatch = CountDownLatch(1)
+        val monitor =
+            PlaybackBufferingMonitor(
+                clockNs = { nowNs.get() },
+                publishIntervalNs = 0L,
+                tracker = BufferingSpeedTracker(clockNs = { nowNs.get() }),
+            )
+        val token = monitor.prepareSongLoad()
+        monitor.activateMedia(token)
+        val session = monitor.openRemoteSession(token)!!
+        val callEpoch = session.beginReadCall()
+        val fs =
+            WebDavFs(
+                SourceConfig.WebDav(baseUrl, null, null),
+                onBytesRead = { bytes ->
+                    val cumulative = totalReadCount.addAndGet(bytes)
+                    // 以与 mock throttle 对齐的模拟单调时间递增（每 8 KiB ~250ms），避免真实睡眠计时抖动
+                    nowNs.addAndGet(250_000_000L * bytes / (8L * 1024L))
+                    session.recordBytes(callEpoch, bytes)
+                    if (cumulative in 16 * 1024 until prefixBytes) {
+                        prefixEnoughLatch.countDown()
+                        finishSkipLatch.await(5, TimeUnit.SECONDS)
+                    }
+                },
+            )
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val cached = CachedSource(fs.openRandomAccess("ignored200.mp3", payload.size.toLong()))
+            // 请求从 prefixBytes=48KiB 起读取 16KiB：在 CachedSource 块对齐下将从 offset 0 起或直接 48KiB 读，此处用直接 Source 验证 200 skip
+            val direct = fs.openRandomAccess("ignored200.mp3", payload.size.toLong())
+            val out = ByteArray(targetBytes)
+            val future =
+                executor.submit<Int> {
+                    direct.read(prefixBytes.toLong(), out, 0, out.size)
+                }
+
+            assertTrue(prefixEnoughLatch.await(5, TimeUnit.SECONDS))
+            // 尚未读到目标偏移字节，仅处于 200 skip 丢弃阶段：速率已经非 null 且接近真实 ~32 KB/s
+            val speedDuringSkip = monitor.syncState(true)
+            assertNotNull("expected non-null buffering speed during HTTP 200 prefix skip", speedDuringSkip)
+            assertTrue("expected ~32 KB/s during skip, was $speedDuringSkip", speedDuringSkip!! in 20_000L..45_000L)
+
+            finishSkipLatch.countDown()
+            assertEquals(targetBytes, future.get(5, TimeUnit.SECONDS))
+            assertEquals(prefixBytes + targetBytes, totalReadCount.get())
+            assertTrue(out.contentEquals(payload.copyOfRange(prefixBytes, prefixBytes + targetBytes)))
+
+            // 再通过 CachedSource 触发一次 206 缓存读取并验证同块缓存命中不增量字节
+            server.enqueue(
+                MockResponse
+                    .Builder()
+                    .code(206)
+                    .setHeader("Content-Range", "bytes 0-${64 * 1024 - 1}/${payload.size}")
+                    .body(okio.Buffer().write(payload, 0, 64 * 1024))
+                    .build(),
+            )
+            assertEquals(1024, cached.readFully(0, 1024).size)
+            val afterCacheFill = totalReadCount.get()
+            assertEquals(1024, cached.readFully(512, 1024).size)
+            assertEquals(afterCacheFill, totalReadCount.get())
+        } finally {
+            finishSkipLatch.countDown()
+            executor.shutdownNow()
+            session.close()
+            fs.close()
         }
     }
 
