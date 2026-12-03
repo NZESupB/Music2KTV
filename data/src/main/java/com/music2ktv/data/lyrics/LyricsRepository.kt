@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
@@ -78,7 +80,11 @@ class LyricsRepository internal constructor(
 
     private val _state = MutableStateFlow(LyricState())
     val state = _state.asStateFlow()
+    private val cacheMutex = Mutex()
     private var job: Job? = null
+
+    @Volatile
+    private var pendingWrite: Job? = null
 
     init {
         scope.launch {
@@ -87,7 +93,8 @@ class LyricsRepository internal constructor(
                 if (song == null) {
                     _state.value = LyricState()
                 } else {
-                    job = scope.launch { resolve(song, refresh = false, all = false) }
+                    val pending = pendingWrite
+                    job = scope.launch { resolve(song, refresh = false, all = false, awaitWrite = pending) }
                 }
             }
         }
@@ -96,7 +103,8 @@ class LyricsRepository internal constructor(
     fun refresh() {
         val song = currentSong() ?: return
         job?.cancel()
-        job = scope.launch { resolve(song, refresh = true, all = false) }
+        val pending = pendingWrite
+        job = scope.launch { resolve(song, refresh = true, all = false, awaitWrite = pending) }
     }
 
     fun nextCandidate() {
@@ -105,10 +113,11 @@ class LyricsRepository internal constructor(
         if (_state.value.documents.size > 1) {
             val index = (_state.value.selected + 1) % _state.value.documents.size
             _state.update { it.copy(selected = index) }
-            scope.launch { dao.select(song.id, index) }
+            launchDbWrite { dao.select(song.id, index) }
         } else {
             job?.cancel()
-            job = scope.launch { resolve(song, refresh = true, all = true) }
+            val pending = pendingWrite
+            job = scope.launch { resolve(song, refresh = true, all = true, awaitWrite = pending) }
         }
     }
 
@@ -117,19 +126,30 @@ class LyricsRepository internal constructor(
         if (_state.value.loading) return
         val offset = (_state.value.offsetMs + deltaMs).coerceIn(-30_000, 30_000)
         _state.update { it.copy(offsetMs = offset) }
-        scope.launch { dao.offset(id, offset) }
+        launchDbWrite { dao.offset(id, offset) }
+    }
+
+    private fun launchDbWrite(block: suspend () -> Unit) {
+        val previous = pendingWrite
+        pendingWrite =
+            scope.launch {
+                previous?.join()
+                cacheMutex.withLock { block() }
+            }
     }
 
     private suspend fun resolve(
         song: SongEntity,
         refresh: Boolean,
         all: Boolean,
+        awaitWrite: Job? = null,
     ) = withContext(ioDispatcher) {
         _state.value = LyricState(songId = song.id, loading = true)
+        awaitWrite?.join()
         val fingerprint = "${song.size}:${song.modifiedMs}"
-        val (cached, preservedOffset) = readCachedSafely(song.id)
+        val (cached, preservedOffset) = cacheMutex.withLock { readCachedSafely(song.id) }
         val settings = currentSettings()
-        if (!refresh && cached?.fingerprint == fingerprint && System.currentTimeMillis() - cached.updatedAt < 86_400_000) {
+        if (!refresh && cached != null && isUsableCacheEntry(cached, fingerprint)) {
             val documents = LyricDocumentCodec.decode(cached.documents)
             val chosen = documents.getOrNull(cached.selected)
             if (chosen == null || chosen.candidate.provider == "embedded" || chosen.candidate.provider in settings.enabledProviders) {
@@ -188,9 +208,17 @@ class LyricsRepository internal constructor(
         val unique = found.distinctBy { it.candidate.provider to it.candidate.id }
         val selected = if (all && unique.size > 1) 1 else 0
         val offset = cached?.offsetMs ?: preservedOffset
-        saveCacheIfBounded(song.id, fingerprint, unique, selected, offset)
+        cacheMutex.withLock { saveCacheIfBounded(song.id, fingerprint, unique, selected, offset) }
         _state.value = LyricState(song.id, unique, selected, offset, message = if (unique.isEmpty()) failure ?: "未找到匹配歌词" else null)
     }
+
+    private fun isUsableCacheEntry(
+        cached: LyricsEntity,
+        fingerprint: String,
+    ): Boolean =
+        cached.documents.isNotBlank() &&
+            cached.fingerprint == fingerprint &&
+            System.currentTimeMillis() - cached.updatedAt < CACHE_TTL_MS
 
     private suspend fun readCachedSafely(songId: Long): Pair<LyricsEntity?, Long> =
         try {
@@ -198,10 +226,10 @@ class LyricsRepository internal constructor(
             cached to (cached?.offsetMs ?: 0L)
         } catch (e: RuntimeException) {
             if (!isBlobTooBig(e)) throw e
-            // Android SQLite CursorWindow 上限约 2 MB；清理旧超限缓存行并保留偏移。
-            warnLog("Lyrics", "cache row exceeds CursorWindow for song=$songId; clearing")
+            // Android SQLite CursorWindow 上限约 2 MB；原子清空超限正文并置失效标记，原地保留 offsetMs 避免取消或失败丢偏移。
+            warnLog("Lyrics", "cache row exceeds CursorWindow for song=$songId; clearing documents")
+            dao.clearDocuments(songId)
             val preservedOffset = dao.getOffset(songId) ?: 0L
-            dao.delete(songId)
             null to preservedOffset
         }
 
@@ -213,16 +241,28 @@ class LyricsRepository internal constructor(
         offset: Long,
     ) {
         val encoded = LyricDocumentCodec.encode(documents)
-        if (utf8ExceedsLimit(encoded, MAX_CACHE_JSON_BYTES)) {
-            warnLog("Lyrics", "cache skipped for song=$songId: json exceeds $MAX_CACHE_JSON_BYTES bytes")
-            dao.delete(songId)
-            return
-        }
-        dao.save(LyricsEntity(songId, fingerprint, encoded, selected, offset, System.currentTimeMillis()))
+        val entity =
+            if (utf8ExceedsLimit(encoded, MAX_CACHE_JSON_BYTES)) {
+                warnLog("Lyrics", "cache skipped for song=$songId: json exceeds $MAX_CACHE_JSON_BYTES bytes")
+                // 保留仅含元信息的有界占位行，确保后续 offsetBy / nextCandidate 可持久化且下次 resolve 必重读原文。
+                LyricsEntity(
+                    songId = songId,
+                    fingerprint = "",
+                    documents = CACHE_OMITTED_DOCUMENTS,
+                    selected = selected,
+                    offsetMs = offset,
+                    updatedAt = 0L,
+                )
+            } else {
+                LyricsEntity(songId, fingerprint, encoded, selected, offset, System.currentTimeMillis())
+            }
+        dao.save(entity)
     }
 
     companion object {
         internal const val MAX_CACHE_JSON_BYTES = 512 * 1024
+        private const val CACHE_TTL_MS = 86_400_000L
+        private const val CACHE_OMITTED_DOCUMENTS = ""
     }
 }
 

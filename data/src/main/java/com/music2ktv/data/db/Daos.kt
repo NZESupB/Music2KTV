@@ -156,8 +156,8 @@ interface LyricsDao {
     @Upsert
     suspend fun save(entity: LyricsEntity)
 
-    @Query("DELETE FROM lyrics_cache WHERE songId = :id")
-    suspend fun delete(id: Long)
+    @Query("UPDATE lyrics_cache SET fingerprint = '', documents = '', selected = 0, updatedAt = 0 WHERE songId = :id")
+    suspend fun clearDocuments(id: Long)
 
     @Query("UPDATE lyrics_cache SET offsetMs = :offset WHERE songId = :id")
     suspend fun offset(
