@@ -3,7 +3,9 @@ package com.music2ktv.engine.ktv
 import com.music2ktv.engine.lyrics.KaraokeProgress
 import com.music2ktv.engine.lyrics.LyricLine
 import com.music2ktv.engine.lyrics.LyricWord
+import com.music2ktv.engine.lyrics.Lyrics
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -237,5 +239,124 @@ class KtvLayoutMetricsTest {
         val slices = pages.map { text.substring(it.charStart, it.charEndExclusive) }
         assertEquals(text, slices.joinToString(""))
         assertEquals('终', slices.last().last())
+    }
+
+    @Test
+    fun displayBudgetProtectsUnicodeBoundariesAcrossOversizedSingleLineWithoutMutatingInput() {
+        // 1999 个 ASCII + '😀'（代理对占 2 个 UTF-16 code unit）：在 2000 上限处不得留下孤立高代理项
+        val boundaryEmoji = "a".repeat(LyricDisplayBudget.MAX_LINE_DISPLAY_CHARS - 1) + "😀" + "x".repeat(50_000)
+        val rawPlain = Lyrics(listOf(LyricLine(0L, 0L, boundaryEmoji)), synced = false)
+        val boundedPlain = LyricDisplayBudget.preparePlain(rawPlain)
+        assertTrue(boundedPlain.truncated)
+        assertEquals(1, boundedPlain.lines.size)
+        val cutText = boundedPlain.lines.first().text
+        assertTrue(cutText.length <= LyricDisplayBudget.MAX_LINE_DISPLAY_CHARS - 1)
+        assertFalse(Character.isHighSurrogate(cutText.last()))
+        // 上游与存储原文对象保持原样，不原地改写
+        assertEquals(boundaryEmoji, rawPlain.lines.first().text)
+
+        // 组合附加符号（'e' + U+0301）跨界也不得把基底字符和音标拆开
+        val combiningText = "b".repeat(LyricDisplayBudget.MAX_LINE_DISPLAY_CHARS - 1) + "e\u0301" + "tail"
+        val combiningCut = LyricDisplayBudget.safeTextCut(combiningText, LyricDisplayBudget.MAX_LINE_DISPLAY_CHARS)
+        assertEquals(LyricDisplayBudget.MAX_LINE_DISPLAY_CHARS - 1, combiningCut)
+
+        // 同步超长单行同样只在视窗内限制为 <= 2000 字符且提示截断
+        val rawSynced = Lyrics(listOf(LyricLine(0L, 10_000L, boundaryEmoji)), synced = true)
+        val window = LyricDisplayBudget.prepareSyncedWindow(rawSynced, currentIndex = 0)
+        assertTrue(window.truncated)
+        assertEquals(cutText, window.visibleLines[0]?.text)
+    }
+
+    @Test
+    fun displayBudgetCapsManyShortLinesAndLargeTranslationsAndWordSegments() {
+        val rawManyPlain = Lyrics(List(25_000) { i -> LyricLine(0L, 0L, "第 $i 行短词") }, synced = false)
+        val boundedPlain = LyricDisplayBudget.preparePlain(rawManyPlain)
+        assertTrue(boundedPlain.truncated)
+        assertEquals(LyricDisplayBudget.MAX_PLAIN_LINES, boundedPlain.lines.size)
+        assertEquals(25_000, boundedPlain.totalInputLines)
+
+        val rawManySynced = Lyrics(List(25_000) { i -> LyricLine(i * 1_000L, (i + 1) * 1_000L, "行$i") }, synced = true)
+        val idxAtEnd = LyricDisplayBudget.syncedIndexAt(rawManySynced, 24_000_000L)
+        assertEquals(LyricDisplayBudget.MAX_SYNCED_LINES - 1, idxAtEnd)
+        val syncedWindow = LyricDisplayBudget.prepareSyncedWindow(rawManySynced, idxAtEnd)
+        assertTrue(syncedWindow.truncated)
+        assertTrue(syncedWindow.indices.all { it < LyricDisplayBudget.MAX_SYNCED_LINES })
+
+        // 超大分词数（10000 词）与超大翻译（5000 字）须截断到阈值内，且保留逐字拼接与时间轴一致性
+        val hugeWords = List(10_000) { idx -> LyricWord(idx * 10L, (idx + 1) * 10L, "字") }
+        val hugeTrans = "译".repeat(5_000)
+        val monsterLine = LyricLine(0L, 100_000L, hugeWords.joinToString("") { it.text }, hugeWords, translation = hugeTrans)
+        val limited = LyricDisplayBudget.limitLine(monsterLine)
+        assertTrue(limited.clipped)
+        assertEquals(LyricDisplayBudget.MAX_WORDS_PER_LINE, limited.line.words.size)
+        assertEquals(limited.line.words.joinToString("") { it.text }, limited.line.text)
+        assertEquals(LyricDisplayBudget.MAX_WORDS_PER_LINE * 10L, limited.line.endMs)
+        assertEquals(LyricDisplayBudget.MAX_TRANSLATION_DISPLAY_CHARS, limited.line.translation?.length)
+        assertEquals(500.5f, KaraokeProgress.sungChars(limited.line, 5_005L), 0.01f)
+    }
+
+    @Test
+    fun legitimate600CharLinesPassThroughBudgetUntruncatedAndReachFinalCharacter() {
+        val text600 = "星".repeat(599) + "末"
+        val words600 = text600.mapIndexed { i, ch -> LyricWord(i * 100L, (i + 1) * 100L, ch.toString()) }
+        val synced600 = Lyrics(listOf(LyricLine(0L, 60_000L, text600, words600)), synced = true)
+        val window = LyricDisplayBudget.prepareSyncedWindow(synced600, 0)
+        assertFalse(window.truncated)
+        assertEquals(600, window.visibleLines[0]?.text?.length)
+        assertEquals('末', window.visibleLines[0]?.text?.last())
+        assertEquals(600, window.visibleLines[0]?.words?.size)
+
+        val plain600 = Lyrics(listOf(LyricLine(0L, 0L, text600)), synced = false)
+        val boundedPlain = LyricDisplayBudget.preparePlain(plain600)
+        assertFalse(boundedPlain.truncated)
+        assertEquals(text600, boundedPlain.lines.single().text)
+    }
+
+    @Test
+    fun plainLyricPagingStateResetsOnSamePageCountCandidateSwitchAndClampsOnResizeOrEmpty() {
+        val candA = Lyrics(List(5) { LyricLine(0L, 0L, "候选 A 行 $it") }, synced = false)
+        val candB = Lyrics(List(5) { LyricLine(0L, 0L, "候选 B 行 $it") }, synced = false)
+        val candBSameContent = Lyrics(List(5) { LyricLine(0L, 0L, "候选 B 行 $it") }, synced = false)
+        val syncedC = Lyrics(listOf(LyricLine(0L, 5_000L, "同步歌词")), synced = true)
+
+        var state = PlainLyricPagingState().syncSource(songId = 1L, selectedCandidate = 0, lyrics = candA)
+        state = state.updatePageCount(5).step(3)
+        assertTrue(state.active)
+        assertEquals(3, state.pageIndex)
+        assertEquals(4, state.shownPageNumber)
+
+        // 同一首歌切换到同页数（5 页）的不同纯文本候选：offset 复位至 0，且允许回传新候选真实页数
+        state = state.syncSource(songId = 1L, selectedCandidate = 1, lyrics = candB)
+        assertEquals(0, state.pageIndex)
+        assertEquals(0, state.pageCount)
+        state = state.updatePageCount(5)
+        assertEquals(5, state.pageCount)
+        assertEquals(0, state.pageIndex)
+        assertEquals(1, state.shownPageNumber)
+
+        // 同页数甚至文本内容相同但候选序号变更时也必须复位
+        state = state.step(4)
+        assertEquals(4, state.pageIndex)
+        state = state.syncSource(songId = 1L, selectedCandidate = 2, lyrics = candBSameContent).updatePageCount(5)
+        assertEquals(0, state.pageIndex)
+        assertEquals(5, state.pageCount)
+
+        // 字号变大页数变为 8：当前在第 3 页（idx=2）保持 idx=2；字号变小页数缩为 2：夹紧到末页 idx=1
+        state = state.updatePageCount(8).step(2)
+        assertEquals(2, state.pageIndex)
+        state = state.updatePageCount(2)
+        assertEquals(1, state.pageIndex)
+        assertEquals(2, state.shownPageNumber)
+
+        // 切至同步歌词候选与空歌词时，active=false、页码归 0
+        state = state.syncSource(songId = 1L, selectedCandidate = 3, lyrics = syncedC).updatePageCount(5)
+        assertFalse(state.active)
+        assertEquals(0, state.pageCount)
+        assertEquals(0, state.pageIndex)
+
+        state = state.syncSource(songId = 1L, selectedCandidate = 0, lyrics = Lyrics.EMPTY).updatePageCount(3)
+        assertFalse(state.active)
+        assertEquals(0, state.pageCount)
+        assertEquals(0, state.shownPageNumber)
     }
 }

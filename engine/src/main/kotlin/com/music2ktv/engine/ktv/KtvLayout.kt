@@ -1,5 +1,10 @@
 package com.music2ktv.engine.ktv
 
+import com.music2ktv.engine.lyrics.LyricLine
+import com.music2ktv.engine.lyrics.LyricWord
+import com.music2ktv.engine.lyrics.Lyrics
+import java.text.BreakIterator
+
 enum class LyricFont { SANS, SERIF, MONOSPACE }
 
 /** 关闭动画或暂停时将全部频段归零，确保画面静止。 */
@@ -90,6 +95,303 @@ object LyricPagePlanner {
             if (sungChars < pages[i].charEndExclusive) return pages[i]
         }
         return pages.last()
+    }
+}
+
+/** 单行受限映射结果。 */
+data class BoundedLyricLine(
+    val line: LyricLine,
+    val clipped: Boolean,
+)
+
+/** 纯文本歌词经展示预算裁限后的结果；不修改上游或存储原文。 */
+data class BoundedPlainLyrics(
+    val lines: List<LyricLine>,
+    val truncated: Boolean,
+    val totalInputLines: Int,
+)
+
+/** 同步歌词在当前播放位置附近的受限窗口。 */
+data class BoundedSyncedWindow(
+    val indices: List<Int>,
+    val visibleLines: Map<Int, LyricLine>,
+    val truncated: Boolean,
+)
+
+/**
+ * UI 展示前歌词规模预算与安全切片器：
+ * - 单行正上限 [MAX_LINE_DISPLAY_CHARS]=2000 字符（兼容 600 字长句及极长说唱段落，同时把单次 TextMeasurer 排版控制在 ~15ms 内）；
+ * - 逐字片段上限 [MAX_WORDS_PER_LINE]=1000 段，限制逐帧染色遍历耗时；
+ * - 翻译上限 [MAX_TRANSLATION_DISPLAY_CHARS]=500 字符（UI 最多显示 3 行）；
+ * - 同步歌词仅在 [MAX_SYNCED_LINES]=2000 行索引内做二分并仅对当前视窗 ±2 行限长；
+ * - 纯文本预先限定最多 [MAX_PLAIN_LINES]=200 行且总计 [MAX_PLAIN_TOTAL_CHARS]=12000 字符，避免万行/兆字节输入在主线程全量排版。
+ */
+object LyricDisplayBudget {
+    const val MAX_LINE_DISPLAY_CHARS = 2_000
+    const val MAX_WORDS_PER_LINE = 1_000
+    const val MAX_TRANSLATION_DISPLAY_CHARS = 500
+    const val MAX_SYNCED_LINES = 2_000
+    const val MAX_PLAIN_LINES = 200
+    const val MAX_PLAIN_TOTAL_CHARS = 12_000
+    const val MAX_PLAIN_PAGES = 600
+    const val TRUNCATION_NOTICE = "歌词内容异常过长，已仅展示前段，建议切换其他歌词"
+
+    private const val UNICODE_LOOKBACK_CHARS = 32
+    private const val UNICODE_LOOKAHEAD_CHARS = 16
+
+    /** 在 [maxChars] 内返回不撕裂代理对与局部字素簇的截断下标；超长输入仅检查局部窗口，O(1) 时间。 */
+    fun safeTextCut(
+        text: String,
+        maxChars: Int,
+    ): Int {
+        if (maxChars <= 0 || text.isEmpty()) return 0
+        if (text.length <= maxChars) return text.length
+        val windowStart = (maxChars - UNICODE_LOOKBACK_CHARS).coerceAtLeast(0)
+        val windowEnd = (maxChars + UNICODE_LOOKAHEAD_CHARS).coerceAtMost(text.length)
+        val slice = text.substring(windowStart, windowEnd)
+        val localTarget = maxChars - windowStart
+        val bi = BreakIterator.getCharacterInstance()
+        bi.setText(slice)
+        val cut =
+            if (bi.isBoundary(localTarget)) {
+                maxChars
+            } else {
+                val prev = bi.preceding(localTarget)
+                if (prev > 0) windowStart + prev else surrogateSafeCut(text, maxChars)
+            }
+        return surrogateSafeCut(text, cut)
+    }
+
+    private fun surrogateSafeCut(
+        text: String,
+        limit: Int,
+    ): Int {
+        var end = limit.coerceIn(0, text.length)
+        if (end > 0 && end < text.length && Character.isHighSurrogate(text[end - 1]) && Character.isLowSurrogate(text[end])) {
+            end -= 1
+        }
+        return end
+    }
+
+    fun limitLine(
+        line: LyricLine,
+        maxChars: Int = MAX_LINE_DISPLAY_CHARS,
+        maxWords: Int = MAX_WORDS_PER_LINE,
+        maxTranslationChars: Int = MAX_TRANSLATION_DISPLAY_CHARS,
+        keepWords: Boolean = true,
+    ): BoundedLyricLine {
+        val rawTrans = line.translation
+        val transClipped = rawTrans != null && rawTrans.length > maxTranslationChars
+        val safeTrans =
+            if (transClipped) {
+                rawTrans.substring(0, safeTextCut(rawTrans, maxTranslationChars))
+            } else {
+                rawTrans
+            }
+
+        if (!keepWords || line.words.isEmpty()) {
+            val textClipped = line.text.length > maxChars
+            val safeText =
+                if (textClipped) {
+                    line.text.substring(0, safeTextCut(line.text, maxChars))
+                } else {
+                    line.text
+                }
+            val clearedWords = !keepWords && line.words.isNotEmpty()
+            val out =
+                if (!textClipped && !transClipped && !clearedWords) {
+                    line
+                } else {
+                    line.copy(
+                        text = safeText,
+                        words = if (keepWords) line.words else emptyList(),
+                        translation = safeTrans,
+                    )
+                }
+            return BoundedLyricLine(out, clipped = textClipped || transClipped)
+        }
+
+        val keptWords = ArrayList<LyricWord>(minOf(line.words.size, maxWords))
+        var accChars = 0
+        var textClipped = false
+        for (w in line.words) {
+            if (keptWords.size >= maxWords) {
+                textClipped = true
+                break
+            }
+            val remaining = maxChars - accChars
+            if (remaining <= 0) {
+                textClipped = true
+                break
+            }
+            if (w.text.length <= remaining) {
+                keptWords += w
+                accChars += w.text.length
+            } else {
+                val cut = safeTextCut(w.text, remaining)
+                if (cut > 0) {
+                    val span = (w.endMs - w.startMs).coerceAtLeast(0L)
+                    val partEnd = w.startMs + (span * cut) / w.text.length
+                    keptWords += w.copy(endMs = partEnd, text = w.text.substring(0, cut))
+                    accChars += cut
+                }
+                textClipped = true
+                break
+            }
+        }
+
+        // 若单字片段数本身未对齐 text 长度导致 text 仍超限，兜底再对拼接文本裁切以保持一致性
+        val joined = if (!textClipped && accChars == line.text.length) line.text else keptWords.joinToString("") { it.text }
+        val finalText =
+            if (joined.length <= maxChars) {
+                joined
+            } else {
+                textClipped = true
+                joined.substring(0, safeTextCut(joined, maxChars))
+            }
+        val finalEndMs =
+            if (!textClipped) {
+                line.endMs
+            } else {
+                keptWords.lastOrNull()?.endMs?.coerceAtLeast(line.startMs) ?: line.endMs
+            }
+        val out =
+            if (!textClipped && !transClipped) {
+                line
+            } else {
+                line.copy(
+                    endMs = finalEndMs,
+                    text = finalText,
+                    words = keptWords,
+                    translation = safeTrans,
+                )
+            }
+        return BoundedLyricLine(out, clipped = textClipped || transClipped)
+    }
+
+    /** 仅为纯文本准备有界输入列表：至多取 [MAX_PLAIN_LINES] 行且总字符不超过 [MAX_PLAIN_TOTAL_CHARS]。 */
+    fun preparePlain(lyrics: Lyrics): BoundedPlainLyrics {
+        if (lyrics.lines.isEmpty()) return BoundedPlainLyrics(emptyList(), truncated = false, totalInputLines = 0)
+        val lineLimit = minOf(lyrics.lines.size, MAX_PLAIN_LINES)
+        val out = ArrayList<LyricLine>(minOf(lineLimit, 64))
+        var totalChars = 0
+        var truncated = lyrics.lines.size > MAX_PLAIN_LINES
+        for (i in 0 until lineLimit) {
+            val remaining = MAX_PLAIN_TOTAL_CHARS - totalChars
+            if (remaining <= 0) {
+                truncated = true
+                break
+            }
+            val bounded =
+                limitLine(
+                    line = lyrics.lines[i],
+                    maxChars = minOf(MAX_LINE_DISPLAY_CHARS, remaining),
+                    maxWords = 0,
+                    maxTranslationChars = MAX_TRANSLATION_DISPLAY_CHARS,
+                    keepWords = false,
+                )
+            if (bounded.clipped) truncated = true
+            out += bounded.line
+            totalChars += bounded.line.text.length
+        }
+        return BoundedPlainLyrics(
+            lines = out,
+            truncated = truncated,
+            totalInputLines = lyrics.lines.size,
+        )
+    }
+
+    /** 在 [MAX_SYNCED_LINES] 上限内二分定位当前播放行下标；未开唱返回 -1。 */
+    fun syncedIndexAt(
+        lyrics: Lyrics,
+        positionMs: Long,
+    ): Int {
+        if (!lyrics.synced || lyrics.lines.isEmpty()) return -1
+        var lo = 0
+        var hi = minOf(lyrics.lines.size, MAX_SYNCED_LINES) - 1
+        var ans = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (lyrics.lines[mid].startMs <= positionMs) {
+                ans = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return ans
+    }
+
+    /** 仅提取当前播放位置附近的 [currentIndex - 1 .. currentIndex + 2] 并就地限长，O(1) 视窗。 */
+    fun prepareSyncedWindow(
+        lyrics: Lyrics,
+        currentIndex: Int,
+    ): BoundedSyncedWindow {
+        if (lyrics.lines.isEmpty()) return BoundedSyncedWindow(emptyList(), emptyMap(), truncated = false)
+        val lineCapExceeded = lyrics.lines.size > MAX_SYNCED_LINES
+        val searchableCount = minOf(lyrics.lines.size, MAX_SYNCED_LINES)
+        val clampedCurrent = currentIndex.coerceIn(0, searchableCount - 1)
+        val indices =
+            listOf(clampedCurrent - 1, clampedCurrent, clampedCurrent + 1, clampedCurrent + 2)
+                .filter { it in 0 until searchableCount }
+        val visible = HashMap<Int, LyricLine>(indices.size)
+        var clippedAny = false
+        for (idx in indices) {
+            val bounded = limitLine(lyrics.lines[idx])
+            if (bounded.clipped) clippedAny = true
+            visible[idx] = bounded.line
+        }
+        return BoundedSyncedWindow(
+            indices = indices,
+            visibleLines = visible,
+            truncated = lineCapExceeded || clippedAny,
+        )
+    }
+}
+
+/**
+ * 纯文本歌词翻页状态：负责切换歌曲或切换歌词候选时重置页偏移，
+ * 并在字号、字体或翻译开关变化导致真实页数变化后把偏移夹紧到 `[0, pageCount - 1]`。
+ */
+data class PlainLyricPagingState(
+    val songId: Long? = null,
+    val selectedCandidate: Int = 0,
+    val lyrics: Lyrics = Lyrics.EMPTY,
+    val pageCount: Int = 0,
+    val pageIndex: Int = 0,
+) {
+    val active: Boolean get() = !lyrics.synced && pageCount > 0
+
+    val shownPageNumber: Int get() = if (pageCount <= 0) 0 else (pageIndex + 1).coerceIn(1, pageCount)
+
+    fun syncSource(
+        songId: Long?,
+        selectedCandidate: Int,
+        lyrics: Lyrics,
+    ): PlainLyricPagingState {
+        if (this.songId == songId && this.selectedCandidate == selectedCandidate && this.lyrics == lyrics) {
+            return this
+        }
+        return PlainLyricPagingState(
+            songId = songId,
+            selectedCandidate = selectedCandidate,
+            lyrics = lyrics,
+            pageCount = 0,
+            pageIndex = 0,
+        )
+    }
+
+    fun updatePageCount(reportedCount: Int): PlainLyricPagingState {
+        val safeCount = if (lyrics.synced || lyrics.lines.isEmpty()) 0 else reportedCount.coerceAtLeast(0)
+        val clampedIndex = if (safeCount <= 0) 0 else pageIndex.coerceIn(0, safeCount - 1)
+        if (safeCount == pageCount && clampedIndex == pageIndex) return this
+        return copy(pageCount = safeCount, pageIndex = clampedIndex)
+    }
+
+    fun step(delta: Int): PlainLyricPagingState {
+        if (!active || delta == 0) return this
+        val next = (pageIndex + delta).coerceIn(0, pageCount - 1)
+        return if (next == pageIndex) this else copy(pageIndex = next)
     }
 }
 

@@ -24,9 +24,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +53,7 @@ import com.music2ktv.data.playback.PlaybackState
 import com.music2ktv.engine.io.BufferingSpeedTracker
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
+import com.music2ktv.engine.ktv.PlainLyricPagingState
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
@@ -113,8 +114,12 @@ fun KtvScreen(
     val artwork by rememberArtwork(vm.artwork, playback.song)
     val position = rememberPlaybackPosition(playback)
     var overlay by remember { mutableStateOf(PlaybackOverlay.NONE) }
-    var plainOffset by remember(playback.song?.id) { mutableIntStateOf(0) }
-    var plainPageCount by remember(playback.song?.id, lyric.lyrics) { mutableIntStateOf(lyric.lyrics.lines.size) }
+    var pagingState by remember { mutableStateOf(PlainLyricPagingState()) }
+    val effectivePaging = pagingState.syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+    SideEffect {
+        if (pagingState != effectivePaging) pagingState = effectivePaging
+    }
+    var displayNotice by remember(playback.song?.id, lyric.selected, lyric.lyrics) { mutableStateOf<String?>(null) }
     val root = remember { FocusRequester() }
     var longPress by remember { mutableStateOf(false) }
     LaunchedEffect(overlay, isTouch) { if (!isTouch && overlay == PlaybackOverlay.NONE) root.requestFocus() }
@@ -160,15 +165,14 @@ fun KtvScreen(
                     true
                 }
                 overlay == PlaybackOverlay.NONE &&
-                    !lyric.lyrics.synced &&
+                    effectivePaging.active &&
                     code in listOf(AndroidKeyEvent.KEYCODE_DPAD_UP, AndroidKeyEvent.KEYCODE_DPAD_DOWN) -> {
                     if (down) {
-                        val maxIdx = (maxOf(plainPageCount, lyric.lyrics.lines.size) - 1).coerceAtLeast(0)
-                        plainOffset =
-                            (
-                                plainOffset +
-                                    if (code == AndroidKeyEvent.KEYCODE_DPAD_UP) -1 else 1
-                            ).coerceIn(0, maxIdx)
+                        val delta = if (code == AndroidKeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                        pagingState =
+                            pagingState
+                                .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                                .step(delta)
                     }
                     true
                 }
@@ -198,18 +202,20 @@ fun KtvScreen(
         cover = artwork.cover,
         ambient = artwork.ambient,
         animate = animateScene,
-        plainOffset = plainOffset,
+        plainOffset = effectivePaging.pageIndex,
+        lyricCandidateKey = Triple(playback.song?.id, lyric.selected, lyric.lyrics),
         onPlainPageCount = { count ->
-            plainPageCount = count
-            if (count > 0 && plainOffset >= count) plainOffset = count - 1
+            pagingState =
+                pagingState
+                    .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                    .updatePageCount(count)
         },
+        onDisplayNotice = { displayNotice = it },
         bottomHudReserveDp = bottomHudReserveDp,
         topEndQrWidthDp = if (qrUrl != null) qrWidthDp else 0f,
         topEndQrHeightDp = if (qrUrl != null) qrHeightDp else 0f,
     ) {
         if (isTouch) {
-            val plainTotalPages = maxOf(plainPageCount, lyric.lyrics.lines.size)
-            val enablePlainSwipe = !lyric.lyrics.synced && plainTotalPages > 0
             Box(
                 Modifier
                     .fillMaxSize()
@@ -227,8 +233,8 @@ fun KtvScreen(
                                 if (overlay == PlaybackOverlay.NONE) overlay = PlaybackOverlay.QUICK
                             },
                         )
-                    }.pointerInput(enablePlainSwipe, plainTotalPages) {
-                        if (!enablePlainSwipe) return@pointerInput
+                    }.pointerInput(effectivePaging.active, playback.song?.id, lyric.selected, lyric.lyrics) {
+                        if (!effectivePaging.active) return@pointerInput
                         val thresholdPx = 48.dp.toPx()
                         var totalDrag = 0f
                         detectVerticalDragGestures(
@@ -236,13 +242,18 @@ fun KtvScreen(
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
                                 totalDrag += dragAmount
-                                val maxIdx = (plainTotalPages - 1).coerceAtLeast(0)
                                 while (totalDrag <= -thresholdPx) {
-                                    plainOffset = (plainOffset + 1).coerceIn(0, maxIdx)
+                                    pagingState =
+                                        pagingState
+                                            .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                                            .step(1)
                                     totalDrag += thresholdPx
                                 }
                                 while (totalDrag >= thresholdPx) {
-                                    plainOffset = (plainOffset - 1).coerceIn(0, maxIdx)
+                                    pagingState =
+                                        pagingState
+                                            .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                                            .step(-1)
                                     totalDrag -= thresholdPx
                                 }
                             },
@@ -280,26 +291,26 @@ fun KtvScreen(
                     .padding(start = horizontalEdgePad, end = horizontalEdgePad, bottom = verticalEdgePad),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                val status =
-                    playback.error ?: if (playback.buffering) {
-                        val speed = playback.bufferingBytesPerSec?.let(BufferingSpeedTracker::formatSpeed).orEmpty()
-                        if (speed.isNotEmpty()) "正在缓冲 · $speed" else "正在缓冲…"
-                    } else if (lyric.loading) {
-                        "正在查找歌词…"
-                    } else {
-                        lyric.message
-                    }
-                val lanFailure = if (status == null && artwork.error == null) lan.error?.let { "手机点歌启动失败：$it" } else null
-                val detail = status ?: artwork.error ?: lanFailure
-                if (detail != null) {
+                val banner =
+                    resolveKtvStatusBanner(
+                        playbackError = playback.error,
+                        buffering = playback.buffering,
+                        bufferingBytesPerSec = playback.bufferingBytesPerSec,
+                        lyricLoading = lyric.loading,
+                        lyricMessage = lyric.message,
+                        displayNotice = displayNotice,
+                        artworkError = artwork.error,
+                        lanError = lan.error,
+                    )
+                if (banner != null) {
                     Text(
-                        detail,
+                        banner.text,
                         style = MaterialTheme.typography.bodyMedium,
                         color =
-                            if (playback.error != null || lanFailure != null) {
-                                Palette.Danger
-                            } else {
-                                Palette.InkDim
+                            when (banner.tone) {
+                                KtvStatusTone.DANGER -> Palette.Danger
+                                KtvStatusTone.WARNING -> Palette.Amber
+                                KtvStatusTone.MUTED -> Palette.InkDim
                             },
                     )
                 }
@@ -326,11 +337,9 @@ fun KtvScreen(
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        if (!lyric.lyrics.synced && lyric.lyrics.lines.isNotEmpty()) {
-                            val totalPages = maxOf(plainPageCount, lyric.lyrics.lines.size)
-                            val shownPage = (plainOffset + 1).coerceIn(1, totalPages)
-                            val baseHint = if (isTouch) "纯文本歌词 $shownPage/$totalPages · 上下滑动翻页" else "纯文本歌词 $shownPage/$totalPages · ↑↓翻页"
-                            baseHint
+                        if (effectivePaging.active) {
+                            val hintAction = if (isTouch) "上下滑动翻页" else "↑↓翻页"
+                            "纯文本歌词 ${effectivePaging.shownPageNumber}/${effectivePaging.pageCount} · $hintAction"
                         } else if (isTouch) {
                             "轻触控制 · 长按快捷设置 · 拖动进度条"
                         } else {
@@ -524,3 +533,34 @@ private fun lyricFontLabel(font: LyricFont): String =
         LyricFont.SERIF -> "衬线"
         LyricFont.MONOSPACE -> "等宽"
     }
+
+internal enum class KtvStatusTone { MUTED, WARNING, DANGER }
+
+internal data class KtvStatusBanner(
+    val text: String,
+    val tone: KtvStatusTone,
+)
+
+internal fun resolveKtvStatusBanner(
+    playbackError: String?,
+    buffering: Boolean,
+    bufferingBytesPerSec: Long?,
+    lyricLoading: Boolean,
+    lyricMessage: String?,
+    displayNotice: String?,
+    artworkError: String?,
+    lanError: String?,
+): KtvStatusBanner? {
+    if (playbackError != null) return KtvStatusBanner(playbackError, KtvStatusTone.DANGER)
+    if (buffering) {
+        val speed = bufferingBytesPerSec?.let(BufferingSpeedTracker::formatSpeed).orEmpty()
+        return KtvStatusBanner(if (speed.isNotEmpty()) "正在缓冲 · $speed" else "正在缓冲…", KtvStatusTone.MUTED)
+    }
+    if (lyricLoading) return KtvStatusBanner("正在查找歌词…", KtvStatusTone.MUTED)
+    val lyricCombined = listOfNotNull(displayNotice, lyricMessage).joinToString(" · ").ifEmpty { null }
+    if (lyricCombined != null) {
+        return KtvStatusBanner(lyricCombined, if (displayNotice != null) KtvStatusTone.WARNING else KtvStatusTone.MUTED)
+    }
+    if (artworkError != null) return KtvStatusBanner(artworkError, KtvStatusTone.MUTED)
+    return lanError?.let { KtvStatusBanner("手机点歌启动失败：$it", KtvStatusTone.DANGER) }
+}

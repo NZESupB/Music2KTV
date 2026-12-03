@@ -1,11 +1,14 @@
 package com.music2ktv.data.lyrics
 
+import android.database.sqlite.SQLiteBlobTooBigException
 import android.util.Log
 import com.music2ktv.data.db.LyricsDao
 import com.music2ktv.data.db.LyricsEntity
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.playback.PlaybackEngine
 import com.music2ktv.data.settings.Preferences
+import com.music2ktv.data.settings.SettingsState
+import com.music2ktv.data.source.SourceFs
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.lyrics.LrcParser
 import com.music2ktv.engine.lyrics.LyricCandidate
@@ -15,11 +18,13 @@ import com.music2ktv.engine.lyrics.LyricMatcher
 import com.music2ktv.engine.lyrics.Lyrics
 import com.music2ktv.engine.lyrics.SongQuery
 import com.music2ktv.engine.tags.TagReader
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -42,21 +47,42 @@ data class LyricState(
     val lyrics: Lyrics get() = document?.lyrics ?: Lyrics.EMPTY
 }
 
-class LyricsRepository(
+class LyricsRepository internal constructor(
     private val scope: CoroutineScope,
-    private val playback: PlaybackEngine,
-    private val sources: SourceRepository,
+    private val songFlow: Flow<SongEntity?>,
+    private val currentSong: () -> SongEntity?,
+    private val openTagFs: suspend (SongEntity) -> SourceFs,
     private val dao: LyricsDao,
-    private val preferences: Preferences,
+    private val currentSettings: () -> SettingsState,
     private val online: OnlineLyrics = OnlineLyrics(),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val isBlobTooBig: (Throwable) -> Boolean = { it is SQLiteBlobTooBigException },
+    private val warnLog: (String, String) -> Unit = { tag, msg -> Log.w(tag, msg) },
 ) {
+    constructor(
+        scope: CoroutineScope,
+        playback: PlaybackEngine,
+        sources: SourceRepository,
+        dao: LyricsDao,
+        preferences: Preferences,
+        online: OnlineLyrics = OnlineLyrics(),
+    ) : this(
+        scope = scope,
+        songFlow = playback.state.map { it.song }.distinctUntilChanged(),
+        currentSong = { playback.state.value.song },
+        openTagFs = { song -> sources.openFs(sources.config(song.sourceId)) },
+        dao = dao,
+        currentSettings = { preferences.state.value },
+        online = online,
+    )
+
     private val _state = MutableStateFlow(LyricState())
     val state = _state.asStateFlow()
     private var job: Job? = null
 
     init {
         scope.launch {
-            playback.state.map { it.song }.distinctUntilChanged().collect { song ->
+            songFlow.distinctUntilChanged().collect { song ->
                 job?.cancel()
                 if (song == null) {
                     _state.value = LyricState()
@@ -68,13 +94,13 @@ class LyricsRepository(
     }
 
     fun refresh() {
-        val song = playback.state.value.song ?: return
+        val song = currentSong() ?: return
         job?.cancel()
         job = scope.launch { resolve(song, refresh = true, all = false) }
     }
 
     fun nextCandidate() {
-        val song = playback.state.value.song ?: return
+        val song = currentSong() ?: return
         if (_state.value.loading) return
         if (_state.value.documents.size > 1) {
             val index = (_state.value.selected + 1) % _state.value.documents.size
@@ -98,11 +124,11 @@ class LyricsRepository(
         song: SongEntity,
         refresh: Boolean,
         all: Boolean,
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(ioDispatcher) {
         _state.value = LyricState(songId = song.id, loading = true)
         val fingerprint = "${song.size}:${song.modifiedMs}"
-        val cached = dao.get(song.id)
-        val settings = preferences.state.value
+        val (cached, preservedOffset) = readCachedSafely(song.id)
+        val settings = currentSettings()
         if (!refresh && cached?.fingerprint == fingerprint && System.currentTimeMillis() - cached.updatedAt < 86_400_000) {
             val documents = LyricDocumentCodec.decode(cached.documents)
             val chosen = documents.getOrNull(cached.selected)
@@ -117,8 +143,7 @@ class LyricsRepository(
         var failure: String? = null
         try {
             if (song.hasLyrics) {
-                val config = sources.config(song.sourceId)
-                sources.openFs(config).use { fs ->
+                openTagFs(song).use { fs ->
                     val tags = TagReader.read(fs.openRandomAccess(song.path, song.size), song.path.substringAfterLast('/'))
                     val parsed = tags.syncedLyrics ?: tags.lyricsText?.let(LrcParser::parse)
                     if (parsed != null && parsed.lines.isNotEmpty()) {
@@ -130,7 +155,7 @@ class LyricsRepository(
             }
         } catch (e: IOException) {
             failure = "内嵌歌词读取失败"
-            Log.w("Lyrics", "embedded: ${e.javaClass.simpleName}")
+            warnLog("Lyrics", "embedded: ${e.javaClass.simpleName}")
         }
         val query = SongQuery(song.title, song.artist, song.durationMs)
         if (found.isEmpty() || all) {
@@ -143,17 +168,17 @@ class LyricsRepository(
                         try {
                             online.fetch(candidate)?.let { found += it }
                         } catch (e: IOException) {
-                            Log.w("Lyrics", "$provider fetch: ${e.javaClass.simpleName}")
+                            warnLog("Lyrics", "$provider fetch: ${e.javaClass.simpleName}")
                             failure = "部分在线来源暂不可用"
                         }
                         if (!all && found.isNotEmpty()) break
                     }
                 } catch (e: IOException) {
                     failure = "部分在线来源暂不可用"
-                    Log.w("Lyrics", "$provider search: ${e.javaClass.simpleName}")
+                    warnLog("Lyrics", "$provider search: ${e.javaClass.simpleName}")
                 } catch (e: IllegalArgumentException) {
                     failure = "在线歌词响应格式已变化"
-                    Log.w("Lyrics", "$provider format: ${e.javaClass.simpleName}")
+                    warnLog("Lyrics", "$provider format: ${e.javaClass.simpleName}")
                 }
                 if (!all && found.isNotEmpty()) break
             }
@@ -162,8 +187,66 @@ class LyricsRepository(
         currentCoroutineContext().ensureActive()
         val unique = found.distinctBy { it.candidate.provider to it.candidate.id }
         val selected = if (all && unique.size > 1) 1 else 0
-        val offset = cached?.offsetMs ?: 0
-        dao.save(LyricsEntity(song.id, fingerprint, LyricDocumentCodec.encode(unique), selected, offset, System.currentTimeMillis()))
+        val offset = cached?.offsetMs ?: preservedOffset
+        saveCacheIfBounded(song.id, fingerprint, unique, selected, offset)
         _state.value = LyricState(song.id, unique, selected, offset, message = if (unique.isEmpty()) failure ?: "未找到匹配歌词" else null)
     }
+
+    private suspend fun readCachedSafely(songId: Long): Pair<LyricsEntity?, Long> =
+        try {
+            val cached = dao.get(songId)
+            cached to (cached?.offsetMs ?: 0L)
+        } catch (e: RuntimeException) {
+            if (!isBlobTooBig(e)) throw e
+            // Android SQLite CursorWindow 上限约 2 MB；清理旧超限缓存行并保留偏移。
+            warnLog("Lyrics", "cache row exceeds CursorWindow for song=$songId; clearing")
+            val preservedOffset = dao.getOffset(songId) ?: 0L
+            dao.delete(songId)
+            null to preservedOffset
+        }
+
+    private suspend fun saveCacheIfBounded(
+        songId: Long,
+        fingerprint: String,
+        documents: List<LyricDocument>,
+        selected: Int,
+        offset: Long,
+    ) {
+        val encoded = LyricDocumentCodec.encode(documents)
+        if (utf8ExceedsLimit(encoded, MAX_CACHE_JSON_BYTES)) {
+            warnLog("Lyrics", "cache skipped for song=$songId: json exceeds $MAX_CACHE_JSON_BYTES bytes")
+            dao.delete(songId)
+            return
+        }
+        dao.save(LyricsEntity(songId, fingerprint, encoded, selected, offset, System.currentTimeMillis()))
+    }
+
+    companion object {
+        internal const val MAX_CACHE_JSON_BYTES = 512 * 1024
+    }
+}
+
+internal fun utf8ExceedsLimit(
+    text: String,
+    maxBytes: Int,
+): Boolean {
+    if (text.length > maxBytes) return true
+    if (text.length * 3L <= maxBytes.toLong()) return false
+    var bytes = 0
+    var i = 0
+    while (i < text.length) {
+        val c = text[i]
+        when {
+            c.code < 0x80 -> bytes += 1
+            c.code < 0x800 -> bytes += 2
+            Character.isHighSurrogate(c) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1]) -> {
+                bytes += 4
+                i++
+            }
+            else -> bytes += 3
+        }
+        if (bytes > maxBytes) return true
+        i++
+    }
+    return false
 }

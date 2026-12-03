@@ -150,8 +150,14 @@ interface LyricsDao {
     @Query("SELECT * FROM lyrics_cache WHERE songId = :id")
     suspend fun get(id: Long): LyricsEntity?
 
+    @Query("SELECT offsetMs FROM lyrics_cache WHERE songId = :id")
+    suspend fun getOffset(id: Long): Long?
+
     @Upsert
     suspend fun save(entity: LyricsEntity)
+
+    @Query("DELETE FROM lyrics_cache WHERE songId = :id")
+    suspend fun delete(id: Long)
 
     @Query("UPDATE lyrics_cache SET offsetMs = :offset WHERE songId = :id")
     suspend fun offset(

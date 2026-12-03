@@ -69,6 +69,8 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.engine.image.AmbientColors
+import com.music2ktv.engine.ktv.BoundedSyncedWindow
+import com.music2ktv.engine.ktv.LyricDisplayBudget
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.ktv.LyricLineSlot
@@ -110,7 +112,9 @@ fun KtvScene(
     ambient: AmbientColors? = null,
     animate: Boolean = true,
     plainOffset: Int = 0,
+    lyricCandidateKey: Any? = null,
     onPlainPageCount: (Int) -> Unit = {},
+    onDisplayNotice: (String?) -> Unit = {},
     bottomHudReserveDp: Float = 0f,
     topEndQrWidthDp: Float = 0f,
     topEndQrHeightDp: Float = 0f,
@@ -163,7 +167,7 @@ fun KtvScene(
     }
 
     val latestPosition by rememberUpdatedState(positionMs)
-    val index by remember(lyrics) { derivedStateOf { lyrics.indexAt(latestPosition()).coerceAtLeast(0) } }
+    val index by remember(lyrics) { derivedStateOf { LyricDisplayBudget.syncedIndexAt(lyrics, latestPosition()).coerceAtLeast(0) } }
     val driftColors = remember(colors) { colors.map { it.copy(alpha = 0.30f) } }
     val primaryGlowColors = remember(accentColor) { listOf(accentColor.copy(alpha = 0.28f), Color.Transparent) }
     val secondaryGlowColors = remember(accentColor) { listOf(accentColor.copy(alpha = 0.14f), Color.Transparent) }
@@ -330,7 +334,9 @@ fun KtvScene(
                             showTranslation = showTranslation,
                             index = index,
                             plainOffset = plainOffset,
+                            candidateKey = lyricCandidateKey ?: lyrics,
                             onPlainPageCount = onPlainPageCount,
+                            onDisplayNotice = onDisplayNotice,
                             positionMs = positionMs,
                             availableWidth = rightPaneWidth,
                             availableHeight = lyricsAvailableHeight,
@@ -484,6 +490,24 @@ private fun DrawScope.drawBouncingNotes(
     }
 }
 
+private data class BoundedPlainLayout(
+    val lines: List<LyricLine>,
+    val truncated: Boolean,
+)
+
+internal fun resolvePlainChunkMaxLines(
+    availableHeightDp: Float,
+    hasTranslation: Boolean,
+): Int {
+    val base =
+        when {
+            availableHeightDp < 120f -> 1
+            availableHeightDp < 230f -> 2
+            else -> 3
+        }
+    return if (hasTranslation && base > 1) base - 1 else base
+}
+
 @Composable
 private fun LyricColumn(
     lyrics: Lyrics,
@@ -492,7 +516,9 @@ private fun LyricColumn(
     showTranslation: Boolean,
     index: Int,
     plainOffset: Int,
+    candidateKey: Any,
     onPlainPageCount: (Int) -> Unit,
+    onDisplayNotice: (String?) -> Unit,
     positionMs: () -> Long,
     availableWidth: Dp,
     availableHeight: Dp,
@@ -502,7 +528,10 @@ private fun LyricColumn(
     if (availableHeight <= 0.dp || availableWidth <= 0.dp) return
     val density = LocalDensity.current
     if (lyrics.lines.isEmpty()) {
-        LaunchedEffect(Unit) { onPlainPageCount(0) }
+        LaunchedEffect(candidateKey, lyrics, true) {
+            onPlainPageCount(0)
+            onDisplayNotice(null)
+        }
         val symbolSize = minOf(64f, (availableHeight.value * 0.34f) / density.fontScale.coerceAtLeast(1f)).coerceAtLeast(18f).sp
         Box(modifier, contentAlignment = Alignment.CenterStart) {
             Text("♪", color = Color.White.copy(alpha = 0.55f), fontSize = symbolSize)
@@ -517,16 +546,29 @@ private fun LyricColumn(
         }
     val measurer = rememberTextMeasurer(cacheSize = 24)
     val widthPx = with(density) { availableWidth.roundToPx().coerceAtLeast(1) }
-    val plainChunkMaxLines =
-        when {
-            availableHeight.value < 120f -> 1
-            availableHeight.value < 230f -> 2
-            else -> 3
+
+    val boundedPlain =
+        remember(lyrics) {
+            if (lyrics.synced) null else LyricDisplayBudget.preparePlain(lyrics)
         }
-    val displayLines =
-        remember(lyrics, fontSizeSp, fontFamily, widthPx, plainChunkMaxLines, density.fontScale, density.density) {
-            if (lyrics.synced) {
-                lyrics.lines
+    val hasPlainTranslation =
+        remember(boundedPlain, showTranslation) {
+            showTranslation && boundedPlain?.lines?.any { !it.translation.isNullOrBlank() } == true
+        }
+    val plainChunkMaxLines = resolvePlainChunkMaxLines(availableHeight.value, hasPlainTranslation)
+    val plainLayout =
+        remember(
+            boundedPlain,
+            fontSizeSp,
+            fontFamily,
+            widthPx,
+            plainChunkMaxLines,
+            density.fontScale,
+            density.density,
+        ) {
+            val plain = boundedPlain
+            if (plain == null) {
+                BoundedPlainLayout(emptyList(), truncated = false)
             } else {
                 val style =
                     TextStyle(
@@ -535,11 +577,31 @@ private fun LyricColumn(
                         fontWeight = FontWeight.Bold,
                         fontFamily = fontFamily,
                     )
-                lyrics.lines.flatMap { line ->
+                val out = ArrayList<LyricLine>(plain.lines.size)
+                var wrapTruncated = false
+                for (line in plain.lines) {
+                    if (out.size >= LyricDisplayBudget.MAX_PLAIN_PAGES) {
+                        wrapTruncated = true
+                        break
+                    }
                     if (line.text.isEmpty()) {
-                        listOf(line)
+                        out += line
+                        continue
+                    }
+                    // 先按视窗块行数快速测量，不溢出则无需做 Int.MAX_VALUE 全文折行计算
+                    val probe =
+                        measurer.measure(
+                            text = AnnotatedString(line.text),
+                            style = style,
+                            softWrap = true,
+                            overflow = TextOverflow.Clip,
+                            maxLines = plainChunkMaxLines,
+                            constraints = Constraints(maxWidth = widthPx),
+                        )
+                    if (!probe.hasVisualOverflow) {
+                        out += line
                     } else {
-                        val measured =
+                        val full =
                             measurer.measure(
                                 text = AnnotatedString(line.text),
                                 style = style,
@@ -548,34 +610,69 @@ private fun LyricColumn(
                                 maxLines = Int.MAX_VALUE,
                                 constraints = Constraints(maxWidth = widthPx),
                             )
-                        if (measured.lineCount <= plainChunkMaxLines) {
-                            listOf(line)
-                        } else {
-                            val starts = List(measured.lineCount) { measured.getLineStart(it) }
-                            LyricPagePlanner.paginate(starts, line.text.length, plainChunkMaxLines).map { page ->
-                                LyricLine(0L, 0L, line.text.substring(page.charStart, page.charEndExclusive))
+                        val starts = List(full.lineCount) { full.getLineStart(it) }
+                        val pages = LyricPagePlanner.paginate(starts, line.text.length, plainChunkMaxLines)
+                        for ((pageIdx, page) in pages.withIndex()) {
+                            if (out.size >= LyricDisplayBudget.MAX_PLAIN_PAGES) {
+                                wrapTruncated = true
+                                break
                             }
+                            out +=
+                                LyricLine(
+                                    startMs = 0L,
+                                    endMs = 0L,
+                                    text = line.text.substring(page.charStart, page.charEndExclusive),
+                                    translation = if (pageIdx == 0) line.translation else null,
+                                )
                         }
+                        if (wrapTruncated) break
                     }
                 }
+                BoundedPlainLayout(
+                    lines = out,
+                    truncated = plain.truncated || wrapTruncated,
+                )
             }
         }
+
+    val syncedWindow: BoundedSyncedWindow? =
+        remember(lyrics, index) {
+            if (lyrics.synced) LyricDisplayBudget.prepareSyncedWindow(lyrics, index) else null
+        }
+
+    if (lyrics.synced) {
+        val truncated = syncedWindow?.truncated == true
+        LaunchedEffect(candidateKey, lyrics, true) { onPlainPageCount(0) }
+        LaunchedEffect(candidateKey, lyrics, truncated) {
+            onDisplayNotice(if (truncated) LyricDisplayBudget.TRUNCATION_NOTICE else null)
+        }
+    } else {
+        LaunchedEffect(candidateKey, lyrics, plainLayout.lines) { onPlainPageCount(plainLayout.lines.size) }
+        LaunchedEffect(candidateKey, lyrics, plainLayout.truncated) {
+            onDisplayNotice(if (plainLayout.truncated) LyricDisplayBudget.TRUNCATION_NOTICE else null)
+        }
+    }
+
     val effectivePlainOffset =
         if (lyrics.synced) {
             0
         } else {
-            LaunchedEffect(displayLines.size) { onPlainPageCount(displayLines.size) }
-            plainOffset.coerceIn(0, (displayLines.size - 1).coerceAtLeast(0))
+            plainOffset.coerceIn(0, (plainLayout.lines.size - 1).coerceAtLeast(0))
         }
-    val candidateIndices =
-        remember(lyrics.synced, displayLines.size, index, effectivePlainOffset) {
-            when {
-                !lyrics.synced -> (effectivePlainOffset until minOf(effectivePlainOffset + 4, displayLines.size)).toList()
-                else -> listOf(index - 1, index, index + 1, index + 2).filter { it >= 0 }
-            }.filter { it in displayLines.indices }
-        }
+    val visibleLinesMap: Map<Int, LyricLine>
+    val candidateIndices: List<Int>
+    if (lyrics.synced) {
+        val window = syncedWindow!!
+        visibleLinesMap = window.visibleLines
+        candidateIndices = window.indices
+    } else {
+        val indices = (effectivePlainOffset until minOf(effectivePlainOffset + 4, plainLayout.lines.size)).toList()
+        visibleLinesMap = indices.associateWith { plainLayout.lines[it] }
+        candidateIndices = indices
+    }
+
     val candidates =
-        remember(candidateIndices, displayLines, lyrics.synced, showTranslation, index, effectivePlainOffset) {
+        remember(candidateIndices, visibleLinesMap, lyrics.synced, showTranslation, index, effectivePlainOffset) {
             val activeIdx = if (lyrics.synced) index else effectivePlainOffset
             candidateIndices.map { n ->
                 val active = n == activeIdx
@@ -588,7 +685,7 @@ private fun LyricColumn(
                 val hasTranslation =
                     showTranslation &&
                         active &&
-                        !displayLines[n].translation.isNullOrBlank()
+                        !visibleLinesMap[n]?.translation.isNullOrBlank()
                 LyricLineSlot(
                     lineIndex = n,
                     isCurrent = active,
@@ -598,14 +695,14 @@ private fun LyricColumn(
             }
         }
     val plan =
-        remember(fontSizeSp, fontFamily, availableHeight, availableWidth, density.fontScale, candidates, displayLines) {
+        remember(fontSizeSp, fontFamily, availableHeight, availableWidth, density.fontScale, candidates, visibleLinesMap) {
             LyricLayoutMetrics.plan(
                 requestedSp = fontSizeSp,
                 availableHeightDp = availableHeight.value,
                 fontScale = density.fontScale,
                 candidates = candidates,
                 measureLineDp = { lineIndex, lineSp, isCurrent, maxLines ->
-                    val text = displayLines[lineIndex].text
+                    val text = visibleLinesMap[lineIndex]?.text.orEmpty()
                     val style =
                         TextStyle(
                             fontSize = lineSp.sp,
@@ -629,7 +726,7 @@ private fun LyricColumn(
                     }
                 },
                 measureTranslationDp = { lineIndex, translationSp, maxLines ->
-                    val trans = displayLines[lineIndex].translation.orEmpty()
+                    val trans = visibleLinesMap[lineIndex]?.translation.orEmpty()
                     if (trans.isEmpty() || maxLines <= 0) return@plan 0f
                     val style =
                         TextStyle(
@@ -662,8 +759,9 @@ private fun LyricColumn(
             val lineSp = plan.activeFontSizeSp * slot.weight
             val maxLines = if (slot.isCurrent) plan.lyricMaxLines else plan.contextMaxLines
             val contextAlpha = if (n == activeIdx + 1) 0.48f else 0.34f
+            val boundedLine = visibleLinesMap.getValue(n)
             KaraokeLine(
-                line = displayLines[n],
+                line = boundedLine,
                 fontFamily = fontFamily,
                 fontSizeSp = lineSp,
                 maxLines = maxLines,
@@ -675,7 +773,7 @@ private fun LyricColumn(
                 accentColor = accentColor,
             )
             if (slot.hasTranslation && plan.translationMaxLines > 0) {
-                displayLines[n].translation?.let { trans ->
+                boundedLine.translation?.let { trans ->
                     Text(
                         text = trans,
                         color = Color.White.copy(alpha = 0.82f),
