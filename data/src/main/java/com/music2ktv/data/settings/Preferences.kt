@@ -11,6 +11,7 @@ data class SettingsState(
     val enabledProviders: Set<String> = ONLINE_PROVIDERS.toSet(),
     val templateId: String = "builtin.classic",
     val animations: Boolean = true,
+    val lanAutoStart: Boolean = false,
 )
 
 /** 轻量设置；歌词偏移与模板正文属于领域数据，另存 Room。返听开关不持久化。 */
@@ -25,6 +26,8 @@ class Preferences(
 
     fun animations(enabled: Boolean) = update { putBoolean("animations", enabled) }
 
+    fun lanAutoStart(enabled: Boolean) = update { putBoolean("lan_auto_start", enabled) }
+
     fun providerEnabled(
         id: String,
         enabled: Boolean,
@@ -35,9 +38,21 @@ class Preferences(
         update { putStringSet("providers", set) }
     }
 
-    fun providerFirst(id: String) {
-        require(id in ONLINE_PROVIDERS)
-        update { putString("order", (listOf(id) + _state.value.providerOrder.filter { it != id }).joinToString(",")) }
+    fun providerFirst(id: String): Boolean {
+        val updated = reorderProviderFirst(_state.value.providerOrder, id) ?: return false
+        update { putString("order", updated.joinToString(",")) }
+        return true
+    }
+
+    companion object {
+        internal fun reorderProviderFirst(
+            order: List<String>,
+            id: String,
+        ): List<String>? {
+            require(id in ONLINE_PROVIDERS)
+            if (order.firstOrNull() == id) return null
+            return listOf(id) + order.filter { it != id }
+        }
     }
 
     private fun update(block: android.content.SharedPreferences.Editor.() -> Unit) {
@@ -57,6 +72,7 @@ class Preferences(
             enabledProviders = prefs.getStringSet("providers", ONLINE_PROVIDERS.toSet())!!.intersect(ONLINE_PROVIDERS.toSet()),
             templateId = prefs.getString("template", "builtin.classic")!!,
             animations = prefs.getBoolean("animations", true),
+            lanAutoStart = prefs.getBoolean("lan_auto_start", false),
         )
     }
 }

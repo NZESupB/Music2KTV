@@ -31,6 +31,7 @@ private val typography =
         displaySmall = TextStyle(fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Palette.Ink),
         titleLarge = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Palette.Ink),
         titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Medium, color = Palette.Ink),
+        bodyLarge = TextStyle(fontSize = 16.sp, color = Palette.Ink),
         bodyMedium = TextStyle(fontSize = 14.sp, color = Palette.Ink),
         labelMedium = TextStyle(fontSize = 12.sp, color = Palette.InkDim),
     )

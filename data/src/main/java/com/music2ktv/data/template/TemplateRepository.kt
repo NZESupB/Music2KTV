@@ -1,26 +1,39 @@
 package com.music2ktv.data.template
 
 import com.music2ktv.data.db.MusicDatabase
+import com.music2ktv.data.db.TemplateDao
 import com.music2ktv.data.db.TemplateEntity
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.engine.template.BuiltinTemplates
 import com.music2ktv.engine.template.KtvTemplate
 import com.music2ktv.engine.template.TemplateCodec
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import java.util.UUID
 
-class TemplateRepository(
-    private val db: MusicDatabase,
-    private val preferences: Preferences,
+class TemplateRepository internal constructor(
+    private val dao: TemplateDao,
+    selectedTemplateId: Flow<String>,
+    private val selectTemplateId: (String) -> Unit,
     scope: CoroutineScope,
 ) {
+    constructor(
+        db: MusicDatabase,
+        preferences: Preferences,
+        scope: CoroutineScope,
+    ) : this(
+        dao = db.templateDao(),
+        selectedTemplateId = preferences.state.map { it.templateId },
+        selectTemplateId = preferences::selectTemplate,
+        scope = scope,
+    )
+
     val all =
-        db
-            .templateDao()
+        dao
             .observe()
             .map { rows ->
                 val saved = rows.map { TemplateCodec.decode(it.json) }.associateBy { it.id }
@@ -29,25 +42,29 @@ class TemplateRepository(
             }.stateIn(scope, SharingStarted.Eagerly, BuiltinTemplates.ALL)
 
     val selected =
-        combine(all, preferences.state) { templates, settings ->
-            templates.firstOrNull { it.id == settings.templateId } ?: BuiltinTemplates.CLASSIC
+        combine(all, selectedTemplateId) { templates, templateId ->
+            templates.firstOrNull { it.id == templateId } ?: BuiltinTemplates.CLASSIC
         }.stateIn(scope, SharingStarted.Eagerly, BuiltinTemplates.CLASSIC)
 
     suspend fun save(template: KtvTemplate) {
-        TemplateCodec.validate(template)
-        db.templateDao().save(TemplateEntity(template.id, TemplateCodec.encode(template)))
+        val normalized = template.withRequiredVersion()
+        TemplateCodec.validate(normalized)
+        dao.save(TemplateEntity(normalized.id, TemplateCodec.encode(normalized)))
     }
 
     suspend fun duplicate(template: KtvTemplate): KtvTemplate {
-        val copy = template.copy(id = UUID.randomUUID().toString(), name = template.name.take(65) + " 副本", builtin = false)
+        val copy =
+            template
+                .copy(id = UUID.randomUUID().toString(), name = template.name.take(65) + " 副本", builtin = false)
+                .withRequiredVersion()
         save(copy)
-        preferences.selectTemplate(copy.id)
+        selectTemplateId(copy.id)
         return copy
     }
 
     suspend fun reset(id: String) {
-        db.templateDao().delete(id)
-        if (BuiltinTemplates.ALL.none { it.id == id }) preferences.selectTemplate(BuiltinTemplates.CLASSIC.id)
+        dao.delete(id)
+        if (BuiltinTemplates.ALL.none { it.id == id }) selectTemplateId(BuiltinTemplates.CLASSIC.id)
     }
 
     suspend fun import(text: String): KtvTemplate = duplicate(TemplateCodec.decode(text))

@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,11 +42,15 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.playback.PlaybackState
+import com.music2ktv.engine.template.LyricLayout
 import com.music2ktv.engine.template.SongInfoPosition
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
@@ -58,10 +63,13 @@ import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.ktv.KtvScene
 import com.music2ktv.ui.ktv.rememberArtwork
 import com.music2ktv.ui.theme.Palette
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.abs
 import android.view.KeyEvent as AndroidKeyEvent
 
 private enum class PlaybackOverlay { NONE, CONTROLS, QUICK, EXIT }
+
+private val StaticZeroLevels = MutableStateFlow(List(32) { 0f })
 
 /** 只在绘制阶段读取逐帧位置，避免整个页面跟随帧率重组。 */
 @Composable
@@ -93,11 +101,26 @@ fun KtvScreen(
     val lyric by vm.lyrics.collectAsStateWithLifecycle()
     val template by vm.template.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
-    val levels by vm.levels.collectAsStateWithLifecycle()
+    val animateScene = settings.animations && playback.playing
+    val levels by remember(animateScene) {
+        if (animateScene) vm.levels else StaticZeroLevels
+    }.collectAsStateWithLifecycle()
     val queue by vm.queue.collectAsStateWithLifecycle()
     val lan by vm.lan.state.collectAsStateWithLifecycle()
     val isTouch = LocalIsTouch.current
-    val artwork by rememberArtwork(vm.artwork, playback.song, template.background)
+    val density = LocalDensity.current
+    var topHudReserveDp by remember { mutableFloatStateOf(0f) }
+    var topEndQrReserveDp by remember { mutableFloatStateOf(0f) }
+    var bottomHudReserveDp by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(template.songInfoPosition) {
+        if (template.songInfoPosition != SongInfoPosition.TOP) topHudReserveDp = 0f
+    }
+    val artwork by rememberArtwork(
+        vm.artwork,
+        playback.song,
+        template.background,
+        loadCover = template.lyric.layout == LyricLayout.SIDE_COVER,
+    )
     val position = rememberPlaybackPosition(playback)
     var overlay by remember { mutableStateOf(PlaybackOverlay.NONE) }
     var plainOffset by remember(playback.song?.id) { mutableIntStateOf(0) }
@@ -166,6 +189,9 @@ fun KtvScreen(
                 else -> false
             }
         }
+    val pairingUrl = lan.urls.firstOrNull()
+    val qrUrl = if (template.showQrCode && overlay == PlaybackOverlay.NONE) pairingUrl else null
+    val touchTopEndQr = qrUrl != null && isTouch
     KtvScene(
         template,
         lyric.lyrics,
@@ -178,8 +204,14 @@ fun KtvScreen(
                 .focusRequester(root)
                 .focusable(),
         bitmap = artwork.bitmap,
-        animate = settings.animations && playback.playing,
+        cover = artwork.cover,
+        ambient = artwork.ambient,
+        animate = animateScene,
         plainOffset = plainOffset,
+        isPreview = false,
+        topHudReserveDp = topHudReserveDp,
+        bottomHudReserveDp = bottomHudReserveDp,
+        topEndReserveDp = if (touchTopEndQr) topEndQrReserveDp else 0f,
     ) {
         if (isTouch) {
             // 仅置于背景与歌词之上、底部栏与浮层之下，避免吞掉控制按钮与进度条指针事件；
@@ -236,65 +268,68 @@ fun KtvScreen(
             )
         }
         val next = queue.firstOrNull { it.queueId != playback.queueId }
-        val pairingUrl = lan.urls.firstOrNull()
         val hudInsets = if (isTouch) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier
+        val horizontalEdgePad = if (isTouch) 20.dp else 48.dp
+        val verticalEdgePad = if (isTouch) 12.dp else 27.dp
         Box(Modifier.fillMaxSize().then(hudInsets)) {
-            if (template.showQrCode && pairingUrl != null && overlay == PlaybackOverlay.NONE) {
-                Column(
-                    Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 110.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    PairingQr(pairingUrl, Modifier.size(76.dp))
-                    Text("扫码点歌", style = MaterialTheme.typography.bodyMedium)
+            if (qrUrl != null) {
+                if (touchTopEndQr) {
+                    Column(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .onSizeChanged { topEndQrReserveDp = with(density) { it.height.toDp().value } }
+                            .padding(top = verticalEdgePad, end = horizontalEdgePad),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        PairingQr(qrUrl, Modifier.size(56.dp))
+                        Text("扫码点歌", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    val qrBottomPad = maxOf(110f, bottomHudReserveDp + 8f).dp
+                    Column(
+                        Modifier.align(Alignment.BottomStart).padding(start = horizontalEdgePad, bottom = qrBottomPad),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        PairingQr(qrUrl, Modifier.size(76.dp))
+                        Text("扫码点歌", style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
             }
-            if (template.songInfoPosition != SongInfoPosition.HIDDEN) {
-                Row(
-                    Modifier
-                        .align(if (template.songInfoPosition == SongInfoPosition.TOP) Alignment.TopCenter else Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .padding(
-                            horizontal = if (isTouch) 20.dp else 48.dp,
-                            vertical =
-                                if (template.songInfoPosition ==
-                                    SongInfoPosition.TOP
-                                ) {
-                                    if (isTouch) 12.dp else 27.dp
-                                } else {
-                                    100.dp
-                                },
-                        ),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(playback.song?.title ?: "队列已唱完", style = MaterialTheme.typography.titleLarge, maxLines = 1)
-                        Text(
-                            "${playback.song?.artist ?: "请选择歌曲"}${playback.singer?.let { " · $it 点" }.orEmpty()}",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                    if (!isTouch) {
-                        Column(horizontalAlignment = Alignment.End, modifier = Modifier.width(260.dp)) {
-                            Text(if (playback.vocalCut) "简易消人声" else "原唱", color = Palette.Cyan)
-                            if (template.showNextSong) {
-                                Text(
-                                    next?.let { "下一首：${it.title}${it.singer?.let { singer -> " · $singer" }.orEmpty()}" } ?: "没有待唱歌曲",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = Palette.InkDim,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
+            if (template.songInfoPosition == SongInfoPosition.TOP) {
+                SongInfoRow(
+                    playback = playback,
+                    next = next,
+                    showNextSong = template.showNextSong,
+                    isTouch = isTouch,
+                    modifier =
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { topHudReserveDp = with(density) { it.height.toDp().value } }
+                            .padding(
+                                start = horizontalEdgePad,
+                                end = if (touchTopEndQr) horizontalEdgePad + 72.dp else horizontalEdgePad,
+                                top = verticalEdgePad,
+                            ),
+                )
             }
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .padding(horizontal = if (isTouch) 20.dp else 48.dp, vertical = if (isTouch) 12.dp else 27.dp),
+                    .onSizeChanged { bottomHudReserveDp = with(density) { it.height.toDp().value } }
+                    .padding(start = horizontalEdgePad, end = horizontalEdgePad, bottom = verticalEdgePad),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (template.songInfoPosition == SongInfoPosition.BOTTOM) {
+                    SongInfoRow(
+                        playback = playback,
+                        next = next,
+                        showNextSong = template.showNextSong,
+                        isTouch = isTouch,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                    )
+                }
                 val status =
                     playback.error ?: if (playback.buffering) {
                         "正在缓冲…"
@@ -303,17 +338,14 @@ fun KtvScreen(
                     } else {
                         lyric.message
                     }
-                val detail = status ?: artwork.error
-                if (detail !=
-                    null
-                ) {
+                val lanFailure = if (status == null && artwork.error == null) lan.error?.let { "手机点歌启动失败：$it" } else null
+                val detail = status ?: artwork.error ?: lanFailure
+                if (detail != null) {
                     Text(
                         detail,
                         style = MaterialTheme.typography.bodyMedium,
                         color =
-                            if (playback.error !=
-                                null
-                            ) {
+                            if (playback.error != null || lanFailure != null) {
                                 Palette.Danger
                             } else {
                                 Palette.InkDim
@@ -399,7 +431,10 @@ fun KtvScreen(
                 PlaybackOverlay.NONE -> Unit
                 PlaybackOverlay.CONTROLS -> {
                     val focus = rememberFocusOn(Unit)
-                    GlassPanel(Modifier.align(Alignment.BottomCenter).padding(bottom = 94.dp), style = GlassStyles.Sheet) {
+                    GlassPanel(
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = maxOf(94f, bottomHudReserveDp + 8f).dp),
+                        style = GlassStyles.Sheet,
+                    ) {
                         Row(
                             Modifier
                                 .padding(16.dp)
@@ -423,6 +458,7 @@ fun KtvScreen(
                             CapsuleButton(if (playback.vocalCut) "恢复原唱" else "消人声", { vm.player.setVocalCut(!playback.vocalCut) })
                             CapsuleButton("重唱", vm.player::restart)
                             CapsuleButton("更多", { overlay = PlaybackOverlay.QUICK })
+                            if (isTouch) CapsuleButton("离开", { overlay = PlaybackOverlay.EXIT })
                             CapsuleButton("收起", { overlay = PlaybackOverlay.NONE })
                         }
                     }
@@ -462,10 +498,10 @@ fun KtvScreen(
                     GlassPanel(Modifier.align(Alignment.Center), style = GlassStyles.Sheet) {
                         Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             Text("离开演唱画面？", style = MaterialTheme.typography.titleMedium)
-                            Text("返回首页可继续点歌，音乐保持播放。", style = MaterialTheme.typography.bodyMedium)
+                            Text("返回点歌可继续点歌，音乐保持播放。", style = MaterialTheme.typography.bodyMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 CapsuleButton("继续演唱", { overlay = PlaybackOverlay.NONE }, Modifier.focusRequester(focus))
-                                CapsuleButton("返回首页", onExit)
+                                CapsuleButton("返回点歌", onExit)
                                 CapsuleButton("暂停并返回", {
                                     vm.player.stop()
                                     onExit()
@@ -473,6 +509,38 @@ fun KtvScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SongInfoRow(
+    playback: PlaybackState,
+    next: QueueRow?,
+    showNextSong: Boolean,
+    isTouch: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier, horizontalArrangement = Arrangement.SpaceBetween) {
+        Column(Modifier.weight(1f)) {
+            Text(playback.song?.title ?: "队列已唱完", style = MaterialTheme.typography.titleLarge, maxLines = 1)
+            Text(
+                "${playback.song?.artist ?: "请选择歌曲"}${playback.singer?.let { " · $it 点" }.orEmpty()}",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        if (!isTouch) {
+            Column(horizontalAlignment = Alignment.End, modifier = Modifier.width(260.dp)) {
+                Text(if (playback.vocalCut) "简易消人声" else "原唱", color = Palette.Cyan)
+                if (showNextSong) {
+                    Text(
+                        next?.let { "下一首：${it.title}${it.singer?.let { singer -> " · $singer" }.orEmpty()}" } ?: "没有待唱歌曲",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Palette.InkDim,
+                        maxLines = 1,
+                    )
                 }
             }
         }

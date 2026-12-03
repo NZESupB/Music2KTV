@@ -47,6 +47,7 @@ import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.GlassTextField
+import com.music2ktv.ui.components.TouchBackButton
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
@@ -65,6 +66,7 @@ private enum class TemplateAction { SWITCH, RESET }
 fun TemplateEditorScreen(
     vm: MainViewModel,
     focusToken: Int,
+    onBack: () -> Unit,
     onDirtyChange: (Boolean) -> Unit,
 ) {
     val selected by vm.template.collectAsStateWithLifecycle()
@@ -76,7 +78,7 @@ fun TemplateEditorScreen(
     val dirty = draft != selected
     LaunchedEffect(dirty) { onDirtyChange(dirty) }
     val first = rememberFocusOn(focusToken)
-    val art by rememberArtwork(vm.artwork, playback.song, draft.background)
+    val art by rememberArtwork(vm.artwork, playback.song, draft.background, loadCover = draft.lyric.layout == LyricLayout.SIDE_COVER)
     var time by remember { mutableLongStateOf(0) }
     LaunchedEffect(settings.animations) {
         if (settings.animations) {
@@ -87,7 +89,8 @@ fun TemplateEditorScreen(
         }
     }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            TouchBackButton(onBack)
             Text("模板编辑${if (dirty) " · 未保存" else ""}", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
             CapsuleButton(
                 "切换模板",
@@ -125,16 +128,16 @@ fun TemplateEditorScreen(
                 }
                 PropertyRow(
                     "布局",
-                    if (draft.lyric.layout ==
-                        LyricLayout.CLASSIC_TWO_LINE
-                    ) {
-                        "经典双行"
-                    } else {
-                        "居中滚动"
+                    when (draft.lyric.layout) {
+                        LyricLayout.SIDE_COVER -> "左侧封面"
+                        LyricLayout.CLASSIC_TWO_LINE -> "经典双行"
+                        LyricLayout.CENTER_SCROLL -> "居中滚动"
                     },
                 ) {
                     draft =
-                        draft.copy(lyric = draft.lyric.copy(layout = cycle(LyricLayout.entries, draft.lyric.layout, it)))
+                        draft
+                            .copy(lyric = draft.lyric.copy(layout = cycle(LyricLayout.entries, draft.lyric.layout, it)))
+                            .withRequiredVersion()
                 }
                 PropertyRow("字号", "${draft.lyric.fontSizeSp}sp") {
                     draft =
@@ -228,8 +231,11 @@ fun TemplateEditorScreen(
                             { time },
                             List(32) { (it % 7 + 1) / 8f },
                             Modifier.fillMaxSize(),
-                            art.bitmap,
-                            settings.animations,
+                            bitmap = art.bitmap,
+                            cover = art.cover,
+                            ambient = art.ambient,
+                            animate = settings.animations,
+                            isPreview = true,
                         ) {
                             if (draft.songInfoPosition !=
                                 SongInfoPosition.HIDDEN

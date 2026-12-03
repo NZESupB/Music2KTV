@@ -19,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +29,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
+import com.music2ktv.ui.components.TouchBackButton
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
 
@@ -35,6 +37,7 @@ import com.music2ktv.ui.glass.GlassPanel
 fun MicrophoneScreen(
     vm: MainViewModel,
     focusToken: Int,
+    onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val monitor = vm.microphone
@@ -48,7 +51,10 @@ fun MicrophoneScreen(
             if (it) monitor.start()
         }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("外接麦克风", style = MaterialTheme.typography.titleLarge)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TouchBackButton(onBack)
+            Text("外接麦克风", style = MaterialTheme.typography.titleLarge)
+        }
         GlassPanel {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("推荐接法：话筒 → K 歌音箱", style = MaterialTheme.typography.titleMedium)

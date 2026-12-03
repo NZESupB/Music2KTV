@@ -10,6 +10,7 @@
 ## 已归档任务
 `workflow/done/261106-music2ktv-mvp.md` - MVP Phase 0–8 本地实施与验收记录、关键修复及实体硬件验证边界
 `workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界
+`workflow/done/261202-phone-ui-playback-polish.md` - 全设备移除首页、触屏返回按钮、点歌多列自适应网格、演唱 `SIDE_COVER` 布局（旋转封面/氛围背景/跳动音符/字号适配）、设置即时自动保存反馈与手机点歌前台自动启动；含触屏右上二维码歌词避让修复、手机横屏/TV 实测与门禁验收记录
 
 ## 全局重要记忆
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
@@ -35,5 +36,6 @@
 - 返听使用 AudioRecord/AudioTrack，仅应用前台运行，默认关闭、不保存启用状态；DSP 轻混响在 engine.MonitorDsp，实体设备延迟尚未验证。
 - Release 的 SMB 事件反射依赖 app/proguard-rules.pro 保留 @Handler 方法/注解，以及 ReflectiveHandlerInvocation(SubscriptionContext) 构造函数；缺少后者会在 Release 扫描时崩溃，不能只跑 Debug 验证。
 - 歌词描边后复用 Paragraph 画笔，未唱和已唱两层绘制必须显式 drawStyle=Fill，避免继承 Stroke 出现空心字。
+- 演唱页顶部的一切浮层占用（配对二维码等）都必须实测后经 `KtvScene(topEndReserveDp)` → `LyricLayoutMetrics.verticalInsets(measuredTopEndHudDp)` 计入歌词留白，与歌曲信息 HUD 取较大值、`safeTop` 只加一次；浮层不可见或非触屏传 0。
 - pinyin4j 2.5.1 源码声明 GPL-2.0-or-later（POM BSD 标注冲突），内含 Sparta LGPL-2.1-or-later；FFmpeg 扩展 GPLv3。已保留原文和源码链接；自有代码发行许可尚未选择，正式发布前需确认兼容授权与完整对应源码材料。
 - Release 已启用 ABI 拆分（arm64-v8a、armeabi-v7a）：无 keystore 时产出 `app-arm64-v8a-release-unsigned.apk` 与 `app-armeabi-v7a-release-unsigned.apk`，配置 keystore 后产出 `app-arm64-v8a-release.apk` 与 `app-armeabi-v7a-release.apk`；不把本地调试/测试签名描述为正式发布签名。

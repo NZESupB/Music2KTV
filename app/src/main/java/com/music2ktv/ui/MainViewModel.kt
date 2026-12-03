@@ -67,7 +67,6 @@ data class BrowseSelection(
 class MainViewModel(
     private val app: AppContainer,
 ) : ViewModel() {
-    val recent: StateFlow<List<SongRow>> = app.library.recent().stateIn(emptyList())
     val queue: StateFlow<List<QueueRow>> = app.library.queue().stateIn(emptyList())
     val songCount: StateFlow<Int> = app.library.songCount().stateIn(0)
     val sources: StateFlow<List<SourceInfo>> = app.sources.observe().stateIn(emptyList())
@@ -87,7 +86,85 @@ class MainViewModel(
     val microphone = app.microphone
     val storage = app.storage
 
+    private val _toast = MutableStateFlow<ToastMessage?>(null)
+    val toast: StateFlow<ToastMessage?> = _toast.asStateFlow()
+
+    private val _addState = MutableStateFlow<AddSourceState>(AddSourceState.Idle)
+    val addState: StateFlow<AddSourceState> = _addState.asStateFlow()
+
+    private var handledLanErrorId = lan.state.value.errorId
+    private var pendingAutoStartFeedback = false
+
+    init {
+        val initialLan = lan.state.value
+        if (initialLan.error != null && initialLan.errorId != 0L) {
+            handledLanErrorId = initialLan.errorId
+            val prefix = if (preferences.state.value.lanAutoStart) "手机点歌自动启动失败" else "手机点歌启动失败"
+            toast("$prefix：${initialLan.error}")
+        }
+        viewModelScope.launch {
+            lan.state.collect { state ->
+                if (state.error != null && state.errorId != 0L && state.errorId != handledLanErrorId) {
+                    handledLanErrorId = state.errorId
+                    val prefix =
+                        when {
+                            pendingAutoStartFeedback -> {
+                                pendingAutoStartFeedback = false
+                                "偏好已保存，但手机点歌启动失败"
+                            }
+                            preferences.state.value.lanAutoStart -> "手机点歌自动启动失败"
+                            else -> "手机点歌启动失败"
+                        }
+                    toast("$prefix：${state.error}")
+                } else if (state.running) {
+                    pendingAutoStartFeedback = false
+                }
+            }
+        }
+    }
+
     fun startPlayback() = player.start()
+
+    fun setAnimations(enabled: Boolean) {
+        preferences.animations(enabled)
+        toast("已自动保存")
+    }
+
+    fun setLanAutoStart(enabled: Boolean) {
+        preferences.lanAutoStart(enabled)
+        if (enabled && !lan.state.value.running && !lan.state.value.starting) {
+            pendingAutoStartFeedback = true
+            lan.start()
+            val current = lan.state.value
+            if (current.error != null && current.errorId != 0L) {
+                handledLanErrorId = current.errorId
+                pendingAutoStartFeedback = false
+                toast("偏好已保存，但手机点歌启动失败：${current.error}")
+            } else if (current.running) {
+                pendingAutoStartFeedback = false
+                toast("已自动保存")
+            } else {
+                toast("偏好已自动保存，正在启动手机点歌…")
+            }
+            return
+        }
+        pendingAutoStartFeedback = false
+        toast("已自动保存")
+    }
+
+    fun setProviderEnabled(
+        id: String,
+        enabled: Boolean,
+    ) {
+        preferences.providerEnabled(id, enabled)
+        toast("已自动保存")
+    }
+
+    fun setProviderFirst(id: String) {
+        if (preferences.providerFirst(id)) {
+            toast("已自动保存")
+        }
+    }
 
     fun cycleTemplate() {
         val all = templates.value
@@ -157,12 +234,6 @@ class MainViewModel(
         val current = _browse.value
         _browse.value = current.copy(page = (current.page + delta).coerceAtLeast(0))
     }
-
-    private val _toast = MutableStateFlow<ToastMessage?>(null)
-    val toast: StateFlow<ToastMessage?> = _toast.asStateFlow()
-
-    private val _addState = MutableStateFlow<AddSourceState>(AddSourceState.Idle)
-    val addState: StateFlow<AddSourceState> = _addState.asStateFlow()
 
     fun setQuery(text: String) {
         _browse.value = _browse.value.copy(page = 0)

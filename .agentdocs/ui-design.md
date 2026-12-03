@@ -4,7 +4,7 @@
 - AI 概念图：`design/concepts/`（01 首页、02 点歌、05 模板编辑器、06 手机点歌页）——早期霓虹扁平方向，**已被玻璃质感方向取代**，仅作布局参考。
 - 交互式高保真线框图（含遥控器焦点流模拟）：会话可视化 `music2ktv-tv-wireframes.html`，已改为玻璃质感（CSS `backdrop-filter` 预览，参数与 `GlassStyle` 对应）。
 - 玻璃样式板与正式页面截图：`design/glass/`（仅本机留存，不入库）；phase2-* 为扫描/撤权保护，final-folder.png 为目录筛选，final-template-confirm.png 为未保存确认，final-ktv-controls.png 为演唱控制，final-phone.jpg 为 390px 手机网页。
-- 状态：正式首页、点歌/队列/数据源、演唱/模板、手机点歌、麦克风与设置已接入统一玻璃组件，并完成 API34 TV 模拟器 D-pad 与实际浏览器联调。
+- 状态：已移除独立首页，应用启动直达点歌页；点歌/队列/数据源、演唱/模板、手机点歌、麦克风与设置已接入统一玻璃组件，并完成 API34 TV 模拟器 D-pad 与手机横屏触控联调。
 
 ## 视觉语言：玻璃质感
 - 背景：深色渐变 `#1C1046`→`#0B0820`→`#12324A` + 品红/青/紫大光晕；KTV 页由模板 `BackgroundSpec` 决定（模糊封面/渐变/图片）。
@@ -41,24 +41,34 @@
 - 判定：`MainActivity` 用 `hasSystemFeature(FEATURE_TOUCHSCREEN) && !hasSystemFeature("android.software.leanback")` 注入 `LocalIsTouch`；带触摸屏的电视/盒子因 leanback 仍走遥控器分支，**TV 行为不受影响**。
 - 可点基元统一是 `GlassSurface`（内部 `pointerInput` + `detectTapGestures`，按下缩放 0.98 反馈）；**禁止改用 `Modifier.clickable`**，也不要向 tv-material `interactionSource` emit 交互事件。
 - 焦点视觉（1.06 放大、描边、辉光）只在 `!isTouch` 时启用；触摸下按钮 44dp 高、导航项 44dp，文本输入框 44dp。
-- 根容器触摸时 `WindowInsets.safeDrawing` + `imePadding()`，外边距 12dp；Manifest 锁定横屏，不做竖屏布局。
+- 根容器触摸时 `WindowInsets.safeDrawing` + `imePadding()`，外边距横向 12dp、纵向 8dp；Manifest 锁定横屏，不做竖屏布局。
+- 导航与返回：全设备已移除首页，启动直接进入点歌页（`PICKER`）；非点歌且非 KTV 页在触摸端标题行左端提供 `TouchBackButton`（44dp `GlassStyles.Capsule`，与系统 `BackHandler` 共用同一回退 lambda）。点歌页子浏览态（已选歌手/文件夹）通过 `TouchBackButton` 与 `BackHandler(inSubBrowse)` 共用 `handleBack` 返回分类；位于点歌页根层级时，触屏「← 退出」显式调用 `Activity.finish()`，遥控器则不拦截系统返回键（交由系统默认分发退出 Activity）。KTV 轻触控制浮层补充「离开」入口复用 `EXIT` 浮层（「返回点歌」）。
 - 歌词区翻行与进度条 seek 用独立 `pointerInput` 放在背景层，避免吞掉底栏/浮层事件；触摸文案统一用「点按 / 轻触」而非「按 OK」。
 
-## 播放页遥控器
+## 播放页遥控器与 `KtvScene`
 | 键 | 功能 |
 |---|---|
 | OK | 呼出控制条，按 OK 执行当前按钮；「收起」或返回关闭 |
 | ←/→ | 快退/快进 5 秒（无浮层时） |
 | 菜单 / 长按 OK | 右侧快捷面板：人声模式、模板、歌词 ±100ms、换一个歌词 |
 | 媒体下一首 / 频道+ | 切歌 |
-| 返回 | 逐层关闭浮层，最终二次确认退出 |
+| 返回 | 逐层关闭浮层，最终退出至点歌页（已移除首页） |
 
-- 点歌页提供首字母、歌手、文件夹模式；目录仅筛选对应源的直接父目录，TV 每页 100 首。移除分组内容前焦点回到持久存在的模式标签。
+- `KtvScene` 内置模板默认采用 `LyricLayout.SIDE_COVER`（左侧旋转唱片封面/无封面黑胶占位、封面氛围渐变背景、底部随 `levels` 跳动音符，暂停或关闭动画时所有布局频谱均静止；右侧按真实可用尺寸、`fontScale` 与有界换行翻译自适应字号和可见行，空间不足优先保当前行与翻译；保留经典双行与居中滚动布局，并显式区分预览与演唱以避开底部歌曲信息、进度条与安全区）。
+- 演唱页顶部浮层（触屏右上配对二维码等）必须把**实测占用**（含顶部内距与标签）通过 `KtvScene(topEndReserveDp)` → `LyricLayoutMetrics.verticalInsets(measuredTopEndHudDp)` 纳入歌词顶部留白，与歌曲信息 HUD 取较大值，`safeTop` 只加一次；浮层不可见或非触屏时传 0，保持 TV 与原布局不变。
+- 点歌页提供首字母、歌手、文件夹模式；歌曲结果使用扣除网格水平内边距后再计算的自适应多列 `LazyVerticalGrid`（最小列宽约 280dp，按视觉顺序排列）；歌手/文件夹分组列表保持单列以保留长路径/名可读性；TV 与触摸均保留 `PAGE_SIZE` 分页。触摸宽屏搜索时在单行 44dp 顶栏合并返回、搜索框与模式标签，并在 IME 弹出时隐藏分页栏保证网格首行可见。
 - 模板编辑用缩放 Density 包裹真实 KtvScene 预览；切换/重置分别确认，编辑脏状态由 AppShell 守卫侧栏与返回导航，取消后恢复编辑焦点。
+- 设置页采用「立即保存 + Toast/标题自动保存提示」，不使用无意义的草稿/保存弹窗。
 - 手机网页采用原生 HTML/CSS/JS（无 React）；安全区、16px 输入、44px 控件、hover 指针门控和 reduced-motion 已接入。浏览器以 390px 同源临时框架检查，无横向溢出；生产 CSP 禁止嵌入，真实手机触控尚未验收。
 
 ## 模拟器
+- `ktdbg`：Pixel 7 API 35（1080×2400@420dpi），用于横屏触控与 IME/网格/KTV 侧封面复验。
+  - `adb shell input swipe` 起点要避开系统手势区（`x<200`）和底栏按钮行（`y≥900`），否则会被当成点击或按钮按下；模板编辑页左右各一个 `ScrollView`（属性栏 / 预览+保存），滚动必须落在目标容器内；点歌网格是 `LazyVerticalGrid`，起滑点要在网格内。
+  - a11y 里列表已滚到底时再上滑不会移动，可反向滑动（`y300→800`）把内容拉回中部。
 - `phonetics_tv`：1920×1080@320dpi（1080p）。
 - `phonetics_tv4k`：物理 3840×2160@320dpi，镜像 `android-34/android-tv/arm64-v8a`。TV 框架 overlay 将应用窗口限制为 1920×1080（`maxUiWidth`），`wm size 3840x2160` 无效。该 AVD 用户数据里残留 `wm density 640` 覆盖，会让应用只剩 480×270dp；验证前先 `adb shell wm density reset`。
 - 启动（不改 AVD 盘）：`emulator -avd phonetics_tv4k -read-only -no-snapshot -no-boot-anim`；验证用 `adb shell input keyevent KEYCODE_DPAD_*` + `screencap`。
 - 模拟器 gfxinfo 帧耗时不可代表真机（系统 Launcher 同样大面积掉帧），性能结论须在真机测量。
+- 取证工具：`Read` 工具读 PNG/JPEG 只会返回 base64 数据流、无法辨图；像素核验统一 `ffmpeg -v error -i x.png -f rawvideo -pix_fmt rgb24 -` + `/usr/bin/python3`（系统 3.9.6 自带 numpy，**不要加 `-I`**，否则找不到 site-packages）。
+- 造样例音轨：ffmpeg 写出的是 ID3v2.4，帧尺寸为 syncsafe；往标签追加 `USLT`（歌词）/`APIC` 时必须沿用源版本字节与对应尺寸编码，否则应用 `TagReader` 读不到。推入后先 `adb shell content call --uri content://media --method scan_volume --arg external_primary`，再到「数据源 →重新扫描」让曲库更新。
+- 触屏右上配对二维码只在 LAN 已启动且无控制浮层时出现；退出应用进程后 LAN 不会自动恢复（「自动启动」关闭时），复验前需回「手机点歌」重新开启。

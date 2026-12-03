@@ -92,15 +92,6 @@ interface SongDao {
     @Query("SELECT sourceId, path FROM song ORDER BY sourceId, path")
     fun paths(): Flow<List<SongPath>>
 
-    @Query(
-        """
-        SELECT s.id, s.title, s.artist, s.durationMs, s.format, s.hasLyrics, src.name AS sourceName, src.type AS sourceType
-        FROM song s JOIN source src ON src.id = s.sourceId
-        ORDER BY s.addedAt DESC, s.id DESC LIMIT :limit
-        """,
-    )
-    fun recent(limit: Int): Flow<List<SongRow>>
-
     @Query("SELECT COUNT(*) FROM song")
     fun observeCount(): Flow<Int>
 }

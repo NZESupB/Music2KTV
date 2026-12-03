@@ -45,6 +45,7 @@ import com.music2ktv.ui.components.Badge
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassTextField
+import com.music2ktv.ui.components.TouchBackButton
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.components.rememberStoragePermission
 import com.music2ktv.ui.glass.GlassPanel
@@ -67,6 +68,7 @@ private val SourceType.label get() =
 fun SourcesScreen(
     vm: MainViewModel,
     focusToken: Int,
+    onBack: () -> Unit,
 ) {
     var adding by rememberSaveable { mutableStateOf(false) }
     // 列表与添加面板互相切换时节点被移除，需显式把焦点交给新面板
@@ -76,11 +78,12 @@ fun SourcesScreen(
         localToken++
     }
     val sources by vm.sources.collectAsStateWithLifecycle()
-    BackHandler(enabled = adding) { setAdding(false) }
+    val handleBack: () -> Unit = { if (adding) setAdding(false) else onBack() }
+    BackHandler(enabled = adding) { handleBack() }
     val focusKey = focusToken to localToken
 
     if (adding) {
-        AddSourcePanel(vm, focusKey, onDone = { setAdding(false) })
+        AddSourcePanel(vm, focusKey, onBack = handleBack, onDone = { setAdding(false) })
         return
     }
     val isTouch = LocalIsTouch.current
@@ -88,7 +91,8 @@ fun SourcesScreen(
     val scans by vm.scans.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TouchBackButton(handleBack)
             Text("数据源", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
             CapsuleButton("+ 添加数据源", onClick = { setAdding(true) }, modifier = Modifier.focusRequester(addButton))
         }
@@ -192,6 +196,7 @@ private enum class AddType { LOCAL, WEBDAV, SMB }
 private fun AddSourcePanel(
     vm: MainViewModel,
     focusKey: Any,
+    onBack: () -> Unit,
     onDone: () -> Unit,
 ) {
     val isTouch = LocalIsTouch.current
@@ -205,9 +210,10 @@ private fun AddSourcePanel(
         Modifier.fillMaxSize().let { if (isTouch) it.verticalScroll(rememberScrollState()) else it },
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TouchBackButton(onBack)
             Text("添加数据源", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            Text("返回键取消", style = MaterialTheme.typography.labelMedium)
+            if (!isTouch) Text("返回键取消", style = MaterialTheme.typography.labelMedium)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             CapsuleButton(

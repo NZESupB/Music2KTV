@@ -31,7 +31,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as Music2KtvApp).container.storage.refresh()
+        val container = (application as Music2KtvApp).container
+        container.storage.refresh()
+        // 仅在 Activity 回到前台后按设置拉起，遵守 Android 12+ 后台禁止启动前台服务的限制
+        if (container.preferences.state.value.lanAutoStart) {
+            container.lan.start()
+        }
     }
 
     override fun onStop() {

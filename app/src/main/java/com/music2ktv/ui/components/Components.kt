@@ -44,7 +44,6 @@ import com.music2ktv.ui.glass.GlassSurface
 import com.music2ktv.ui.glass.glass
 import com.music2ktv.ui.theme.Palette
 import kotlinx.coroutines.delay
-import kotlin.math.abs
 
 /** 返回一个 FocusRequester，并在非触屏模式下于 [key] 变化时（含首次组合）请求焦点；目标元素须始终在组合中。 */
 @Composable
@@ -74,6 +73,24 @@ fun CapsuleButton(
             label,
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.align(Alignment.Center).padding(horizontal = if (isTouch) 18.dp else 14.dp),
+        )
+    }
+}
+
+/** 触屏模式标题栏返回按钮；TV（!LocalIsTouch）下不渲染。 */
+@Composable
+fun TouchBackButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    label: String = "← 返回",
+) {
+    if (!LocalIsTouch.current) return
+    GlassSurface(onClick = onClick, modifier = modifier.height(44.dp), style = GlassStyles.Capsule) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = 16.dp),
         )
     }
 }
@@ -225,13 +242,6 @@ fun EmptyHint(
             }
         }
     }
-}
-
-/** 歌曲占位封面：按标题稳定取两种品牌色。 */
-fun coverBrush(seed: String): Brush {
-    val colors = listOf(Palette.Magenta, Palette.Cyan, Palette.Violet, Palette.Amber)
-    val h = abs(seed.hashCode())
-    return Brush.linearGradient(listOf(colors[h % colors.size], colors[(h / colors.size + 1) % colors.size]))
 }
 
 fun formatDuration(ms: Long?): String {
