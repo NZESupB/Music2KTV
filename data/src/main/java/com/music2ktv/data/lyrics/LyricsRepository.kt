@@ -81,7 +81,12 @@ class LyricsRepository internal constructor(
     private val _state = MutableStateFlow(LyricState())
     val state = _state.asStateFlow()
     private val cacheMutex = Mutex()
+    private val offsetGuard = Any()
     private var job: Job? = null
+    private var trackedSongId: Long? = null
+    private var resolveGeneration = 0L
+    private var inFlightResolveGen: Long? = null
+    private val queuedOffsetDeltas = ArrayList<Long>()
 
     @Volatile
     private var pendingWrite: Job? = null
@@ -89,44 +94,90 @@ class LyricsRepository internal constructor(
     init {
         scope.launch {
             songFlow.distinctUntilChanged().collect { song ->
-                job?.cancel()
-                if (song == null) {
-                    _state.value = LyricState()
-                } else {
-                    val pending = pendingWrite
-                    job = scope.launch { resolve(song, refresh = false, all = false, awaitWrite = pending) }
-                }
+                scheduleResolve(song, refresh = false, all = false)
             }
         }
     }
 
     fun refresh() {
         val song = currentSong() ?: return
-        job?.cancel()
-        val pending = pendingWrite
-        job = scope.launch { resolve(song, refresh = true, all = false, awaitWrite = pending) }
+        scheduleResolve(song, refresh = true, all = false)
     }
 
     fun nextCandidate() {
         val song = currentSong() ?: return
-        if (_state.value.loading) return
+        val busy = synchronized(offsetGuard) { inFlightResolveGen != null } || _state.value.loading
+        if (busy) return
         if (_state.value.documents.size > 1) {
             val index = (_state.value.selected + 1) % _state.value.documents.size
             _state.update { it.copy(selected = index) }
             launchDbWrite { dao.select(song.id, index) }
         } else {
-            job?.cancel()
-            val pending = pendingWrite
-            job = scope.launch { resolve(song, refresh = true, all = true, awaitWrite = pending) }
+            scheduleResolve(song, refresh = true, all = true)
         }
     }
 
     fun offsetBy(deltaMs: Long) {
-        val id = _state.value.songId ?: return
-        if (_state.value.loading) return
-        val offset = (_state.value.offsetMs + deltaMs).coerceIn(-30_000, 30_000)
-        _state.update { it.copy(offsetMs = offset) }
-        launchDbWrite { dao.offset(id, offset) }
+        val queuedSongId: Long?
+        val immediateTarget: Pair<Long, Long>?
+        synchronized(offsetGuard) {
+            val songId = trackedSongId ?: _state.value.songId ?: currentSong()?.id ?: return
+            val current = _state.value
+            if (inFlightResolveGen != null || current.loading || current.songId != songId) {
+                // 加载中或等待调度时将偏移调整入队，由当次 resolve 收尾合并提交，避免静默丢指令或被旧偏移覆盖
+                queuedOffsetDeltas += deltaMs
+                queuedSongId = songId
+                immediateTarget = null
+            } else {
+                val next = (current.offsetMs + deltaMs).coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+                _state.update { if (it.songId == songId) it.copy(offsetMs = next) else it }
+                queuedSongId = null
+                immediateTarget = songId to next
+            }
+        }
+        if (queuedSongId != null) {
+            _state.update { state ->
+                if (state.songId == queuedSongId) {
+                    state.copy(offsetMs = (state.offsetMs + deltaMs).coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS))
+                } else {
+                    state
+                }
+            }
+            return
+        }
+        immediateTarget?.let { (id, offset) ->
+            launchDbWrite { dao.offset(id, offset) }
+        }
+    }
+
+    private fun scheduleResolve(
+        song: SongEntity?,
+        refresh: Boolean,
+        all: Boolean,
+    ) {
+        job?.cancel()
+        if (song == null) {
+            synchronized(offsetGuard) {
+                trackedSongId = null
+                resolveGeneration += 1L
+                inFlightResolveGen = null
+                queuedOffsetDeltas.clear()
+            }
+            _state.value = LyricState()
+            return
+        }
+        val gen =
+            synchronized(offsetGuard) {
+                if (trackedSongId != song.id) {
+                    queuedOffsetDeltas.clear()
+                }
+                trackedSongId = song.id
+                resolveGeneration += 1L
+                inFlightResolveGen = resolveGeneration
+                resolveGeneration
+            }
+        val pending = pendingWrite
+        job = scope.launch { resolve(song, refresh = refresh, all = all, generation = gen, awaitWrite = pending) }
     }
 
     private fun launchDbWrite(block: suspend () -> Unit) {
@@ -142,74 +193,198 @@ class LyricsRepository internal constructor(
         song: SongEntity,
         refresh: Boolean,
         all: Boolean,
+        generation: Long,
         awaitWrite: Job? = null,
     ) = withContext(ioDispatcher) {
-        _state.value = LyricState(songId = song.id, loading = true)
-        awaitWrite?.join()
-        val fingerprint = "${song.size}:${song.modifiedMs}"
-        val (cached, preservedOffset) = cacheMutex.withLock { readCachedSafely(song.id) }
-        val settings = currentSettings()
-        if (!refresh && cached != null && isUsableCacheEntry(cached, fingerprint)) {
-            val documents = LyricDocumentCodec.decode(cached.documents)
-            val chosen = documents.getOrNull(cached.selected)
-            if (chosen == null || chosen.candidate.provider == "embedded" || chosen.candidate.provider in settings.enabledProviders) {
-                _state.value =
-                    LyricState(song.id, documents, cached.selected.coerceIn(0, (documents.size - 1).coerceAtLeast(0)), cached.offsetMs)
-                return@withContext
-            }
-        }
-        val found = ArrayList<LyricDocument>()
-        var plainEmbedded: LyricDocument? = null
-        var failure: String? = null
         try {
-            if (song.hasLyrics) {
-                openTagFs(song).use { fs ->
-                    val tags = TagReader.read(fs.openRandomAccess(song.path, song.size), song.path.substringAfterLast('/'))
-                    val parsed = tags.syncedLyrics ?: tags.lyricsText?.let(LrcParser::parse)
-                    if (parsed != null && parsed.lines.isNotEmpty()) {
-                        val document =
-                            LyricDocument(LyricCandidate("embedded", song.id.toString(), song.title, song.artist, song.durationMs), parsed)
-                        if (parsed.synced) found += document else plainEmbedded = document
-                    }
+            synchronized(offsetGuard) {
+                if (resolveGeneration != generation || trackedSongId != song.id) return@withContext
+                val current = _state.value
+                val tentativeOffset = if (current.songId == song.id) current.offsetMs else 0L
+                _state.value = LyricState(songId = song.id, offsetMs = tentativeOffset, loading = true)
+            }
+            awaitWrite?.join()
+            val fingerprint = "${song.size}:${song.modifiedMs}"
+            val (cached, preservedOffset) = cacheMutex.withLock { readCachedSafely(song.id) }
+            synchronized(offsetGuard) {
+                if (resolveGeneration == generation && trackedSongId == song.id) {
+                    val previewOffset = applyDeltas(cached?.offsetMs ?: preservedOffset, queuedOffsetDeltas)
+                    _state.update { if (it.songId == song.id && it.loading) it.copy(offsetMs = previewOffset) else it }
                 }
             }
-        } catch (e: IOException) {
-            failure = "内嵌歌词读取失败"
-            warnLog("Lyrics", "embedded: ${e.javaClass.simpleName}")
-        }
-        val query = SongQuery(song.title, song.artist, song.durationMs)
-        if (found.isEmpty() || all) {
-            for (provider in settings.providerOrder.filter { it in settings.enabledProviders }) {
-                currentCoroutineContext().ensureActive()
-                try {
-                    val candidates = LyricMatcher.rank(query, online.search(provider, query)).filter { it.id.isNotBlank() }.take(3)
-                    for (candidate in candidates) {
-                        currentCoroutineContext().ensureActive()
-                        try {
-                            online.fetch(candidate)?.let { found += it }
-                        } catch (e: IOException) {
-                            warnLog("Lyrics", "$provider fetch: ${e.javaClass.simpleName}")
-                            failure = "部分在线来源暂不可用"
+            val settings = currentSettings()
+            if (!refresh && cached != null && isUsableCacheEntry(cached, fingerprint)) {
+                val documents = LyricDocumentCodec.decode(cached.documents)
+                val chosen = documents.getOrNull(cached.selected)
+                if (chosen == null || chosen.candidate.provider == "embedded" || chosen.candidate.provider in settings.enabledProviders) {
+                    val selected = cached.selected.coerceIn(0, (documents.size - 1).coerceAtLeast(0))
+                    commitResolved(
+                        songId = song.id,
+                        generation = generation,
+                        baseOffset = cached.offsetMs,
+                        persistInitial = { committed ->
+                            if (committed != cached.offsetMs) {
+                                dao.offset(song.id, committed)
+                            }
+                        },
+                        buildState = { committed -> LyricState(song.id, documents, selected, committed) },
+                    )
+                    return@withContext
+                }
+            }
+            val found = ArrayList<LyricDocument>()
+            var plainEmbedded: LyricDocument? = null
+            var failure: String? = null
+            try {
+                if (song.hasLyrics) {
+                    openTagFs(song).use { fs ->
+                        val tags = TagReader.read(fs.openRandomAccess(song.path, song.size), song.path.substringAfterLast('/'))
+                        val parsed = tags.syncedLyrics ?: tags.lyricsText?.let(LrcParser::parse)
+                        if (parsed != null && parsed.lines.isNotEmpty()) {
+                            val document =
+                                LyricDocument(
+                                    LyricCandidate("embedded", song.id.toString(), song.title, song.artist, song.durationMs),
+                                    parsed,
+                                )
+                            if (parsed.synced) found += document else plainEmbedded = document
                         }
-                        if (!all && found.isNotEmpty()) break
                     }
-                } catch (e: IOException) {
-                    failure = "部分在线来源暂不可用"
-                    warnLog("Lyrics", "$provider search: ${e.javaClass.simpleName}")
-                } catch (e: IllegalArgumentException) {
-                    failure = "在线歌词响应格式已变化"
-                    warnLog("Lyrics", "$provider format: ${e.javaClass.simpleName}")
                 }
-                if (!all && found.isNotEmpty()) break
+            } catch (e: IOException) {
+                failure = "内嵌歌词读取失败"
+                warnLog("Lyrics", "embedded: ${e.javaClass.simpleName}")
+            }
+            val query = SongQuery(song.title, song.artist, song.durationMs)
+            if (found.isEmpty() || all) {
+                for (provider in settings.providerOrder.filter { it in settings.enabledProviders }) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        val candidates = LyricMatcher.rank(query, online.search(provider, query)).filter { it.id.isNotBlank() }.take(3)
+                        for (candidate in candidates) {
+                            currentCoroutineContext().ensureActive()
+                            try {
+                                online.fetch(candidate)?.let { found += it }
+                            } catch (e: IOException) {
+                                warnLog("Lyrics", "$provider fetch: ${e.javaClass.simpleName}")
+                                failure = "部分在线来源暂不可用"
+                            }
+                            if (!all && found.isNotEmpty()) break
+                        }
+                    } catch (e: IOException) {
+                        failure = "部分在线来源暂不可用"
+                        warnLog("Lyrics", "$provider search: ${e.javaClass.simpleName}")
+                    } catch (e: IllegalArgumentException) {
+                        failure = "在线歌词响应格式已变化"
+                        warnLog("Lyrics", "$provider format: ${e.javaClass.simpleName}")
+                    }
+                    if (!all && found.isNotEmpty()) break
+                }
+            }
+            plainEmbedded?.let { found += it }
+            currentCoroutineContext().ensureActive()
+            val unique = found.distinctBy { it.candidate.provider to it.candidate.id }
+            val selected = if (all && unique.size > 1) 1 else 0
+            val preservedValidDocs =
+                if (unique.isEmpty() && failure != null) {
+                    decodeReusableCachedDocs(cached, fingerprint)
+                } else {
+                    null
+                }
+            val initialBaseOffset = cached?.offsetMs ?: preservedOffset
+            commitResolved(
+                songId = song.id,
+                generation = generation,
+                baseOffset = initialBaseOffset,
+                persistInitial = { committed ->
+                    when {
+                        preservedValidDocs != null -> dao.offset(song.id, committed)
+                        // 临时失败且无可用缓存正文时不得写入 "[]"+匹配指纹，维持失效占位行并保住偏移
+                        unique.isEmpty() && failure != null -> dao.save(omittedCacheEntity(song.id, selected = 0, offset = committed))
+                        else -> saveCacheIfBounded(song.id, fingerprint, unique, selected, committed)
+                    }
+                },
+                buildState = { committed ->
+                    if (preservedValidDocs != null) {
+                        val clampedSelected = cached!!.selected.coerceIn(0, preservedValidDocs.lastIndex)
+                        LyricState(song.id, preservedValidDocs, clampedSelected, committed, message = failure)
+                    } else {
+                        LyricState(
+                            song.id,
+                            unique,
+                            selected,
+                            committed,
+                            message = if (unique.isEmpty()) failure ?: "未找到匹配歌词" else null,
+                        )
+                    }
+                },
+            )
+        } finally {
+            synchronized(offsetGuard) {
+                if (inFlightResolveGen == generation) {
+                    inFlightResolveGen = null
+                }
             }
         }
-        plainEmbedded?.let { found += it }
-        currentCoroutineContext().ensureActive()
-        val unique = found.distinctBy { it.candidate.provider to it.candidate.id }
-        val selected = if (all && unique.size > 1) 1 else 0
-        val offset = cached?.offsetMs ?: preservedOffset
-        cacheMutex.withLock { saveCacheIfBounded(song.id, fingerprint, unique, selected, offset) }
-        _state.value = LyricState(song.id, unique, selected, offset, message = if (unique.isEmpty()) failure ?: "未找到匹配歌词" else null)
+    }
+
+    private suspend fun commitResolved(
+        songId: Long,
+        generation: Long,
+        baseOffset: Long,
+        persistInitial: suspend (Long) -> Unit,
+        buildState: (Long) -> LyricState,
+    ) {
+        pendingWrite?.join()
+        cacheMutex.withLock {
+            val latestDbOffset = dao.getOffset(songId) ?: baseOffset
+            val firstDeltas =
+                synchronized(offsetGuard) {
+                    if (resolveGeneration != generation || trackedSongId != songId) return@withLock
+                    val copy = queuedOffsetDeltas.toList()
+                    queuedOffsetDeltas.clear()
+                    copy
+                }
+            var committedOffset = applyDeltas(latestDbOffset, firstDeltas)
+            persistInitial(committedOffset)
+            while (true) {
+                val extraDeltas =
+                    synchronized(offsetGuard) {
+                        if (resolveGeneration != generation || trackedSongId != songId) return@withLock
+                        if (queuedOffsetDeltas.isEmpty()) {
+                            inFlightResolveGen = null
+                            _state.value = buildState(committedOffset)
+                            return@withLock
+                        }
+                        val copy = queuedOffsetDeltas.toList()
+                        queuedOffsetDeltas.clear()
+                        copy
+                    }
+                committedOffset = applyDeltas(committedOffset, extraDeltas)
+                dao.offset(songId, committedOffset)
+            }
+        }
+    }
+
+    private fun applyDeltas(
+        baseOffset: Long,
+        deltas: List<Long>,
+    ): Long {
+        var offset = baseOffset.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+        for (delta in deltas) {
+            offset = (offset + delta).coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+        }
+        return offset
+    }
+
+    private fun decodeReusableCachedDocs(
+        cached: LyricsEntity?,
+        fingerprint: String,
+    ): List<LyricDocument>? {
+        if (cached == null || cached.fingerprint != fingerprint || cached.documents.isBlank() || cached.documents == "[]") {
+            return null
+        }
+        val decoded = LyricDocumentCodec.decode(cached.documents)
+        return decoded.takeIf { it.isNotEmpty() }
     }
 
     private fun isUsableCacheEntry(
@@ -244,25 +419,32 @@ class LyricsRepository internal constructor(
         val entity =
             if (utf8ExceedsLimit(encoded, MAX_CACHE_JSON_BYTES)) {
                 warnLog("Lyrics", "cache skipped for song=$songId: json exceeds $MAX_CACHE_JSON_BYTES bytes")
-                // 保留仅含元信息的有界占位行，确保后续 offsetBy / nextCandidate 可持久化且下次 resolve 必重读原文。
-                LyricsEntity(
-                    songId = songId,
-                    fingerprint = "",
-                    documents = CACHE_OMITTED_DOCUMENTS,
-                    selected = selected,
-                    offsetMs = offset,
-                    updatedAt = 0L,
-                )
+                omittedCacheEntity(songId, selected, offset)
             } else {
                 LyricsEntity(songId, fingerprint, encoded, selected, offset, System.currentTimeMillis())
             }
         dao.save(entity)
     }
 
+    private fun omittedCacheEntity(
+        songId: Long,
+        selected: Int,
+        offset: Long,
+    ) = LyricsEntity(
+        songId = songId,
+        fingerprint = "",
+        documents = CACHE_OMITTED_DOCUMENTS,
+        selected = selected,
+        offsetMs = offset,
+        updatedAt = 0L,
+    )
+
     companion object {
         internal const val MAX_CACHE_JSON_BYTES = 512 * 1024
         private const val CACHE_TTL_MS = 86_400_000L
         private const val CACHE_OMITTED_DOCUMENTS = ""
+        private const val MIN_OFFSET_MS = -30_000L
+        private const val MAX_OFFSET_MS = 30_000L
     }
 }
 

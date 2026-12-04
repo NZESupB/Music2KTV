@@ -30,7 +30,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class LyricsRepositoryTest {
@@ -797,6 +799,333 @@ class LyricsRepositoryTest {
         assertTrue(utf8ExceedsLimit(note.repeat(26), 103))
         assertFalse(utf8ExceedsLimit(note.repeat(26), 104))
     }
+
+    @Test
+    fun refreshCommitPreservesConcurrentOffsetAndQueuedLoadingAdjustmentsWithoutClobbering(): Unit =
+        runBlocking {
+            val mp3Bytes = mp3WithId3Uslt("第一行歌词\n第二行歌词")
+            val song = testSong(id = 301L, path = "race.mp3", size = mp3Bytes.size.toLong(), hasLyrics = true)
+            val song2 = testSong(id = 302L, path = "next.mp3", size = mp3Bytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            val refreshEnteredFs = CompletableDeferred<Unit>()
+            val releaseRefreshFs = CompletableDeferred<Unit>()
+            val gateNextRefresh = AtomicBoolean(false)
+            val currentSong = MutableStateFlow<SongEntity?>(song)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            var scope2: CoroutineScope? = null
+            try {
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = currentSong,
+                        dao = dao,
+                        openTagFs = {
+                            if (gateNextRefresh.getAndSet(false)) {
+                                refreshEnteredFs.complete(Unit)
+                                releaseRefreshFs.await()
+                            }
+                            MemoryTagFs(mapOf("race.mp3" to mp3Bytes, "next.mp3" to mp3Bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { repo.state.first { it.songId == song.id && !it.loading } }
+                repo.offsetBy(700L)
+                awaitCondition { dao.row(song.id)?.offsetMs == 700L }
+
+                // 精确交错 1：同曲 700ms -> 紧接发起 refresh() 并立即调用 offsetBy(+100) 不等待加载切换 -> 收尾须保留 800ms
+                val refreshStage = AtomicInteger(0)
+                val fsEntered1 = CompletableDeferred<Unit>()
+                val fsRelease1 = CompletableDeferred<Unit>()
+                val fsEntered2 = CompletableDeferred<Unit>()
+                val fsRelease2 = CompletableDeferred<Unit>()
+                val repoGated =
+                    createRepo(
+                        scope = scope,
+                        songFlow = currentSong,
+                        dao = dao,
+                        openTagFs = { s ->
+                            when (refreshStage.getAndSet(0)) {
+                                1 -> {
+                                    fsEntered1.complete(Unit)
+                                    fsRelease1.await()
+                                }
+                                2 -> {
+                                    fsEntered2.complete(Unit)
+                                    fsRelease2.await()
+                                }
+                            }
+                            MemoryTagFs(mapOf("race.mp3" to mp3Bytes, "next.mp3" to mp3Bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { repoGated.state.first { it.songId == song.id && !it.loading } }
+                refreshStage.set(1)
+                repoGated.refresh()
+                repoGated.offsetBy(100L) // 与 refresh 同步紧接发生：必须在 UI 与 DB 上保持 800ms
+                withTimeout(5_000) { fsEntered1.await() }
+                // 加载期间继续连续增减：+100, -50 -> 净值 850ms
+                repoGated.offsetBy(100L)
+                repoGated.offsetBy(-50L)
+                fsRelease1.complete(Unit)
+                withTimeout(5_000) {
+                    repoGated.state.first { it.songId == song.id && !it.loading && it.offsetMs == 850L }
+                }
+                assertEquals(850L, repoGated.state.value.offsetMs)
+                assertEquals(850L, dao.row(song.id)?.offsetMs)
+
+                // 精确交错 2：refresh 读取 850ms 后，IO 查找尚未完成期间库中已写入 950ms -> 收尾 commit 须保留 950ms（不以旧 850ms 覆盖）
+                refreshStage.set(2)
+                repoGated.refresh()
+                withTimeout(5_000) { fsEntered2.await() }
+                dao.offset(song.id, 950L)
+                fsRelease2.complete(Unit)
+                withTimeout(5_000) {
+                    repoGated.state.first { it.songId == song.id && !it.loading && it.offsetMs == 950L }
+                }
+                assertEquals(950L, repoGated.state.value.offsetMs)
+                assertEquals(950L, dao.row(song.id)?.offsetMs)
+
+                // 加载完成后继续调节 -> 换歌再切回及重启均保留 1050ms
+                repoGated.offsetBy(100L)
+                awaitCondition { dao.row(song.id)?.offsetMs == 1_050L }
+                currentSong.value = song2
+                withTimeout(5_000) { repoGated.state.first { it.songId == song2.id && !it.loading } }
+                assertEquals(0L, repoGated.state.value.offsetMs)
+
+                scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                val repoRestart =
+                    createRepo(
+                        scope = scope2,
+                        songFlow = MutableStateFlow(song),
+                        dao = dao,
+                        openTagFs = { MemoryTagFs(mapOf("race.mp3" to mp3Bytes)) },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                val restarted = withTimeout(5_000) { repoRestart.state.first { it.songId == song.id && !it.loading } }
+                assertEquals(1_050L, restarted.offsetMs)
+            } finally {
+                scope2?.cancel()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun firstLoadQueuedOffsetsInitializeRowWithPerStepClampAndDoNotLeakAcrossSongSwitch(): Unit =
+        runBlocking {
+            val mp3Bytes = mp3WithId3Uslt("首行")
+            val songA = testSong(id = 401L, path = "a.mp3", size = mp3Bytes.size.toLong(), hasLyrics = true)
+            val songB = testSong(id = 402L, path = "b.mp3", size = mp3Bytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            val enteredA = CompletableDeferred<Unit>()
+            val holdA = CompletableDeferred<Unit>()
+            val currentSong = MutableStateFlow<SongEntity?>(songA)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = currentSong,
+                        dao = dao,
+                        openTagFs = { song ->
+                            if (song.id == songA.id && !enteredA.isCompleted) {
+                                enteredA.complete(Unit)
+                                holdA.await()
+                            }
+                            MemoryTagFs(mapOf("a.mp3" to mp3Bytes, "b.mp3" to mp3Bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { enteredA.await() }
+                // 首次建行加载中连续增减（验证超越 30_000 后回退 -100ms 得到 29_900，按步夹取）
+                repo.offsetBy(30_500L)
+                repo.offsetBy(-100L)
+                holdA.complete(Unit)
+                val settledA = withTimeout(5_000) { repo.state.first { it.songId == songA.id && !it.loading } }
+                assertEquals(29_900L, settledA.offsetMs)
+                assertEquals(29_900L, dao.row(songA.id)?.offsetMs)
+
+                // 切到 songB 时加载期调 B 的偏移不会与 A 混淆
+                val enteredB = CompletableDeferred<Unit>()
+                val holdB = CompletableDeferred<Unit>()
+                val flow2 = MutableStateFlow<SongEntity?>(songA)
+                val repo2 =
+                    createRepo(
+                        scope = scope,
+                        songFlow = flow2,
+                        dao = dao,
+                        openTagFs = { s ->
+                            if (s.id == songB.id) {
+                                enteredB.complete(Unit)
+                                holdB.await()
+                            }
+                            MemoryTagFs(mapOf("a.mp3" to mp3Bytes, "b.mp3" to mp3Bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { repo2.state.first { it.songId == songA.id && !it.loading } }
+                flow2.value = songB
+                withTimeout(5_000) { enteredB.await() }
+                repo2.offsetBy(400L)
+                holdB.complete(Unit)
+                val settledB = withTimeout(5_000) { repo2.state.first { it.songId == songB.id && !it.loading } }
+                assertEquals(400L, settledB.offsetMs)
+                assertEquals(400L, dao.row(songB.id)?.offsetMs)
+                assertEquals(29_900L, dao.row(songA.id)?.offsetMs)
+            } finally {
+                holdA.complete(Unit)
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun transientIoFailureDoesNotPoisonPlaceholderOrClobberValidCache(): Unit =
+        runBlocking {
+            val hugeLyrics = (1..20_000).joinToString("\n") { "第${it}行 临时离线断开恢复测试" }
+            val hugeBytes = mp3WithId3Uslt(hugeLyrics)
+            val hugeSong = testSong(id = 501L, path = "smb_huge.mp3", size = hugeBytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            dao.save(
+                LyricsEntity(
+                    songId = hugeSong.id,
+                    fingerprint = "",
+                    documents = "",
+                    selected = 0,
+                    offsetMs = 700L,
+                    updatedAt = 0L,
+                ),
+            )
+            val failSource = AtomicBoolean(true)
+            val sourceOpenAttempts = AtomicInteger(0)
+            val currentSong = MutableStateFlow<SongEntity?>(hugeSong)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            var scope2: CoroutineScope? = null
+            try {
+                val repo1 =
+                    createRepo(
+                        scope = scope,
+                        songFlow = currentSong,
+                        dao = dao,
+                        openTagFs = {
+                            sourceOpenAttempts.incrementAndGet()
+                            if (failSource.get()) throw IOException("SMB offline")
+                            MemoryTagFs(mapOf("smb_huge.mp3" to hugeBytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                val failedState = withTimeout(5_000) { repo1.state.first { it.songId == hugeSong.id && !it.loading } }
+                assertTrue(failedState.lyrics.lines.isEmpty())
+                assertEquals(700L, failedState.offsetMs)
+                assertEquals("内嵌歌词读取失败", failedState.message)
+                assertEquals(1, sourceOpenAttempts.get())
+                // 验证 DB 没有被写成带匹配指纹的 "[]" 负缓存，且保留 700ms 偏移
+                assertEquals("", dao.row(hugeSong.id)?.documents)
+                assertEquals("", dao.row(hugeSong.id)?.fingerprint)
+                assertEquals(0L, dao.row(hugeSong.id)?.updatedAt)
+                assertEquals(700L, dao.row(hugeSong.id)?.offsetMs)
+
+                // 源恢复后直接重进同一首歌（非手动 refresh），必须再次读取源并恢复完整歌词与 700ms 偏移
+                failSource.set(false)
+                scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                val repoReenter =
+                    createRepo(
+                        scope = scope2,
+                        songFlow = MutableStateFlow(hugeSong),
+                        dao = dao,
+                        openTagFs = {
+                            sourceOpenAttempts.incrementAndGet()
+                            MemoryTagFs(mapOf("smb_huge.mp3" to hugeBytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                val recovered = withTimeout(5_000) { repoReenter.state.first { it.songId == hugeSong.id && !it.loading } }
+                assertEquals(2, sourceOpenAttempts.get())
+                assertEquals(20_000, recovered.lyrics.lines.size)
+                assertEquals(700L, recovered.offsetMs)
+
+                // 已有有效小缓存时 refresh 遭遇 IOException：应保留原有歌词与偏移并给出失败提示
+                val smallBytes = mp3WithId3Uslt("正常第一句\n正常第二句")
+                val smallSong = testSong(id = 502L, path = "small_cached.mp3", size = smallBytes.size.toLong(), hasLyrics = true)
+                val smallFail = AtomicBoolean(false)
+                val repoSmall =
+                    createRepo(
+                        scope = scope2,
+                        songFlow = MutableStateFlow(smallSong),
+                        dao = dao,
+                        openTagFs = {
+                            if (smallFail.get()) throw IOException("temporary read failure")
+                            MemoryTagFs(mapOf("small_cached.mp3" to smallBytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { repoSmall.state.first { it.songId == smallSong.id && !it.loading } }
+                repoSmall.offsetBy(400L)
+                awaitCondition { dao.row(smallSong.id)?.offsetMs == 400L }
+
+                smallFail.set(true)
+                repoSmall.refresh()
+                repoSmall.offsetBy(100L)
+                val afterFailedRefresh =
+                    withTimeout(5_000) {
+                        repoSmall.state.first { it.songId == smallSong.id && !it.loading && it.message != null }
+                    }
+                assertEquals(listOf("正常第一句", "正常第二句"), afterFailedRefresh.lyrics.lines.map { it.text })
+                assertEquals(500L, afterFailedRefresh.offsetMs)
+                assertEquals("内嵌歌词读取失败", afterFailedRefresh.message)
+                assertEquals(500L, dao.row(smallSong.id)?.offsetMs)
+                assertTrue(dao.row(smallSong.id)!!.documents.contains("正常第一句"))
+
+                // 在线来源首载遇 500/IOException 时同样不得写成 "[]" 负缓存，恢复后重进应重新抓取成功
+                val server = MockWebServer()
+                server.enqueue(
+                    MockResponse
+                        .Builder()
+                        .code(500)
+                        .body("server error")
+                        .build(),
+                )
+                server.enqueue(
+                    MockResponse
+                        .Builder()
+                        .body("""[{"id":"601","trackName":"Twin","artistName":"","duration":180}]""")
+                        .build(),
+                )
+                server.enqueue(MockResponse.Builder().body("""{"syncedLyrics":"","plainLyrics":"Recovered Online"}""").build())
+                server.start()
+                try {
+                    val onlineSong = testSong(id = 503L, path = "online.mp3", size = 321L, hasLyrics = false, artist = null)
+                    val repoOnlineFail =
+                        createRepo(
+                            scope = scope2,
+                            songFlow = MutableStateFlow(onlineSong),
+                            dao = dao,
+                            openTagFs = { MemoryTagFs(emptyMap()) },
+                            settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = setOf("lrclib")),
+                            online = OnlineLyrics(OkHttpClient(), lrclib = server.url("/").toString()),
+                        )
+                    val firstFail = withTimeout(5_000) { repoOnlineFail.state.first { it.songId == 503L && !it.loading } }
+                    assertEquals("部分在线来源暂不可用", firstFail.message)
+                    assertEquals("", dao.row(503L)?.documents)
+                    assertEquals("", dao.row(503L)?.fingerprint)
+
+                    val repoOnlineRetry =
+                        createRepo(
+                            scope = scope2,
+                            songFlow = MutableStateFlow(onlineSong),
+                            dao = dao,
+                            openTagFs = { MemoryTagFs(emptyMap()) },
+                            settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = setOf("lrclib")),
+                            online = OnlineLyrics(OkHttpClient(), lrclib = server.url("/").toString()),
+                        )
+                    val retried = withTimeout(5_000) { repoOnlineRetry.state.first { it.songId == 503L && !it.loading } }
+                    assertEquals(listOf("Recovered Online"), retried.lyrics.lines.map { it.text })
+                } finally {
+                    server.close()
+                }
+            } finally {
+                scope2?.cancel()
+                scope.cancel()
+            }
+        }
 
     private suspend fun awaitCondition(condition: () -> Boolean) {
         withTimeout(5_000) {

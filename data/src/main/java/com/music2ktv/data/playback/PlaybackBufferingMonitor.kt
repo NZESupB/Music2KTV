@@ -129,13 +129,19 @@ internal class PlaybackBufferingMonitor(
     fun syncState(isBuffering: Boolean): Long? =
         synchronized(lock) {
             if (!isBuffering || activeMediaToken == NO_TOKEN) {
-                meteringAllowed = false
+                if (meteringAllowed) {
+                    readEpoch += 1L
+                    meteringAllowed = false
+                }
                 tracker.setBuffering(false)
                 lastPublishedNs = NO_TIME
                 currentSpeedBps = null
                 return@synchronized null
             }
-            meteringAllowed = true
+            if (!meteringAllowed) {
+                readEpoch += 1L
+                meteringAllowed = true
+            }
             if (!hasRemoteSession) {
                 tracker.setBuffering(false)
                 lastPublishedNs = NO_TIME
@@ -171,7 +177,7 @@ internal class PlaybackBufferingMonitor(
 
         override fun beginReadCall(): Long =
             synchronized(lock) {
-                if (closed || mediaToken != activeMediaToken || openToken != activeOpenToken) {
+                if (closed || !meteringAllowed || mediaToken != activeMediaToken || openToken != activeOpenToken) {
                     INVALID_EPOCH
                 } else {
                     readEpoch

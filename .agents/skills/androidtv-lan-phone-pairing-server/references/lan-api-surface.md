@@ -17,7 +17,7 @@
 | POST | `/api/sources` | `{name,type,url|host+port+share|path,username,password,domain}` | 先连接测试 `sources.openFs(config).use { it.list("") }` 通过才 `add` 并触发扫描 |
 | POST | `/api/sources/{id}/scan` | – | 触发重扫 |
 
-`bufferingBytesPerSec` 说明：整数 bytes/s（可为 `null`），仅在活跃远程源（WebDAV / SMB）处于真实缓冲且已确认最近有效网络下载速率时返回正整数；未缓冲、本地源、首个阻塞块尚未返回前、缓存命中、超过停滞阈值或 seek / 暂停 / 切歌 / 报错后返回 `null`。
+`bufferingBytesPerSec` 说明：整数 bytes/s（可为 `null`），仅在活跃远程源（WebDAV / SMB）处于真实缓冲且已确认最近有效网络下载速率时返回正整数；未缓冲、本地源、首个阻塞块尚未返回前、超过停滞阈值或 seek / 暂停 / 切歌 / 报错后返回 `null`。`CachedSource` 内存缓存命中不触发远程读取观测，不会产生新样本或重置已有速率窗口，已发布速率按常规发布节拍与停滞超时规则保持或失效。
 
 ## 参数校验规则（服务器侧）
 

@@ -631,6 +631,96 @@ class PlaybackBufferingMonitorTest {
     }
 
     @Test
+    fun smbReadStartedDuringPauseReturningAfterResumeIsDiscardedAndFreshReadResumesMetering() {
+        val nowNs = AtomicLong(0L)
+        val monitor =
+            PlaybackBufferingMonitor(
+                clockNs = { nowNs.get() },
+                publishIntervalNs = 0L,
+                tracker = BufferingSpeedTracker(clockNs = { nowNs.get() }),
+            )
+        val blockSize = 64 * 1024
+        val totalSize = blockSize * 2L
+        val smbConfig = SourceConfig.Smb("192.168.1.20", 445, "music", "", null, null, null)
+        val song = testSong(id = 92L, sourceId = 3L, path = "/smb_pause.mp3", size = totalSize)
+
+        val pausedReadEntered = CountDownLatch(1)
+        val releasePausedRead = CountDownLatch(1)
+        val pausedReadFinished = CountDownLatch(1)
+
+        val source =
+            SourceDataSource(
+                loadSong = { id -> if (id == song.id) song else null },
+                loadConfig = { smbConfig },
+                openObservedFs = { config, observer ->
+                    SmbFs(
+                        config = config as SourceConfig.Smb,
+                        readObserver = observer,
+                        clockNs = { nowNs.get() },
+                        readBlockOverride = { _, _, position, buffer, offset, length ->
+                            when (position) {
+                                0L -> {
+                                    pausedReadEntered.countDown()
+                                    assertTrue(releasePausedRead.await(5, TimeUnit.SECONDS))
+                                    // 暂停 3999ms 后恢复，恢复 1ms 后才返回（总共耗时 4s 的暂停块必须被完全丢弃）
+                                    nowNs.addAndGet(1_000_000L)
+                                }
+                                else -> {
+                                    // 恢复后在同一已打开源上发起的新块 1，实际网络耗时 4s -> 16_384 B/s
+                                    nowNs.addAndGet(4_000_000_000L)
+                                }
+                            }
+                            for (i in 0 until length) {
+                                buffer[offset + i] = ((position + i) and 0xFF).toByte()
+                            }
+                            length
+                        },
+                    )
+                },
+                sessionOpener = monitor::openRemoteSession,
+            )
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val token = monitor.prepareSongLoad()
+            monitor.activateMedia(token)
+            source.openRequest(SourceDataSource.buildSongUri(song.id, token))
+
+            // 暂停：禁测期开始
+            monitor.onPauseOrStop()
+            assertNull(monitor.syncState(false))
+
+            // 暂停期间发起真实 SourceDataSource -> CachedSource -> SmbFs 读块 0
+            val buf = ByteArray(blockSize)
+            executor.submit {
+                try {
+                    source.read(buf, 0, blockSize)
+                } finally {
+                    pausedReadFinished.countDown()
+                }
+            }
+            assertTrue(pausedReadEntered.await(5, TimeUnit.SECONDS))
+            nowNs.addAndGet(3_999_000_000L)
+
+            // 同曲恢复计量（未重开流），随后 1ms 暂停期内发起的读才返回
+            assertNull(monitor.syncState(true))
+            releasePausedRead.countDown()
+            assertTrue(pausedReadFinished.await(5, TimeUnit.SECONDS))
+
+            // 停用前无效身份发起的读不得污染恢复窗口
+            assertNull(monitor.syncState(true))
+
+            // 在同一个已打开的 source 上恢复后重新发起块 1 读取：应准确测得 16_384 B/s
+            assertEquals(blockSize, source.read(buf, 0, blockSize))
+            assertEquals(16_384L, monitor.syncState(true))
+        } finally {
+            releasePausedRead.countDown()
+            executor.shutdownNow()
+            source.close()
+        }
+    }
+
+    @Test
     fun staleInFlightSlowSmbBlockIsDiscardedOnSeekAndSongSwitch() {
         val nowNs = AtomicLong(0L)
         val monitor =

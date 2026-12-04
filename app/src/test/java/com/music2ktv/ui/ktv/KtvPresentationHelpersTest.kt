@@ -10,13 +10,54 @@ import org.junit.Test
 
 class KtvPresentationHelpersTest {
     @Test
-    fun plainChunkMaxLinesRespectsHeightAndTranslationToggle() {
-        assertEquals(3, resolvePlainChunkMaxLines(availableHeightDp = 300f, hasTranslation = false))
-        assertEquals(2, resolvePlainChunkMaxLines(availableHeightDp = 300f, hasTranslation = true))
-        assertEquals(2, resolvePlainChunkMaxLines(availableHeightDp = 180f, hasTranslation = false))
-        assertEquals(1, resolvePlainChunkMaxLines(availableHeightDp = 180f, hasTranslation = true))
-        assertEquals(1, resolvePlainChunkMaxLines(availableHeightDp = 100f, hasTranslation = false))
-        assertEquals(1, resolvePlainChunkMaxLines(availableHeightDp = 100f, hasTranslation = true))
+    fun plainChunkMaxLinesRespectsFontSizeScaleHeightAndTranslationToggle() {
+        assertEquals(
+            3,
+            resolvePlainChunkMaxLines(
+                requestedFontSizeSp = 36,
+                availableHeightDp = 300f,
+                fontScale = 1.0f,
+                hasTranslation = false,
+            ),
+        )
+        assertEquals(
+            2,
+            resolvePlainChunkMaxLines(
+                requestedFontSizeSp = 72,
+                availableHeightDp = 355f,
+                fontScale = 2.0f,
+                hasTranslation = false,
+            ),
+        )
+        assertEquals(
+            3,
+            resolvePlainChunkMaxLines(
+                requestedFontSizeSp = 72,
+                availableHeightDp = 355f,
+                fontScale = 2.0f,
+                hasTranslation = true,
+                measureTranslationDp = { transSp, maxLines -> transSp * 2.0f * 1.28f * minOf(maxLines, 1) },
+            ),
+        )
+        assertEquals(
+            2,
+            resolvePlainChunkMaxLines(
+                requestedFontSizeSp = 72,
+                availableHeightDp = 390f,
+                fontScale = 2.0f,
+                hasTranslation = true,
+                measureTranslationDp = { transSp, maxLines -> transSp * 2.0f * 1.28f * minOf(maxLines, 1) },
+            ),
+        )
+        assertEquals(
+            1,
+            resolvePlainChunkMaxLines(
+                requestedFontSizeSp = 72,
+                availableHeightDp = 40f,
+                fontScale = 2.0f,
+                hasTranslation = false,
+            ),
+        )
     }
 
     @Test

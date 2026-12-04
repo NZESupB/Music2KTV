@@ -496,17 +496,23 @@ private data class BoundedPlainLayout(
 )
 
 internal fun resolvePlainChunkMaxLines(
+    requestedFontSizeSp: Int,
     availableHeightDp: Float,
+    fontScale: Float,
     hasTranslation: Boolean,
-): Int {
-    val base =
-        when {
-            availableHeightDp < 120f -> 1
-            availableHeightDp < 230f -> 2
-            else -> 3
-        }
-    return if (hasTranslation && base > 1) base - 1 else base
-}
+    measureLineDp: (fontSizeSp: Float, maxLines: Int) -> Float = { sp, lines ->
+        lines * sp * fontScale.coerceAtLeast(0.5f) * LyricLayoutMetrics.LINE_HEIGHT_FACTOR
+    },
+    measureTranslationDp: (translationSp: Float, maxLines: Int) -> Float = { _, _ -> 0f },
+): Int =
+    LyricLayoutMetrics.resolvePlainPageMaxLines(
+        requestedSp = requestedFontSizeSp,
+        availableHeightDp = availableHeightDp,
+        fontScale = fontScale,
+        hasTranslation = hasTranslation,
+        measureLineDp = measureLineDp,
+        measureTranslationDp = measureTranslationDp,
+    )
 
 @Composable
 private fun LyricColumn(
@@ -551,18 +557,14 @@ private fun LyricColumn(
         remember(lyrics) {
             if (lyrics.synced) null else LyricDisplayBudget.preparePlain(lyrics)
         }
-    val hasPlainTranslation =
-        remember(boundedPlain, showTranslation) {
-            showTranslation && boundedPlain?.lines?.any { !it.translation.isNullOrBlank() } == true
-        }
-    val plainChunkMaxLines = resolvePlainChunkMaxLines(availableHeight.value, hasPlainTranslation)
     val plainLayout =
         remember(
             boundedPlain,
             fontSizeSp,
             fontFamily,
             widthPx,
-            plainChunkMaxLines,
+            availableHeight.value,
+            showTranslation,
             density.fontScale,
             density.density,
         ) {
@@ -570,6 +572,67 @@ private fun LyricColumn(
             if (plain == null) {
                 BoundedPlainLayout(emptyList(), truncated = false)
             } else {
+                fun measurePlainSampleLineDp(
+                    sp: Float,
+                    lines: Int,
+                ): Float {
+                    val sample = if (lines <= 1) "月" else Array(lines) { "月" }.joinToString("\n")
+                    val res =
+                        measurer.measure(
+                            text = AnnotatedString(sample),
+                            style =
+                                TextStyle(
+                                    fontSize = sp.sp,
+                                    lineHeight = (sp * LyricLayoutMetrics.LINE_HEIGHT_FACTOR).sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = fontFamily,
+                                ),
+                            softWrap = false,
+                            maxLines = lines,
+                        )
+                    return with(density) {
+                        res.size.height
+                            .toDp()
+                            .value
+                    }
+                }
+
+                fun measurePlainTranslationDp(
+                    trans: String,
+                    transSp: Float,
+                    maxLines: Int,
+                ): Float {
+                    if (trans.isEmpty() || maxLines <= 0) return 0f
+                    val res =
+                        measurer.measure(
+                            text = AnnotatedString(trans),
+                            style =
+                                TextStyle(
+                                    fontSize = transSp.sp,
+                                    lineHeight = (transSp * 1.28f).sp,
+                                    fontFamily = fontFamily,
+                                ),
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis,
+                            maxLines = maxLines,
+                            constraints = Constraints(maxWidth = widthPx),
+                        )
+                    return with(density) {
+                        res.size.height
+                            .toDp()
+                            .value
+                    }
+                }
+
+                // 统一使用最终渲染的字号/行高/译文约束计算纯文本单页视觉行数上限，防止外层 1 页、内层又分页锁死尾段。
+                val basePlainChunkMaxLines =
+                    resolvePlainChunkMaxLines(
+                        requestedFontSizeSp = fontSizeSp,
+                        availableHeightDp = availableHeight.value,
+                        fontScale = density.fontScale,
+                        hasTranslation = false,
+                        measureLineDp = ::measurePlainSampleLineDp,
+                    )
                 val style =
                     TextStyle(
                         fontSize = fontSizeSp.toFloat().coerceAtLeast(14f).sp,
@@ -588,6 +651,22 @@ private fun LyricColumn(
                         out += line
                         continue
                     }
+                    val lineTrans = if (showTranslation) line.translation?.takeIf { it.isNotBlank() } else null
+                    val firstPageCap =
+                        if (lineTrans == null) {
+                            basePlainChunkMaxLines
+                        } else {
+                            resolvePlainChunkMaxLines(
+                                requestedFontSizeSp = fontSizeSp,
+                                availableHeightDp = availableHeight.value,
+                                fontScale = density.fontScale,
+                                hasTranslation = true,
+                                measureLineDp = ::measurePlainSampleLineDp,
+                                measureTranslationDp = { transSp, maxTransLines ->
+                                    measurePlainTranslationDp(lineTrans, transSp, maxTransLines)
+                                },
+                            )
+                        }
                     // 先按视窗块行数快速测量，不溢出则无需做 Int.MAX_VALUE 全文折行计算
                     val probe =
                         measurer.measure(
@@ -595,7 +674,7 @@ private fun LyricColumn(
                             style = style,
                             softWrap = true,
                             overflow = TextOverflow.Clip,
-                            maxLines = plainChunkMaxLines,
+                            maxLines = firstPageCap,
                             constraints = Constraints(maxWidth = widthPx),
                         )
                     if (!probe.hasVisualOverflow) {
@@ -611,7 +690,13 @@ private fun LyricColumn(
                                 constraints = Constraints(maxWidth = widthPx),
                             )
                         val starts = List(full.lineCount) { full.getLineStart(it) }
-                        val pages = LyricPagePlanner.paginate(starts, line.text.length, plainChunkMaxLines)
+                        val pages =
+                            LyricPagePlanner.paginate(
+                                lineStarts = starts,
+                                totalChars = line.text.length,
+                                firstPageMaxLines = firstPageCap,
+                                restPageMaxLines = basePlainChunkMaxLines,
+                            )
                         for ((pageIdx, page) in pages.withIndex()) {
                             if (out.size >= LyricDisplayBudget.MAX_PLAIN_PAGES) {
                                 wrapTruncated = true
@@ -694,8 +779,19 @@ private fun LyricColumn(
                 )
             }
         }
+    val activeIdx = if (lyrics.synced) index else effectivePlainOffset
     val plan =
-        remember(fontSizeSp, fontFamily, availableHeight, availableWidth, density.fontScale, candidates, visibleLinesMap) {
+        remember(
+            fontSizeSp,
+            fontFamily,
+            availableHeight,
+            availableWidth,
+            density.fontScale,
+            candidates,
+            visibleLinesMap,
+            lyrics.synced,
+            activeIdx,
+        ) {
             LyricLayoutMetrics.plan(
                 requestedSp = fontSizeSp,
                 availableHeightDp = availableHeight.value,
@@ -749,10 +845,33 @@ private fun LyricColumn(
                             .value
                     }
                 },
+                canCurrentFitCompletely =
+                    if (lyrics.synced) {
+                        { _, _ -> true }
+                    } else {
+                        { trialSp, trialMaxLines ->
+                            val currentText = visibleLinesMap[activeIdx]?.text.orEmpty()
+                            currentText.isEmpty() ||
+                                !measurer
+                                    .measure(
+                                        text = AnnotatedString(currentText),
+                                        style =
+                                            TextStyle(
+                                                fontSize = trialSp.sp,
+                                                lineHeight = (trialSp * LyricLayoutMetrics.LINE_HEIGHT_FACTOR).sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = fontFamily,
+                                            ),
+                                        softWrap = true,
+                                        overflow = TextOverflow.Clip,
+                                        maxLines = trialMaxLines,
+                                        constraints = Constraints(maxWidth = widthPx),
+                                    ).hasVisualOverflow
+                        }
+                    },
             )
         }
     val slotByIndex = remember(candidates) { candidates.associateBy { it.lineIndex } }
-    val activeIdx = if (lyrics.synced) index else effectivePlainOffset
     Column(modifier, verticalArrangement = Arrangement.spacedBy(plan.lineSpacingDp.dp)) {
         plan.visibleIndices.forEach { n ->
             val slot = slotByIndex.getValue(n)
@@ -818,7 +937,7 @@ private fun KaraokeLine(
     val density = LocalDensity.current
     val text = line.text
     val presentation =
-        remember(text, fontFamily, fontSizeSp, maxLines, widthPx, isCurrent, density.fontScale, density.density) {
+        remember(text, fontFamily, fontSizeSp, maxLines, widthPx, isCurrent, synced, density.fontScale, density.density) {
             val weight = if (isCurrent) FontWeight.Bold else FontWeight.Medium
 
             fun measureClipped(
@@ -866,10 +985,10 @@ private fun KaraokeLine(
                     canvasHeightPx = chosen.size.height,
                 )
             } else {
-                // 当前行优先微缩以求单页完整；若缩至 65% 仍溢出则不截断，改用原规划字号整句分页
-                val minShrinkSp = maxOf(14f, fontSizeSp * 0.65f)
+                // 同步句优先微缩至 65% 以求单页完整，仍溢出时再整句分页由 sungChars 滚动；纯文本无 sungChars 进度，避免藏到不可达的内部第 2 页
+                val minShrinkSp = if (synced) maxOf(14f, fontSizeSp * 0.65f) else minOf(12f, fontSizeSp * 0.65f).coerceAtLeast(8f)
                 val shrunkFits =
-                    fontSizeSp > 14f && !measureClipped(minShrinkSp, maxLines, TextOverflow.Ellipsis).hasVisualOverflow
+                    fontSizeSp > minShrinkSp && !measureClipped(minShrinkSp, maxLines, TextOverflow.Ellipsis).hasVisualOverflow
                 if (shrunkFits) {
                     var lo = minShrinkSp
                     var hi = fontSizeSp

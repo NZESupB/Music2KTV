@@ -63,15 +63,24 @@ object LyricPagePlanner {
         lineStarts: List<Int>,
         totalChars: Int,
         maxLinesPerPage: Int,
+    ): List<LyricPage> = paginate(lineStarts, totalChars, maxLinesPerPage, maxLinesPerPage)
+
+    fun paginate(
+        lineStarts: List<Int>,
+        totalChars: Int,
+        firstPageMaxLines: Int,
+        restPageMaxLines: Int,
     ): List<LyricPage> {
         val safeTotal = totalChars.coerceAtLeast(0)
         if (lineStarts.isEmpty()) {
             return listOf(LyricPage(0, 1, 0, safeTotal))
         }
-        val cap = maxLinesPerPage.coerceAtLeast(1)
-        val pages = ArrayList<LyricPage>((lineStarts.size + cap - 1) / cap)
+        val firstCap = firstPageMaxLines.coerceAtLeast(1)
+        val restCap = restPageMaxLines.coerceAtLeast(1)
+        val pages = ArrayList<LyricPage>((lineStarts.size + restCap - 1) / restCap + 1)
         var start = 0
         while (start < lineStarts.size) {
+            val cap = if (pages.isEmpty()) firstCap else restCap
             val end = minOf(start + cap, lineStarts.size)
             val charStart = lineStarts[start].coerceIn(0, safeTotal)
             val charEnd =
@@ -431,6 +440,28 @@ object LyricLayoutMetrics {
         )
     }
 
+    /** 计算纯文本歌词按当前视口、字号、字体缩放与译文占位可完整显示的单页最大视觉行数（1..3）。 */
+    fun resolvePlainPageMaxLines(
+        requestedSp: Int,
+        availableHeightDp: Float,
+        fontScale: Float = 1f,
+        hasTranslation: Boolean = false,
+        measureLineDp: (fontSizeSp: Float, maxLines: Int) -> Float = { sp, lines ->
+            lines * sp * fontScale.coerceAtLeast(0.5f) * LINE_HEIGHT_FACTOR
+        },
+        measureTranslationDp: (translationSp: Float, maxLines: Int) -> Float = { _, _ -> 0f },
+    ): Int {
+        if (availableHeightDp <= 0f) return 1
+        return plan(
+            requestedSp = requestedSp,
+            availableHeightDp = availableHeightDp,
+            fontScale = fontScale,
+            candidates = listOf(LyricLineSlot(lineIndex = 0, isCurrent = true, weight = 1f, hasTranslation = hasTranslation)),
+            measureLineDp = { _, sp, _, cap -> measureLineDp(sp, minOf(cap, 3)) },
+            measureTranslationDp = { _, transSp, cap -> measureTranslationDp(transSp, cap) },
+        ).lyricMaxLines.coerceIn(1, 3)
+    }
+
     /**
      * 按可用高度、字体缩放及换行后歌词/翻译真实高度分配可见行与字号。
      * 优先保留用户请求字号量级，空间不足时先裁减外围上下文行，再收紧换行上限或缩字号；
@@ -446,6 +477,7 @@ object LyricLayoutMetrics {
         measureLineDp: (lineIndex: Int, fontSizeSp: Float, isCurrent: Boolean, maxLines: Int) -> Float =
             { _, lineSp, _, _ -> lineSp * fontScale.coerceAtLeast(0.5f) * LINE_HEIGHT_FACTOR },
         measureTranslationDp: (lineIndex: Int, translationSp: Float, maxLines: Int) -> Float = { _, _, _ -> 0f },
+        canCurrentFitCompletely: (fontSizeSp: Float, maxLines: Int) -> Boolean = { _, _ -> true },
     ): LyricLayoutPlan {
         if (candidates.isEmpty() || availableHeightDp <= 0f) {
             return LyricLayoutPlan(emptyList(), minReadableSp, 12f, 2, 1, 0, 0f)
@@ -503,7 +535,11 @@ object LyricLayoutMetrics {
                 return lyricsHeight + gaps + transHeight
             }
 
-            if (totalHeight(maxReq) <= availableHeightDp + 0.01f) {
+            fun trialFits(activeSp: Float): Boolean =
+                totalHeight(activeSp) <= availableHeightDp + 0.01f &&
+                    (slots.size <= 1 || canCurrentFitCompletely(activeSp, lyricMaxLines))
+
+            if (trialFits(maxReq)) {
                 return LyricLayoutPlan(
                     visibleIndices = slots.map { it.lineIndex },
                     activeFontSizeSp = maxReq,
@@ -514,12 +550,12 @@ object LyricLayoutMetrics {
                     lineSpacingDp = spacingDp,
                 )
             }
-            if (floorSp > maxReq || totalHeight(floorSp) > availableHeightDp + 0.01f) return null
+            if (floorSp > maxReq || !trialFits(floorSp)) return null
             var lo = floorSp
             var hi = maxReq
             repeat(14) {
                 val mid = (lo + hi) * 0.5f
-                if (totalHeight(mid) <= availableHeightDp + 0.01f) lo = mid else hi = mid
+                if (trialFits(mid)) lo = mid else hi = mid
             }
             return LyricLayoutPlan(
                 visibleIndices = slots.map { it.lineIndex },

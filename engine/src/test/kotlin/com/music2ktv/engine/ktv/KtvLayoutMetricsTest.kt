@@ -359,4 +359,64 @@ class KtvLayoutMetricsTest {
         assertEquals(0, state.pageCount)
         assertEquals(0, state.shownPageNumber)
     }
+
+    @Test
+    fun resolvePlainPageMaxLinesAndCanCurrentFitPreventUnreachablePlainSubpages() {
+        // 复现评审场景：540dp x 355dp、72sp、fontScale=2.0，3 行折行文本每行 151.6dp（56.16sp 下限）
+        val lineCap =
+            LyricLayoutMetrics.resolvePlainPageMaxLines(
+                requestedSp = 72,
+                availableHeightDp = 355f,
+                fontScale = 2.0f,
+                hasTranslation = false,
+            )
+        assertEquals(2, lineCap)
+
+        val text = "AAAAAA BBBBBB CCCCCC"
+        val starts = listOf(0, 7, 14) // 模拟在 72sp * 2.0 下每词折一行的 3 行起止索引
+        val pages = LyricPagePlanner.paginate(starts, text.length, lineCap)
+        assertEquals(2, pages.size)
+        assertEquals("AAAAAA BBBBBB ", text.substring(pages[0].charStart, pages[0].charEndExclusive))
+        assertEquals("CCCCCC", text.substring(pages[1].charStart, pages[1].charEndExclusive))
+
+        // 验证 520dp 高度下（单独可显示 3 行，但加上下句后只能放 2 行）：canCurrentFitCompletely 禁止为塞入下一句而裁掉第 3 行
+        val threeLineCap =
+            LyricLayoutMetrics.resolvePlainPageMaxLines(
+                requestedSp = 72,
+                availableHeightDp = 520f,
+                fontScale = 2.0f,
+                hasTranslation = false,
+            )
+        assertEquals(3, threeLineCap)
+
+        val plan =
+            LyricLayoutMetrics.plan(
+                requestedSp = 72,
+                availableHeightDp = 520f,
+                fontScale = 2.0f,
+                candidates =
+                    listOf(
+                        LyricLineSlot(0, isCurrent = true, weight = 1f, hasTranslation = false),
+                        LyricLineSlot(1, isCurrent = false, weight = 0.72f, hasTranslation = false),
+                    ),
+                measureLineDp = { idx, sp, _, cap ->
+                    val actualLines = if (idx == 0) 3 else 1
+                    minOf(actualLines, cap) * sp * 2.0f * LyricLayoutMetrics.LINE_HEIGHT_FACTOR
+                },
+                canCurrentFitCompletely = { _, maxLines -> maxLines >= 3 },
+            )
+        assertEquals(listOf(0), plan.visibleIndices)
+        assertEquals(3, plan.lyricMaxLines)
+
+        // 首行带译文收紧 firstPageMaxLines=1、后续页保持 restPageMaxLines=2 的分段切分
+        val transPages = LyricPagePlanner.paginate(listOf(0, 10, 20, 30), 40, firstPageMaxLines = 1, restPageMaxLines = 2)
+        assertEquals(
+            listOf(
+                LyricPage(0, 1, 0, 10),
+                LyricPage(1, 3, 10, 30),
+                LyricPage(3, 4, 30, 40),
+            ),
+            transPages,
+        )
+    }
 }
