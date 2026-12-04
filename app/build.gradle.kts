@@ -26,7 +26,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = 4
-        versionName = "0.3.0"
+        versionName = "0.3.0-rc1"
     }
 
     splits {

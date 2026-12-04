@@ -14,6 +14,7 @@
 `workflow/done/261203-phone-landscape-singing.md` - 原生手机横屏演唱体验（v0.3.0 / versionCode=4，待合入发布）：手机沉浸式全屏、WebDAV/SMB 实际播放字节单调时钟缓冲测速与展示、固定 40/60 封面歌词氛围布局、全端移除用户模板功能并非破坏迁移 Room v2→v3，含手机 API35 升级/限速/全屏与 TV API34 D-pad 实测记录
 
 ## 全局重要记忆
+- 2026-12-04 用户要求先发布可安装版本供实机测试，本次候选为 `v0.3.0-rc1`（`versionCode=4`），以功能分支创建 GitHub 预发布 Release 并更新 PR #4；最终双 Bot 复审仍待完成。后续正式版或下一测试版须使用更高 `versionCode`，支持覆盖安装此测试包。
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
 - compileSdk 固定 36、AGP 8.13.x：androidx 最新版（core 1.19+、activity 1.13+、compose-bom 2026.06+）要求 compileSdk 37 + AGP 9.1，升级前必须整体评估，不要单独升某个库。
 - 纯逻辑（解析、匹配、DSP、KTV 布局度量、缓冲测速）一律放 `:engine`（纯 JVM，可直接 JUnit），不要放进 Android 模块。
