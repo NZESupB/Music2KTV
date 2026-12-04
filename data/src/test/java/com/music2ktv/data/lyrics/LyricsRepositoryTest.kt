@@ -1475,6 +1475,8 @@ class LyricsRepositoryTest {
                 assertEquals(listOf("正常第一句", "正常第二句"), afterFailedRefresh.lyrics.lines.map { it.text })
                 assertEquals(500L, afterFailedRefresh.offsetMs)
                 assertEquals("内嵌歌词读取失败", afterFailedRefresh.message)
+                // 状态先响应用户操作，偏移通过独立写链异步落盘。
+                awaitCondition { dao.row(smallSong.id)?.offsetMs == 500L }
                 assertEquals(500L, dao.row(smallSong.id)?.offsetMs)
                 assertTrue(dao.row(smallSong.id)!!.documents.contains("正常第一句"))
 
