@@ -41,6 +41,7 @@ data class PlaybackState(
     val singer: String? = null,
     val playing: Boolean = false,
     val buffering: Boolean = false,
+    val bufferingBytesPerSec: Long? = null,
     val positionMs: Long = 0,
     val durationMs: Long = 0,
     val sampledAtNs: Long = System.nanoTime(),
@@ -56,12 +57,14 @@ class PlaybackEngine(
     private val sources: SourceRepository,
 ) {
     private val processor = KaraokeAudioProcessor()
+    private val bufferingMonitor = PlaybackBufferingMonitor()
     val levels = processor.levels
     private val _state = MutableStateFlow(PlaybackState())
     val state = _state.asStateFlow()
     val queue = library.queue().stateIn(scope, SharingStarted.Eagerly, emptyList())
     private var instance: ExoPlayer? = null
     private var started = false
+    private var inEngineSeek = false
     private var loading: Job? = null
     private var startRequest: Job? = null
 
@@ -74,6 +77,7 @@ class PlaybackEngine(
                 val id = _state.value.queueId
                 if (id != null && rows.none { it.queueId == id }) {
                     loading?.cancel()
+                    bufferingMonitor.clearMedia()
                     instance?.stop()
                     instance?.clearMediaItems()
                     _state.update { PlaybackState(vocalCut = it.vocalCut) }
@@ -86,10 +90,13 @@ class PlaybackEngine(
         scope.launch {
             while (true) {
                 instance?.let { p ->
+                    val isBuffering = (loading?.isActive == true) || (p.playbackState == Player.STATE_BUFFERING && p.playWhenReady)
+                    val speedBps = bufferingMonitor.syncState(isBuffering)
                     _state.update {
                         it.copy(
                             playing = p.isPlaying,
-                            buffering = p.playbackState == Player.STATE_BUFFERING,
+                            buffering = isBuffering,
+                            bufferingBytesPerSec = speedBps,
                             positionMs = p.currentPosition.coerceAtLeast(0),
                             durationMs = p.duration.takeIf { d -> d > 0 } ?: it.song?.durationMs ?: 0,
                             sampledAtNs = System.nanoTime(),
@@ -138,7 +145,11 @@ class PlaybackEngine(
 
     fun seekTo(positionMs: Long) {
         val p = instance ?: return
-        p.seekTo(positionMs.coerceIn(0, _state.value.durationMs.coerceAtLeast(0)))
+        bufferingMonitor.onSeek(activateIfPlaying = p.playWhenReady)
+        _state.update { it.copy(bufferingBytesPerSec = null) }
+        performPlayerSeek {
+            p.seekTo(positionMs.coerceIn(0, _state.value.durationMs.coerceAtLeast(0)))
+        }
     }
 
     fun restart() {
@@ -147,9 +158,13 @@ class PlaybackEngine(
             start()
         } else {
             started = true
+            bufferingMonitor.onSeek(activateIfPlaying = true)
+            _state.update { it.copy(bufferingBytesPerSec = null) }
             ContextCompat.startForegroundService(context, Intent(context, PlaybackService::class.java))
-            player.seekTo(0)
-            player.play()
+            performPlayerSeek {
+                player.seekTo(0)
+                player.play()
+            }
         }
     }
 
@@ -166,6 +181,8 @@ class PlaybackEngine(
         // 等 Room 发出删除后的队列，再由 collect 选择下一首，避免读到旧快照重播当前歌曲。
         player.stop()
         loading?.cancel()
+        bufferingMonitor.clearMedia()
+        _state.update { it.copy(playing = false, buffering = false, bufferingBytesPerSec = null) }
         scope.launch { library.removeFromQueue(id) }
     }
 
@@ -173,7 +190,9 @@ class PlaybackEngine(
         started = false
         startRequest?.cancel()
         loading?.cancel()
+        bufferingMonitor.onPauseOrStop()
         instance?.pause()
+        _state.update { it.copy(playing = false, buffering = false, bufferingBytesPerSec = null) }
     }
 
     fun sourceUnavailable(sourceId: Long) {
@@ -181,12 +200,21 @@ class PlaybackEngine(
         started = false
         startRequest?.cancel()
         loading?.cancel()
+        bufferingMonitor.onError()
         instance?.stop()
-        _state.update { it.copy(playing = false, buffering = false, error = "存储卷已移除，请重新连接后按播放重试") }
+        _state.update {
+            it.copy(
+                playing = false,
+                buffering = false,
+                bufferingBytesPerSec = null,
+                error = "存储卷已移除，请重新连接后按播放重试",
+            )
+        }
     }
 
     fun release() {
         stop()
+        bufferingMonitor.clearMedia()
         instance?.release()
         instance = null
         _state.update { PlaybackState(vocalCut = it.vocalCut) }
@@ -194,11 +222,21 @@ class PlaybackEngine(
 
     private fun load(row: QueueRow) {
         loading?.cancel()
-        _state.update { PlaybackState(queueId = row.queueId, singer = row.singer, buffering = true, vocalCut = it.vocalCut) }
+        val loadToken = bufferingMonitor.prepareSongLoad()
+        _state.update {
+            PlaybackState(
+                queueId = row.queueId,
+                singer = row.singer,
+                buffering = true,
+                bufferingBytesPerSec = null,
+                vocalCut = it.vocalCut,
+            )
+        }
         loading =
             scope.launch {
                 val song = library.song(row.songId)
                 if (song == null) {
+                    bufferingMonitor.clearMedia()
                     library.removeFromQueue(row.queueId)
                     return@launch
                 }
@@ -207,7 +245,7 @@ class PlaybackEngine(
                     MediaItem
                         .Builder()
                         .setMediaId(row.queueId.toString())
-                        .setUri("ktv://song/${song.id}")
+                        .setUri(SourceDataSource.buildSongUri(song.id, loadToken))
                         .setMimeType(if (song.format == "FLAC") MimeTypes.AUDIO_FLAC else MimeTypes.AUDIO_MPEG)
                         .setMediaMetadata(
                             MediaMetadata
@@ -216,10 +254,20 @@ class PlaybackEngine(
                                 .setArtist(song.artist)
                                 .build(),
                         ).build()
+                bufferingMonitor.activateMedia(loadToken)
                 player.setMediaItem(media)
                 player.prepare()
                 player.play()
             }
+    }
+
+    private inline fun performPlayerSeek(block: () -> Unit) {
+        inEngineSeek = true
+        try {
+            block()
+        } finally {
+            inEngineSeek = false
+        }
     }
 
     private fun createPlayer(): ExoPlayer {
@@ -238,8 +286,11 @@ class PlaybackEngine(
             }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         return ExoPlayer
             .Builder(context, renderers)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(DataSource.Factory { SourceDataSource(library, sources) }))
-            .setAudioAttributes(
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(
+                    DataSource.Factory { SourceDataSource(library, sources, bufferingMonitor) },
+                ),
+            ).setAudioAttributes(
                 AudioAttributes
                     .Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -253,13 +304,64 @@ class PlaybackEngine(
                 p.addListener(
                     object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
+                            val isBuffering =
+                                (loading?.isActive == true) || (playbackState == Player.STATE_BUFFERING && p.playWhenReady)
+                            val speed = bufferingMonitor.syncState(isBuffering)
+                            _state.update {
+                                it.copy(
+                                    playing = p.isPlaying,
+                                    buffering = isBuffering,
+                                    bufferingBytesPerSec = speed,
+                                )
+                            }
                             if (playbackState == Player.STATE_ENDED) next()
+                        }
+
+                        override fun onPlayWhenReadyChanged(
+                            playWhenReady: Boolean,
+                            reason: Int,
+                        ) {
+                            if (playWhenReady) {
+                                started = true
+                            } else {
+                                started = false
+                                bufferingMonitor.onPauseOrStop()
+                            }
+                            val isBuffering =
+                                (loading?.isActive == true) || (p.playbackState == Player.STATE_BUFFERING && playWhenReady)
+                            val speed = bufferingMonitor.syncState(isBuffering)
+                            _state.update {
+                                it.copy(
+                                    playing = p.isPlaying,
+                                    buffering = isBuffering,
+                                    bufferingBytesPerSec = speed,
+                                )
+                            }
+                        }
+
+                        override fun onPositionDiscontinuity(
+                            oldPosition: Player.PositionInfo,
+                            newPosition: Player.PositionInfo,
+                            reason: Int,
+                        ) {
+                            if (reason == Player.DISCONTINUITY_REASON_SEEK && !inEngineSeek) {
+                                bufferingMonitor.onSeek(activateIfPlaying = p.playWhenReady)
+                                _state.update { it.copy(bufferingBytesPerSec = null) }
+                            }
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
                             started = false
+                            bufferingMonitor.onError()
                             val cause = generateSequence(error as Throwable) { it.cause }.filterIsInstance<IOException>().lastOrNull()
-                            _state.update { it.copy(playing = false, buffering = false, error = cause?.message ?: error.errorCodeName) }
+                            _state.update {
+                                it.copy(
+                                    playing = false,
+                                    buffering = false,
+                                    bufferingBytesPerSec = null,
+                                    error = cause?.message ?: error.errorCodeName,
+                                )
+                            }
                         }
                     },
                 )

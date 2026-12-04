@@ -7,6 +7,7 @@ import com.music2ktv.engine.lyrics.SongQuery
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -41,13 +42,13 @@ class OnlineLyrics(
                         ),
                     )
                 result.obj("result").array("songs").map { node ->
-                    val row = node as JsonObject
+                    val row = node.requireObj("netease.songs[]")
                     LyricCandidate(
                         provider,
                         row.text("id"),
                         row.text("name"),
                         row.array("artists").joinToString("/") {
-                            (it as JsonObject).text("name")
+                            it.requireObj("netease.artists[]").text("name")
                         },
                         row.text("duration").toLongOrNull(),
                     )
@@ -66,13 +67,13 @@ class OnlineLyrics(
                         ),
                     )
                 result.obj("data").obj("song").array("list").map { node ->
-                    val row = node as JsonObject
+                    val row = node.requireObj("qq.list[]")
                     LyricCandidate(
                         provider,
                         row.text("songmid"),
                         row.text("songname"),
                         row.array("singer").joinToString("/") {
-                            (it as JsonObject).text("name")
+                            it.requireObj("qq.singer[]").text("name")
                         },
                         row.text("interval").toLongOrNull()?.times(1000),
                     )
@@ -102,15 +103,17 @@ class OnlineLyrics(
                     }
                 val rows =
                     exact?.let { listOf(it) }
-                        ?: (
-                            requestElement(
-                                lrclib,
-                                "api/search",
-                                mapOf("track_name" to query.title, "artist_name" to query.artist.orEmpty()),
-                            ) as? JsonArray
-                        ).orEmpty()
+                        ?: run {
+                            val elem =
+                                requestElement(
+                                    lrclib,
+                                    "api/search",
+                                    mapOf("track_name" to query.title, "artist_name" to query.artist.orEmpty()),
+                                )
+                            elem as? JsonArray ?: throw IllegalArgumentException("歌词响应结构异常：lrclib.search")
+                        }
                 rows.map { node ->
-                    val row = node as JsonObject
+                    val row = node.requireObj("lrclib.search[]")
                     LyricCandidate(
                         provider,
                         row.text("id"),
@@ -225,9 +228,15 @@ class OnlineLyrics(
         }
     }
 
+    private fun JsonElement.requireObj(field: String): JsonObject = this as? JsonObject ?: throw IllegalArgumentException("歌词响应结构异常：$field")
+
     private fun JsonObject.obj(key: String): JsonObject = this[key] as? JsonObject ?: JsonObject(emptyMap())
 
-    private fun JsonObject.array(key: String): List<JsonElement> = (this[key] as? JsonArray).orEmpty()
+    private fun JsonObject.array(key: String): List<JsonElement> {
+        val value = this[key] ?: return emptyList()
+        if (value is JsonNull) return emptyList()
+        return value as? JsonArray ?: throw IllegalArgumentException("歌词响应结构异常：$key")
+    }
 
     private fun JsonObject.text(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
 

@@ -34,6 +34,7 @@ import javax.xml.parsers.SAXParserFactory
 class WebDavFs(
     private val config: SourceConfig.WebDav,
     client: OkHttpClient? = null,
+    private val onBytesRead: ((Int) -> Unit)? = null,
 ) : SourceFs {
     private val ownsClient = client == null
     private val baseUrl: HttpUrl = parseBaseUrl(config.baseUrl)
@@ -137,11 +138,11 @@ class WebDavFs(
                     206 -> {
                         val start = contentRangeStart(response.header("Content-Range")) ?: position
                         if (start > position) throw IOException("WebDAV 服务器返回的数据范围不正确：$path")
-                        readBody(response.body.byteStream(), position - start, buffer, offset, length)
+                        readBody(response.body.byteStream(), position - start, buffer, offset, length, onBytesRead)
                     }
 
                     // 服务器忽略 Range：跳过前 position 字节（正确但慢）
-                    200 -> readBody(response.body.byteStream(), position, buffer, offset, length)
+                    200 -> readBody(response.body.byteStream(), position, buffer, offset, length, onBytesRead)
 
                     416 -> -1
 
@@ -151,27 +152,28 @@ class WebDavFs(
         }
     }
 
-    private companion object {
-        val XML_TYPE = "application/xml; charset=utf-8".toMediaType()
-        val PROPFIND_BODY =
+    internal companion object {
+        private const val SKIP_CHUNK_BYTES = 8 * 1024
+        private val XML_TYPE = "application/xml; charset=utf-8".toMediaType()
+        private val PROPFIND_BODY =
             """
             <?xml version="1.0" encoding="utf-8"?>
             <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>
             """.trimIndent()
 
-        fun parseBaseUrl(raw: String): HttpUrl {
+        private fun parseBaseUrl(raw: String): HttpUrl {
             val trimmed = raw.trim()
             val url = (if (trimmed.endsWith("/")) trimmed else "$trimmed/").toHttpUrlOrNull()
             return url ?: throw IOException("WebDAV 地址无效：$raw")
         }
 
-        fun checkedPath(path: String): String {
+        private fun checkedPath(path: String): String {
             val normalized = FsPaths.normalize(path)
             require(normalized.split('/').none { it == ".." }) { "非法路径：$path" }
             return normalized
         }
 
-        fun httpError(
+        private fun httpError(
             code: Int,
             path: String,
             directory: Boolean,
@@ -189,7 +191,7 @@ class WebDavFs(
         }
 
         /** 解析 `bytes a-b/c` 的起点；缺失或格式不符返回 null。 */
-        fun contentRangeStart(header: String?): Long? =
+        private fun contentRangeStart(header: String?): Long? =
             header
                 ?.trim()
                 ?.removePrefix("bytes")
@@ -197,28 +199,38 @@ class WebDavFs(
                 ?.substringBefore('-')
                 ?.toLongOrNull()
 
-        /** 跳过 [skip] 字节后尽量读满 [length] 字节；跳过阶段即到达末尾或一字节未读到时返回 -1。 */
+        /** 消费并丢弃 [skip] 字节后尽量读满 [length] 字节，真实消费字节全部计入 [onBytesRead]；跳过阶段即达末尾或未读到数据时返回 -1。 */
         fun readBody(
             input: InputStream,
             skip: Long,
             buffer: ByteArray,
             offset: Int,
             length: Int,
+            onBytesRead: ((Int) -> Unit)? = null,
         ): Int {
             var remaining = skip
-            while (remaining > 0) {
-                val skipped = input.skip(remaining)
-                if (skipped <= 0) {
-                    if (input.read() == -1) return -1
-                    remaining--
-                } else {
-                    remaining -= skipped
+            if (remaining > 0) {
+                val discard = ByteArray(minOf(remaining, SKIP_CHUNK_BYTES.toLong()).toInt())
+                while (remaining > 0) {
+                    val toRead = minOf(remaining, discard.size.toLong()).toInt()
+                    val n = input.read(discard, 0, toRead)
+                    if (n == -1) return -1
+                    if (n > 0) {
+                        onBytesRead?.invoke(n)
+                        remaining -= n
+                    } else {
+                        // 自定义非阻塞流偶发返回 0 时退化单字节 read，防止跳过阶段忙等且不漏记消费字节
+                        if (input.read() == -1) return -1
+                        onBytesRead?.invoke(1)
+                        remaining--
+                    }
                 }
             }
             var done = 0
             while (done < length) {
                 val n = input.read(buffer, offset + done, length - done)
                 if (n == -1) break
+                if (n > 0) onBytesRead?.invoke(n)
                 done += n
             }
             return if (done == 0) -1 else done

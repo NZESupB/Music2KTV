@@ -4,17 +4,13 @@ import com.music2ktv.data.library.Library
 import com.music2ktv.data.library.ScanManager
 import com.music2ktv.data.lyrics.LyricsRepository
 import com.music2ktv.data.playback.PlaybackEngine
-import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageVolumeInfo
-import com.music2ktv.data.template.TemplateRepository
-import com.music2ktv.engine.template.TemplateCodec
 import fi.iki.elonen.NanoHTTPD.Response.Status
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -34,8 +30,6 @@ class RepositoryLanActions(
     private val scans: ScanManager,
     private val playback: PlaybackEngine,
     private val lyrics: LyricsRepository,
-    private val templates: TemplateRepository,
-    private val preferences: Preferences,
     private val volumes: () -> List<StorageVolumeInfo>,
 ) : LanActions {
     override suspend fun execute(
@@ -103,11 +97,11 @@ class RepositoryLanActions(
                     put("artist", state.song?.artist)
                     put("playing", state.playing)
                     put("buffering", state.buffering)
+                    put("bufferingBytesPerSec", state.bufferingBytesPerSec)
                     put("positionMs", state.positionMs)
                     put("durationMs", state.durationMs)
                     put("vocalCut", state.vocalCut)
                     put("error", state.error)
-                    put("templateId", preferences.state.value.templateId)
                     put("lyricOffsetMs", lyrics.state.value.offsetMs)
                 }
             }
@@ -132,11 +126,6 @@ class RepositoryLanActions(
                         "lyrics-next" -> lyrics.nextCandidate()
                         "lyrics-refresh" -> lyrics.refresh()
                         "offset" -> lyrics.offsetBy(body.long("deltaMs").coerceIn(-1_000, 1_000))
-                        "template" -> {
-                            val id = body.text("id")
-                            require(templates.all.value.any { it.id == id })
-                            preferences.selectTemplate(id)
-                        }
                         else -> throw LanApiException(Status.NOT_FOUND, "控制指令不存在")
                     }
                 }
@@ -210,18 +199,6 @@ class RepositoryLanActions(
                 withContext(Dispatchers.Main.immediate) {
                     scans.scan(path.split('/')[3].toLong())
                 }
-            method == "GET" && path == "/api/templates" -> return JsonArray(
-                templates.all.value.map {
-                    Json.parseToJsonElement(TemplateCodec.encode(it))
-                },
-            )
-            method == "PUT" && path == "/api/templates" -> {
-                val result = templates.import(body.toString())
-                return buildJsonObject {
-                    put("id", result.id)
-                    put("name", result.name)
-                }
-            }
             else -> throw LanApiException(Status.NOT_FOUND, "接口不存在")
         }
         return buildJsonObject { put("ok", true) }

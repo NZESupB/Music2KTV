@@ -47,7 +47,7 @@ data class Blob(
     val soft: Boolean = true,
 )
 
-/** 玻璃背后的画面来源，对应 KtvTemplate 的 BackgroundSpec（模糊封面/图片 → [Image]，渐变/纯色 → [Gradient]）。 */
+/** 玻璃背后的画面来源（纯色/渐变 → [Gradient]，图片 → [Image]）。 */
 @Immutable
 sealed interface BackdropSource {
     data class Gradient(

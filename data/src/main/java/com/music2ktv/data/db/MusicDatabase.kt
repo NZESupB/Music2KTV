@@ -8,8 +8,8 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [SourceEntity::class, SongEntity::class, QueueItemEntity::class, LyricsEntity::class, TemplateEntity::class],
-    version = 2,
+    entities = [SourceEntity::class, SongEntity::class, QueueItemEntity::class, LyricsEntity::class],
+    version = 3,
     exportSchema = true,
 )
 abstract class MusicDatabase : RoomDatabase() {
@@ -20,8 +20,6 @@ abstract class MusicDatabase : RoomDatabase() {
     abstract fun queueDao(): QueueDao
 
     abstract fun lyricsDao(): LyricsDao
-
-    abstract fun templateDao(): TemplateDao
 
     companion object {
         val MIGRATION_1_2 =
@@ -34,10 +32,18 @@ abstract class MusicDatabase : RoomDatabase() {
                 }
             }
 
+        /** 移除已废弃的用户模板表，保留曲库、数据源、队列与歌词缓存，不做破坏性迁移。 */
+        val MIGRATION_2_3 =
+            object : Migration(2, 3) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("DROP TABLE IF EXISTS template")
+                }
+            }
+
         fun create(context: Context): MusicDatabase =
             Room
                 .databaseBuilder(context, MusicDatabase::class.java, "music2ktv.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }

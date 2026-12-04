@@ -15,9 +15,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 
 class WebDavFsTest {
     private lateinit var server: MockWebServer
@@ -369,6 +372,96 @@ class WebDavFsTest {
         assertEquals(4, source.read(10, buffer, 0, 4))
         assertArrayEquals("abcd".toByteArray(), buffer)
         assertEquals(-1, source.read(16, buffer, 0, 4))
+    }
+
+    @Test
+    fun rangeIgnoredAndEarly206CountSkippedPrefixBytesWithoutMisaligningOrDoubleCounting() {
+        val prefixSize = 24 * 1024
+        val payload =
+            ByteArray(prefixSize + 16) { idx ->
+                if (idx < prefixSize) ((idx * 31) and 0x7F).toByte() else "TARGET_PAYLOAD16"[idx - prefixSize].code.toByte()
+            }
+        server.enqueue(
+            MockResponse
+                .Builder()
+                .code(200)
+                .body(okio.Buffer().write(payload))
+                .build(),
+        )
+        // 早起点 206：返回 bytes 10-99/100，请求 position=30 需丢弃 20B 并读 8B
+        val body206 = ByteArray(90) { i -> ('a'.code + ((10 + i) % 26)).toByte() }
+        server.enqueue(
+            MockResponse
+                .Builder()
+                .code(206)
+                .setHeader("Content-Range", "bytes 10-99/100")
+                .body(okio.Buffer().write(body206))
+                .build(),
+        )
+        // skip 阶段提前到达 EOF
+        server.enqueue(
+            MockResponse
+                .Builder()
+                .code(200)
+                .body("short")
+                .build(),
+        )
+
+        val chunks = mutableListOf<Int>()
+        val totalReported = AtomicInteger(0)
+        val countedFs =
+            WebDavFs(
+                SourceConfig.WebDav(server.url("/dav/音乐/").toString(), null, null),
+                onBytesRead = { n ->
+                    chunks += n
+                    totalReported.addAndGet(n)
+                },
+            )
+        countedFs.use { webdav ->
+            val src200 = webdav.openRandomAccess("big.mp3", payload.size.toLong())
+            val target = ByteArray(16)
+            assertEquals(16, src200.read(prefixSize.toLong(), target, 0, target.size))
+            assertEquals("TARGET_PAYLOAD16", String(target))
+            assertEquals(prefixSize + 16, totalReported.get())
+            assertTrue("discard should happen in bounded <= 8KiB chunks", chunks.all { it <= 8 * 1024 })
+            assertTrue("prefix bytes must be reported before final target slice completes", chunks.size >= 3)
+
+            totalReported.set(0)
+            val src206 = webdav.openRandomAccess("early206.mp3", 100L)
+            val slice = ByteArray(8)
+            assertEquals(8, src206.read(30L, slice, 0, slice.size))
+            assertArrayEquals(body206.copyOfRange(20, 28), slice)
+            assertEquals(20 + 8, totalReported.get())
+
+            val shortBuf = ByteArray(4)
+            assertEquals(-1, webdav.openRandomAccess("eof.mp3", 100L).read(50L, shortBuf, 0, shortBuf.size))
+        }
+
+        // 验证自定义 InputStream.read(byte[]) 返回 0 触发单字节兜底时同样计入消费且不错位、不重复计数
+        val underlying = ByteArrayInputStream("0123456789HELLO!".toByteArray())
+        val zeroFirstStream =
+            object : InputStream() {
+                private var forceZeroRead = true
+
+                override fun read(): Int = underlying.read()
+
+                override fun read(
+                    b: ByteArray,
+                    off: Int,
+                    len: Int,
+                ): Int {
+                    if (forceZeroRead) {
+                        forceZeroRead = false
+                        return 0
+                    }
+                    return underlying.read(b, off, len)
+                }
+            }
+        var fallbackBytes = 0
+        val out = ByteArray(6)
+        assertEquals(6, WebDavFs.readBody(zeroFirstStream, skip = 10L, buffer = out, offset = 0, length = 6) { fallbackBytes += it })
+        assertEquals("HELLO!", String(out))
+        assertEquals(16, fallbackBytes)
     }
 
     @Test

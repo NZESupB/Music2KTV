@@ -150,8 +150,14 @@ interface LyricsDao {
     @Query("SELECT * FROM lyrics_cache WHERE songId = :id")
     suspend fun get(id: Long): LyricsEntity?
 
+    @Query("SELECT offsetMs FROM lyrics_cache WHERE songId = :id")
+    suspend fun getOffset(id: Long): Long?
+
     @Upsert
     suspend fun save(entity: LyricsEntity)
+
+    @Query("UPDATE lyrics_cache SET fingerprint = '', documents = '', selected = 0, updatedAt = 0 WHERE songId = :id")
+    suspend fun clearDocuments(id: Long)
 
     @Query("UPDATE lyrics_cache SET offsetMs = :offset WHERE songId = :id")
     suspend fun offset(
@@ -164,16 +170,4 @@ interface LyricsDao {
         id: Long,
         selected: Int,
     )
-}
-
-@Dao
-interface TemplateDao {
-    @Query("SELECT * FROM template ORDER BY id")
-    fun observe(): Flow<List<TemplateEntity>>
-
-    @Upsert
-    suspend fun save(entity: TemplateEntity)
-
-    @Query("DELETE FROM template WHERE id = :id")
-    suspend fun delete(id: String)
 }

@@ -112,12 +112,6 @@ data class LyricsEntity(
     val updatedAt: Long,
 )
 
-@Entity(tableName = "template")
-data class TemplateEntity(
-    @PrimaryKey val id: String,
-    val json: String,
-)
-
 data class ArtistRow(
     val name: String,
     val count: Int,

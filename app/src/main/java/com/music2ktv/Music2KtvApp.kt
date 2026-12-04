@@ -21,7 +21,6 @@ import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageMonitor
 import com.music2ktv.data.source.StorageVolumeInfo
 import com.music2ktv.data.source.StorageVolumes
-import com.music2ktv.data.template.TemplateRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,14 +38,13 @@ class AppContainer(
     val playback by lazy { PlaybackEngine(context, appScope, library, sources) }
     val preferences = Preferences(context)
     val lyrics by lazy { LyricsRepository(appScope, playback, sources, db.lyricsDao(), preferences) }
-    val templates by lazy { TemplateRepository(db, preferences, appScope) }
     val artwork by lazy { ArtworkRepository(context, sources) }
     val microphone by lazy { MicrophoneMonitor(context, appScope) }
     val lan by lazy {
         LanController(
             context,
             appScope,
-            RepositoryLanActions(library, sources, scans, playback, lyrics, templates, preferences) {
+            RepositoryLanActions(library, sources, scans, playback, lyrics) {
                 if (StorageVolumes.hasAccess(context)) storageVolumes() else emptyList()
             },
         )
