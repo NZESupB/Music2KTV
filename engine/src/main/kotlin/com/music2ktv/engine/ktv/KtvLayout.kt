@@ -42,6 +42,13 @@ data class LyricLayoutPlan(
     val lineSpacingDp: Float,
 )
 
+/** 纯文本外层单页视觉预算：给出该页允许的最多视觉行数与匹配的目标字号。 */
+data class PlainPageBudget(
+    val maxLines: Int,
+    val fontSizeSp: Float,
+    val maxLyricHeightDp: Float,
+)
+
 data class KtvSceneVerticalSpace(
     val topPadDp: Float,
     val bottomPadDp: Float,
@@ -65,11 +72,37 @@ object LyricPagePlanner {
         maxLinesPerPage: Int,
     ): List<LyricPage> = paginate(lineStarts, totalChars, maxLinesPerPage, maxLinesPerPage)
 
+    /** 按可用行数上限切分已换行视觉行，并根据卡拉 OK 已唱字符进度定位当前可见子页。 */
     fun paginate(
         lineStarts: List<Int>,
         totalChars: Int,
         firstPageMaxLines: Int,
         restPageMaxLines: Int,
+    ): List<LyricPage> =
+        paginateWithHeights(
+            lineStarts = lineStarts,
+            lineTops = emptyList(),
+            lineBottoms = emptyList(),
+            totalChars = totalChars,
+            firstPageMaxLines = firstPageMaxLines,
+            restPageMaxLines = restPageMaxLines,
+            firstPageMaxHeight = 0f,
+            restPageMaxHeight = 0f,
+        )
+
+    /**
+     * 同时按视觉行数上限与垂直像素/高度上限切分纯文本视觉行；
+     * 遇高字形时在未达行数上限前提前换行分页，且每页至少前进 1 行避免死循环。
+     */
+    fun paginateWithHeights(
+        lineStarts: List<Int>,
+        lineTops: List<Float>,
+        lineBottoms: List<Float>,
+        totalChars: Int,
+        firstPageMaxLines: Int,
+        restPageMaxLines: Int,
+        firstPageMaxHeight: Float,
+        restPageMaxHeight: Float,
     ): List<LyricPage> {
         val safeTotal = totalChars.coerceAtLeast(0)
         if (lineStarts.isEmpty()) {
@@ -80,8 +113,21 @@ object LyricPagePlanner {
         val pages = ArrayList<LyricPage>((lineStarts.size + restCap - 1) / restCap + 1)
         var start = 0
         while (start < lineStarts.size) {
-            val cap = if (pages.isEmpty()) firstCap else restCap
-            val end = minOf(start + cap, lineStarts.size)
+            val isFirst = pages.isEmpty()
+            val cap = if (isFirst) firstCap else restCap
+            val heightCap = if (isFirst) firstPageMaxHeight else restPageMaxHeight
+            var end = start + 1
+            if (heightCap > 0f && lineTops.size == lineStarts.size && lineBottoms.size == lineStarts.size) {
+                val pageTop = lineTops[start]
+                while (end < lineStarts.size && (end - start) < cap) {
+                    if ((lineBottoms[end] - pageTop) > heightCap + 0.5f) {
+                        break
+                    }
+                    end++
+                }
+            } else {
+                end = minOf(start + cap, lineStarts.size)
+            }
             val charStart = lineStarts[start].coerceIn(0, safeTotal)
             val charEnd =
                 if (end < lineStarts.size) {
@@ -440,6 +486,43 @@ object LyricLayoutMetrics {
         )
     }
 
+    /** 计算纯文本歌词按当前视口、字号、字体缩放与译文占位可完整显示的单页最大视觉行数（1..3）及对应预算。 */
+    fun resolvePlainPageBudget(
+        requestedSp: Int,
+        availableHeightDp: Float,
+        fontScale: Float = 1f,
+        hasTranslation: Boolean = false,
+        measureLineDp: (fontSizeSp: Float, maxLines: Int) -> Float = { sp, lines ->
+            lines * sp * fontScale.coerceAtLeast(0.5f) * LINE_HEIGHT_FACTOR
+        },
+        measureTranslationDp: (translationSp: Float, maxLines: Int) -> Float = { _, _ -> 0f },
+    ): PlainPageBudget {
+        if (availableHeightDp <= 0f) return PlainPageBudget(maxLines = 1, fontSizeSp = 1f, maxLyricHeightDp = 0f)
+        val planned =
+            plan(
+                requestedSp = requestedSp,
+                availableHeightDp = availableHeightDp,
+                fontScale = fontScale,
+                candidates = listOf(LyricLineSlot(lineIndex = 0, isCurrent = true, weight = 1f, hasTranslation = hasTranslation)),
+                measureLineDp = { _, sp, _, cap -> measureLineDp(sp, minOf(cap, 3)) },
+                measureTranslationDp = { _, transSp, cap -> measureTranslationDp(transSp, cap) },
+            )
+        val transReserve =
+            if (!hasTranslation || planned.translationMaxLines <= 0) {
+                0f
+            } else {
+                val perTransGap = (planned.lineSpacingDp * 0.6f).coerceAtLeast(2f)
+                measureTranslationDp(planned.translationFontSizeSp, planned.translationMaxLines) +
+                    perTransGap +
+                    planned.lineSpacingDp
+            }
+        return PlainPageBudget(
+            maxLines = planned.lyricMaxLines.coerceIn(1, 3),
+            fontSizeSp = planned.activeFontSizeSp,
+            maxLyricHeightDp = (availableHeightDp - transReserve).coerceAtLeast(1f),
+        )
+    }
+
     /** 计算纯文本歌词按当前视口、字号、字体缩放与译文占位可完整显示的单页最大视觉行数（1..3）。 */
     fun resolvePlainPageMaxLines(
         requestedSp: Int,
@@ -450,17 +533,15 @@ object LyricLayoutMetrics {
             lines * sp * fontScale.coerceAtLeast(0.5f) * LINE_HEIGHT_FACTOR
         },
         measureTranslationDp: (translationSp: Float, maxLines: Int) -> Float = { _, _ -> 0f },
-    ): Int {
-        if (availableHeightDp <= 0f) return 1
-        return plan(
+    ): Int =
+        resolvePlainPageBudget(
             requestedSp = requestedSp,
             availableHeightDp = availableHeightDp,
             fontScale = fontScale,
-            candidates = listOf(LyricLineSlot(lineIndex = 0, isCurrent = true, weight = 1f, hasTranslation = hasTranslation)),
-            measureLineDp = { _, sp, _, cap -> measureLineDp(sp, minOf(cap, 3)) },
-            measureTranslationDp = { _, transSp, cap -> measureTranslationDp(transSp, cap) },
-        ).lyricMaxLines.coerceIn(1, 3)
-    }
+            hasTranslation = hasTranslation,
+            measureLineDp = measureLineDp,
+            measureTranslationDp = measureTranslationDp,
+        ).maxLines
 
     /**
      * 按可用高度、字体缩放及换行后歌词/翻译真实高度分配可见行与字号。
@@ -581,7 +662,12 @@ object LyricLayoutMetrics {
                     }
                 val lineLimits =
                     if (subset.size == 1) {
-                        listOf(3 to 1, 2 to 1)
+                        // 在近请求字号(preferredFloor)下先尝试 3/2 行，容不下 2 行时优先尝试 1 行保住大字号与译文，再按必要缩字
+                        if (floor >= preferredFloor) {
+                            listOf(3 to 1, 2 to 1, 1 to 1)
+                        } else {
+                            listOf(1 to 1, 2 to 1, 3 to 1)
+                        }
                     } else {
                         listOf(3 to 2, 2 to 1)
                     }
@@ -599,12 +685,16 @@ object LyricLayoutMetrics {
 
         val primary = subsets.last()
         if (hasAnyTranslation) {
-            for (transCap in listOf(2, 1)) {
-                fitAttempt(primary, 2, 1, transCap, minOf(preferredSpacing, 2f), minEmergencySp, allowTransShrink = true)
-                    ?.let { return it }
+            for (lyricCap in listOf(1, 2)) {
+                for (transCap in listOf(2, 1)) {
+                    fitAttempt(primary, lyricCap, 1, transCap, minOf(preferredSpacing, 2f), minEmergencySp, allowTransShrink = true)
+                        ?.let { return it }
+                }
             }
         }
-        fitAttempt(primary, 2, 1, 0, 0f, minEmergencySp, allowTransShrink = true)?.let { return it }
+        for (lyricCap in listOf(1, 2)) {
+            fitAttempt(primary, lyricCap, 1, 0, 0f, minEmergencySp, allowTransShrink = true)?.let { return it }
+        }
 
         val weightSum = primary.sumOf { it.weight.toDouble() }.toFloat().coerceAtLeast(0.5f)
         val emergencySp = (availableHeightDp / (scale * LINE_HEIGHT_FACTOR * weightSum)).coerceAtLeast(1f)

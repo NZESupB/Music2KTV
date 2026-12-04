@@ -76,6 +76,7 @@ import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.ktv.LyricLineSlot
 import com.music2ktv.engine.ktv.LyricPage
 import com.music2ktv.engine.ktv.LyricPagePlanner
+import com.music2ktv.engine.ktv.PlainPageBudget
 import com.music2ktv.engine.ktv.SpectrumLevels
 import com.music2ktv.engine.lyrics.KaraokeProgress
 import com.music2ktv.engine.lyrics.LyricLine
@@ -495,6 +496,25 @@ private data class BoundedPlainLayout(
     val truncated: Boolean,
 )
 
+internal fun resolvePlainChunkBudget(
+    requestedFontSizeSp: Int,
+    availableHeightDp: Float,
+    fontScale: Float,
+    hasTranslation: Boolean,
+    measureLineDp: (fontSizeSp: Float, maxLines: Int) -> Float = { sp, lines ->
+        lines * sp * fontScale.coerceAtLeast(0.5f) * LyricLayoutMetrics.LINE_HEIGHT_FACTOR
+    },
+    measureTranslationDp: (translationSp: Float, maxLines: Int) -> Float = { _, _ -> 0f },
+): PlainPageBudget =
+    LyricLayoutMetrics.resolvePlainPageBudget(
+        requestedSp = requestedFontSizeSp,
+        availableHeightDp = availableHeightDp,
+        fontScale = fontScale,
+        hasTranslation = hasTranslation,
+        measureLineDp = measureLineDp,
+        measureTranslationDp = measureTranslationDp,
+    )
+
 internal fun resolvePlainChunkMaxLines(
     requestedFontSizeSp: Int,
     availableHeightDp: Float,
@@ -505,14 +525,14 @@ internal fun resolvePlainChunkMaxLines(
     },
     measureTranslationDp: (translationSp: Float, maxLines: Int) -> Float = { _, _ -> 0f },
 ): Int =
-    LyricLayoutMetrics.resolvePlainPageMaxLines(
-        requestedSp = requestedFontSizeSp,
+    resolvePlainChunkBudget(
+        requestedFontSizeSp = requestedFontSizeSp,
         availableHeightDp = availableHeightDp,
         fontScale = fontScale,
         hasTranslation = hasTranslation,
         measureLineDp = measureLineDp,
         measureTranslationDp = measureTranslationDp,
-    )
+    ).maxLines
 
 @Composable
 private fun LyricColumn(
@@ -531,7 +551,13 @@ private fun LyricColumn(
     accentColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    if (availableHeight <= 0.dp || availableWidth <= 0.dp) return
+    if (availableHeight <= 0.dp || availableWidth <= 0.dp) {
+        LaunchedEffect(candidateKey, lyrics) {
+            onPlainPageCount(0)
+            onDisplayNotice(null)
+        }
+        return
+    }
     val density = LocalDensity.current
     if (lyrics.lines.isEmpty()) {
         LaunchedEffect(candidateKey, lyrics, true) {
@@ -624,22 +650,58 @@ private fun LyricColumn(
                     }
                 }
 
-                // 统一使用最终渲染的字号/行高/译文约束计算纯文本单页视觉行数上限，防止外层 1 页、内层又分页锁死尾段。
-                val basePlainChunkMaxLines =
-                    resolvePlainChunkMaxLines(
+                fun boldStyle(sp: Float) =
+                    TextStyle(
+                        fontSize = sp.sp,
+                        lineHeight = (sp * LyricLayoutMetrics.LINE_HEIGHT_FACTOR).sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = fontFamily,
+                    )
+
+                fun paginateMeasuredSlice(
+                    sliceText: String,
+                    sliceSp: Float,
+                    firstCap: Int,
+                    restCap: Int,
+                    firstHeightPx: Float,
+                    restHeightPx: Float,
+                ): List<Pair<Int, Int>> {
+                    val measured =
+                        measurer.measure(
+                            text = AnnotatedString(sliceText),
+                            style = boldStyle(sliceSp),
+                            softWrap = true,
+                            overflow = TextOverflow.Clip,
+                            maxLines = Int.MAX_VALUE,
+                            constraints = Constraints(maxWidth = widthPx),
+                        )
+                    val count = measured.lineCount.coerceAtLeast(1)
+                    val starts = List(count) { measured.getLineStart(it) }
+                    val tops = List(count) { measured.getLineTop(it) }
+                    val bottoms = List(count) { measured.getLineBottom(it) }
+                    return LyricPagePlanner
+                        .paginateWithHeights(
+                            lineStarts = starts,
+                            lineTops = tops,
+                            lineBottoms = bottoms,
+                            totalChars = sliceText.length,
+                            firstPageMaxLines = firstCap,
+                            restPageMaxLines = restCap,
+                            firstPageMaxHeight = firstHeightPx,
+                            restPageMaxHeight = restHeightPx,
+                        ).map { it.charStart to it.charEndExclusive }
+                }
+
+                // 统一按最终渲染字号/行高/译文/真实高度上限完成纯文本外层手动分页，确保内层不产生不可达尾巴。
+                val baseBudget =
+                    resolvePlainChunkBudget(
                         requestedFontSizeSp = fontSizeSp,
                         availableHeightDp = availableHeight.value,
                         fontScale = density.fontScale,
                         hasTranslation = false,
                         measureLineDp = ::measurePlainSampleLineDp,
                     )
-                val style =
-                    TextStyle(
-                        fontSize = fontSizeSp.toFloat().coerceAtLeast(14f).sp,
-                        lineHeight = (fontSizeSp.toFloat().coerceAtLeast(14f) * LyricLayoutMetrics.LINE_HEIGHT_FACTOR).sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = fontFamily,
-                    )
+                val baseHeightPx = with(density) { baseBudget.maxLyricHeightDp.dp.toPx() }
                 val out = ArrayList<LyricLine>(plain.lines.size)
                 var wrapTruncated = false
                 for (line in plain.lines) {
@@ -652,11 +714,11 @@ private fun LyricColumn(
                         continue
                     }
                     val lineTrans = if (showTranslation) line.translation?.takeIf { it.isNotBlank() } else null
-                    val firstPageCap =
+                    val firstBudget =
                         if (lineTrans == null) {
-                            basePlainChunkMaxLines
+                            baseBudget
                         } else {
-                            resolvePlainChunkMaxLines(
+                            resolvePlainChunkBudget(
                                 requestedFontSizeSp = fontSizeSp,
                                 availableHeightDp = availableHeight.value,
                                 fontScale = density.fontScale,
@@ -667,37 +729,29 @@ private fun LyricColumn(
                                 },
                             )
                         }
-                    // 先按视窗块行数快速测量，不溢出则无需做 Int.MAX_VALUE 全文折行计算
+                    val firstHeightPx = with(density) { firstBudget.maxLyricHeightDp.dp.toPx() }
                     val probe =
                         measurer.measure(
                             text = AnnotatedString(line.text),
-                            style = style,
+                            style = boldStyle(firstBudget.fontSizeSp),
                             softWrap = true,
                             overflow = TextOverflow.Clip,
-                            maxLines = firstPageCap,
+                            maxLines = firstBudget.maxLines,
                             constraints = Constraints(maxWidth = widthPx),
                         )
-                    if (!probe.hasVisualOverflow) {
+                    if (!probe.hasVisualOverflow && probe.size.height <= firstHeightPx + 0.5f) {
                         out += line
-                    } else {
-                        val full =
-                            measurer.measure(
-                                text = AnnotatedString(line.text),
-                                style = style,
-                                softWrap = true,
-                                overflow = TextOverflow.Clip,
-                                maxLines = Int.MAX_VALUE,
-                                constraints = Constraints(maxWidth = widthPx),
+                    } else if (firstBudget.fontSizeSp == baseBudget.fontSizeSp) {
+                        val ranges =
+                            paginateMeasuredSlice(
+                                sliceText = line.text,
+                                sliceSp = firstBudget.fontSizeSp,
+                                firstCap = firstBudget.maxLines,
+                                restCap = baseBudget.maxLines,
+                                firstHeightPx = firstHeightPx,
+                                restHeightPx = baseHeightPx,
                             )
-                        val starts = List(full.lineCount) { full.getLineStart(it) }
-                        val pages =
-                            LyricPagePlanner.paginate(
-                                lineStarts = starts,
-                                totalChars = line.text.length,
-                                firstPageMaxLines = firstPageCap,
-                                restPageMaxLines = basePlainChunkMaxLines,
-                            )
-                        for ((pageIdx, page) in pages.withIndex()) {
+                        for ((pageIdx, range) in ranges.withIndex()) {
                             if (out.size >= LyricDisplayBudget.MAX_PLAIN_PAGES) {
                                 wrapTruncated = true
                                 break
@@ -706,11 +760,56 @@ private fun LyricColumn(
                                 LyricLine(
                                     startMs = 0L,
                                     endMs = 0L,
-                                    text = line.text.substring(page.charStart, page.charEndExclusive),
+                                    text = line.text.substring(range.first, range.second),
                                     translation = if (pageIdx == 0) line.translation else null,
                                 )
                         }
                         if (wrapTruncated) break
+                    } else {
+                        val firstRanges =
+                            paginateMeasuredSlice(
+                                sliceText = line.text,
+                                sliceSp = firstBudget.fontSizeSp,
+                                firstCap = firstBudget.maxLines,
+                                restCap = baseBudget.maxLines,
+                                firstHeightPx = firstHeightPx,
+                                restHeightPx = baseHeightPx,
+                            )
+                        val firstRange = firstRanges.first()
+                        out +=
+                            LyricLine(
+                                startMs = 0L,
+                                endMs = 0L,
+                                text = line.text.substring(firstRange.first, firstRange.second),
+                                translation = line.translation,
+                            )
+                        val tailStart = firstRange.second
+                        if (tailStart < line.text.length) {
+                            val tailText = line.text.substring(tailStart)
+                            val tailRanges =
+                                paginateMeasuredSlice(
+                                    sliceText = tailText,
+                                    sliceSp = baseBudget.fontSizeSp,
+                                    firstCap = baseBudget.maxLines,
+                                    restCap = baseBudget.maxLines,
+                                    firstHeightPx = baseHeightPx,
+                                    restHeightPx = baseHeightPx,
+                                )
+                            for (range in tailRanges) {
+                                if (out.size >= LyricDisplayBudget.MAX_PLAIN_PAGES) {
+                                    wrapTruncated = true
+                                    break
+                                }
+                                out +=
+                                    LyricLine(
+                                        startMs = 0L,
+                                        endMs = 0L,
+                                        text = tailText.substring(range.first, range.second),
+                                        translation = null,
+                                    )
+                            }
+                            if (wrapTruncated) break
+                        }
                     }
                 }
                 BoundedPlainLayout(
@@ -920,6 +1019,25 @@ private data class MeasuredKaraokeText(
     val canvasHeightPx: Int,
 )
 
+internal enum class KaraokeOverflowMode {
+    FIT_AS_IS,
+    CONTEXT_ELLIPSIS_SHRINK,
+    PLAIN_SINGLE_PAGE_SHRINK,
+    SYNCED_PAGINATED,
+}
+
+internal fun resolveKaraokeOverflowMode(
+    hasVisualOverflow: Boolean,
+    isCurrent: Boolean,
+    synced: Boolean,
+): KaraokeOverflowMode =
+    when {
+        !hasVisualOverflow -> KaraokeOverflowMode.FIT_AS_IS
+        !isCurrent -> KaraokeOverflowMode.CONTEXT_ELLIPSIS_SHRINK
+        !synced -> KaraokeOverflowMode.PLAIN_SINGLE_PAGE_SHRINK
+        else -> KaraokeOverflowMode.SYNCED_PAGINATED
+    }
+
 @Composable
 private fun KaraokeLine(
     line: LyricLine,
@@ -960,63 +1078,95 @@ private fun KaraokeLine(
             )
 
             val first = measureClipped(fontSizeSp, maxLines, TextOverflow.Ellipsis)
-            if (!first.hasVisualOverflow) {
-                MeasuredKaraokeText(
-                    layout = first,
-                    pages = listOf(LyricPage(0, first.lineCount.coerceAtLeast(1), 0, text.length)),
-                    canvasHeightPx = first.size.height,
-                )
-            } else if (!isCurrent) {
-                val chosen =
-                    if (fontSizeSp <= 14f) {
-                        first
-                    } else {
-                        var lo = maxOf(14f, fontSizeSp * 0.65f)
-                        var hi = fontSizeSp
-                        repeat(6) {
-                            val mid = (lo + hi) * 0.5f
-                            if (measureClipped(mid, maxLines, TextOverflow.Ellipsis).hasVisualOverflow) hi = mid else lo = mid
+            when (resolveKaraokeOverflowMode(first.hasVisualOverflow, isCurrent, synced)) {
+                KaraokeOverflowMode.FIT_AS_IS -> {
+                    MeasuredKaraokeText(
+                        layout = first,
+                        pages = listOf(LyricPage(0, first.lineCount.coerceAtLeast(1), 0, text.length)),
+                        canvasHeightPx = first.size.height,
+                    )
+                }
+                KaraokeOverflowMode.CONTEXT_ELLIPSIS_SHRINK -> {
+                    val chosen =
+                        if (fontSizeSp <= 14f) {
+                            first
+                        } else {
+                            var lo = maxOf(14f, fontSizeSp * 0.65f)
+                            var hi = fontSizeSp
+                            repeat(6) {
+                                val mid = (lo + hi) * 0.5f
+                                if (measureClipped(mid, maxLines, TextOverflow.Ellipsis).hasVisualOverflow) hi = mid else lo = mid
+                            }
+                            measureClipped(lo, maxLines, TextOverflow.Ellipsis)
                         }
-                        measureClipped(lo, maxLines, TextOverflow.Ellipsis)
-                    }
-                MeasuredKaraokeText(
-                    layout = chosen,
-                    pages = listOf(LyricPage(0, chosen.lineCount.coerceAtLeast(1), 0, text.length)),
-                    canvasHeightPx = chosen.size.height,
-                )
-            } else {
-                // 同步句优先微缩至 65% 以求单页完整，仍溢出时再整句分页由 sungChars 滚动；纯文本无 sungChars 进度，避免藏到不可达的内部第 2 页
-                val minShrinkSp = if (synced) maxOf(14f, fontSizeSp * 0.65f) else minOf(12f, fontSizeSp * 0.65f).coerceAtLeast(8f)
-                val shrunkFits =
-                    fontSizeSp > minShrinkSp && !measureClipped(minShrinkSp, maxLines, TextOverflow.Ellipsis).hasVisualOverflow
-                if (shrunkFits) {
-                    var lo = minShrinkSp
-                    var hi = fontSizeSp
-                    repeat(6) {
-                        val mid = (lo + hi) * 0.5f
-                        if (measureClipped(mid, maxLines, TextOverflow.Ellipsis).hasVisualOverflow) hi = mid else lo = mid
-                    }
-                    val chosen = measureClipped(lo, maxLines, TextOverflow.Clip)
                     MeasuredKaraokeText(
                         layout = chosen,
                         pages = listOf(LyricPage(0, chosen.lineCount.coerceAtLeast(1), 0, text.length)),
                         canvasHeightPx = chosen.size.height,
                     )
-                } else {
-                    val full = measureClipped(fontSizeSp, Int.MAX_VALUE, TextOverflow.Clip)
-                    val starts = List(full.lineCount) { full.getLineStart(it) }
-                    val pages = LyricPagePlanner.paginate(starts, text.length, maxLines)
-                    val pageHeight =
-                        pages.maxOfOrNull { page ->
-                            val top = full.getLineTop(page.lineStart)
-                            val bottom = full.getLineBottom(page.lineEndExclusive - 1)
-                            kotlin.math.ceil((bottom - top).toDouble()).toInt()
-                        } ?: full.size.height
-                    MeasuredKaraokeText(
-                        layout = full,
-                        pages = pages,
-                        canvasHeightPx = pageHeight.coerceAtLeast(1),
-                    )
+                }
+                KaraokeOverflowMode.PLAIN_SINGLE_PAGE_SHRINK -> {
+                    // 纯文本全部分页由外层负责，当前页绝不切出不可达内部第 2 页：先尽量缩字适应 maxLines，极端情况放开 maxLines 完整单页绘制。
+                    val minPlainSp = minOf(4f, fontSizeSp)
+                    val shrunkFits =
+                        fontSizeSp > minPlainSp && !measureClipped(minPlainSp, maxLines, TextOverflow.Clip).hasVisualOverflow
+                    if (shrunkFits) {
+                        var lo = minPlainSp
+                        var hi = fontSizeSp
+                        repeat(8) {
+                            val mid = (lo + hi) * 0.5f
+                            if (measureClipped(mid, maxLines, TextOverflow.Clip).hasVisualOverflow) hi = mid else lo = mid
+                        }
+                        val chosen = measureClipped(lo, maxLines, TextOverflow.Clip)
+                        MeasuredKaraokeText(
+                            layout = chosen,
+                            pages = listOf(LyricPage(0, chosen.lineCount.coerceAtLeast(1), 0, text.length)),
+                            canvasHeightPx = chosen.size.height,
+                        )
+                    } else {
+                        val chosenSp = minOf(fontSizeSp, maxOf(8f, minOf(12f, fontSizeSp * 0.5f)))
+                        val full = measureClipped(chosenSp, Int.MAX_VALUE, TextOverflow.Clip)
+                        MeasuredKaraokeText(
+                            layout = full,
+                            pages = listOf(LyricPage(0, full.lineCount.coerceAtLeast(1), 0, text.length)),
+                            canvasHeightPx = full.size.height.coerceAtLeast(1),
+                        )
+                    }
+                }
+                KaraokeOverflowMode.SYNCED_PAGINATED -> {
+                    // 同步句优先微缩至 65% 以求单页完整，仍溢出时再整句分页由 sungChars 自动滚动
+                    val minShrinkSp = maxOf(14f, fontSizeSp * 0.65f)
+                    val shrunkFits =
+                        fontSizeSp > minShrinkSp && !measureClipped(minShrinkSp, maxLines, TextOverflow.Ellipsis).hasVisualOverflow
+                    if (shrunkFits) {
+                        var lo = minShrinkSp
+                        var hi = fontSizeSp
+                        repeat(6) {
+                            val mid = (lo + hi) * 0.5f
+                            if (measureClipped(mid, maxLines, TextOverflow.Ellipsis).hasVisualOverflow) hi = mid else lo = mid
+                        }
+                        val chosen = measureClipped(lo, maxLines, TextOverflow.Clip)
+                        MeasuredKaraokeText(
+                            layout = chosen,
+                            pages = listOf(LyricPage(0, chosen.lineCount.coerceAtLeast(1), 0, text.length)),
+                            canvasHeightPx = chosen.size.height,
+                        )
+                    } else {
+                        val full = measureClipped(fontSizeSp, Int.MAX_VALUE, TextOverflow.Clip)
+                        val starts = List(full.lineCount) { full.getLineStart(it) }
+                        val pages = LyricPagePlanner.paginate(starts, text.length, maxLines)
+                        val pageHeight =
+                            pages.maxOfOrNull { page ->
+                                val top = full.getLineTop(page.lineStart)
+                                val bottom = full.getLineBottom(page.lineEndExclusive - 1)
+                                kotlin.math.ceil((bottom - top).toDouble()).toInt()
+                            } ?: full.size.height
+                        MeasuredKaraokeText(
+                            layout = full,
+                            pages = pages,
+                            canvasHeightPx = pageHeight.coerceAtLeast(1),
+                        )
+                    }
                 }
             }
         }

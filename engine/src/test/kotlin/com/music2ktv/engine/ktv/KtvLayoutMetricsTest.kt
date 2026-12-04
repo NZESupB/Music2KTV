@@ -362,19 +362,54 @@ class KtvLayoutMetricsTest {
 
     @Test
     fun resolvePlainPageMaxLinesAndCanCurrentFitPreventUnreachablePlainSubpages() {
-        // 复现评审场景：540dp x 355dp、72sp、fontScale=2.0，3 行折行文本每行 151.6dp（56.16sp 下限）
-        val lineCap =
-            LyricLayoutMetrics.resolvePlainPageMaxLines(
+        // 复现线性 fontScale=2.0 场景：540dp x 355dp、72sp、无翻译 -> 2 行（~65.7sp >= preferredFloor=56.16sp）
+        val budgetNoTrans355 =
+            LyricLayoutMetrics.resolvePlainPageBudget(
                 requestedSp = 72,
                 availableHeightDp = 355f,
                 fontScale = 2.0f,
                 hasTranslation = false,
             )
-        assertEquals(2, lineCap)
+        assertEquals(2, budgetNoTrans355.maxLines)
+        assertTrue(budgetNoTrans355.fontSizeSp >= 72f * 0.78f)
+
+        // 355dp 开启翻译（单行译文约 51.2dp）后 2 行无法保持 preferredFloor，应优先选 1 行并保住接近 72sp 大字号（而非降半退回 3 行）
+        val budgetWithTrans355 =
+            LyricLayoutMetrics.resolvePlainPageBudget(
+                requestedSp = 72,
+                availableHeightDp = 355f,
+                fontScale = 2.0f,
+                hasTranslation = true,
+                measureTranslationDp = { transSp, maxLines -> transSp * 2.0f * 1.28f * minOf(maxLines, 1) },
+            )
+        assertEquals(1, budgetWithTrans355.maxLines)
+        assertTrue("expected near-requested font, was ${budgetWithTrans355.fontSizeSp}", budgetWithTrans355.fontSizeSp >= 72f * 0.78f)
+
+        // 250dp、72sp、fontScale=2.0：无论是否开启翻译，均应保住 1 行接近请求字号（72sp/近72sp），而非跌落到半字号 3 行
+        val budget250NoTrans =
+            LyricLayoutMetrics.resolvePlainPageBudget(
+                requestedSp = 72,
+                availableHeightDp = 250f,
+                fontScale = 2.0f,
+                hasTranslation = false,
+            )
+        assertEquals(1, budget250NoTrans.maxLines)
+        assertEquals(72f, budget250NoTrans.fontSizeSp, 0.01f)
+
+        val budget250Trans =
+            LyricLayoutMetrics.resolvePlainPageBudget(
+                requestedSp = 72,
+                availableHeightDp = 250f,
+                fontScale = 2.0f,
+                hasTranslation = true,
+                measureTranslationDp = { transSp, maxLines -> transSp * 2.0f * 1.28f * minOf(maxLines, 1) },
+            )
+        assertEquals(1, budget250Trans.maxLines)
+        assertTrue(budget250Trans.fontSizeSp >= 72f * 0.78f)
 
         val text = "AAAAAA BBBBBB CCCCCC"
         val starts = listOf(0, 7, 14) // 模拟在 72sp * 2.0 下每词折一行的 3 行起止索引
-        val pages = LyricPagePlanner.paginate(starts, text.length, lineCap)
+        val pages = LyricPagePlanner.paginate(starts, text.length, budgetNoTrans355.maxLines)
         assertEquals(2, pages.size)
         assertEquals("AAAAAA BBBBBB ", text.substring(pages[0].charStart, pages[0].charEndExclusive))
         assertEquals("CCCCCC", text.substring(pages[1].charStart, pages[1].charEndExclusive))
@@ -417,6 +452,27 @@ class KtvLayoutMetricsTest {
                 LyricPage(3, 4, 30, 40),
             ),
             transPages,
+        )
+
+        // 高字形超出 sample 预期行高时，paginateWithHeights 必须提前按真实垂直像素上限切页，且至少每页推进 1 行
+        val tallPages =
+            LyricPagePlanner.paginateWithHeights(
+                lineStarts = listOf(0, 5, 10),
+                lineTops = listOf(0f, 180f, 360f),
+                lineBottoms = listOf(180f, 360f, 540f),
+                totalChars = 15,
+                firstPageMaxLines = 2,
+                restPageMaxLines = 2,
+                firstPageMaxHeight = 300f,
+                restPageMaxHeight = 300f,
+            )
+        assertEquals(
+            listOf(
+                LyricPage(0, 1, 0, 5),
+                LyricPage(1, 2, 5, 10),
+                LyricPage(2, 3, 10, 15),
+            ),
+            tallPages,
         )
     }
 }

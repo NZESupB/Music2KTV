@@ -18,10 +18,13 @@ import com.music2ktv.engine.lyrics.LyricMatcher
 import com.music2ktv.engine.lyrics.Lyrics
 import com.music2ktv.engine.lyrics.SongQuery
 import com.music2ktv.engine.tags.TagReader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -29,7 +32,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -80,16 +82,14 @@ class LyricsRepository internal constructor(
 
     private val _state = MutableStateFlow(LyricState())
     val state = _state.asStateFlow()
-    private val cacheMutex = Mutex()
-    private val offsetGuard = Any()
+    private val lock = Any()
+    private val songMutexes = HashMap<Long, Mutex>()
+    private val songWriteJobs = HashMap<Long, Job>()
+    private val pendingOffsets = HashMap<Long, MutableList<Long>>()
     private var job: Job? = null
-    private var trackedSongId: Long? = null
-    private var resolveGeneration = 0L
-    private var inFlightResolveGen: Long? = null
-    private val queuedOffsetDeltas = ArrayList<Long>()
-
-    @Volatile
-    private var pendingWrite: Job? = null
+    private var activeSongId: Long? = null
+    private var activeGeneration = 0L
+    private var inFlightGeneration: Long? = null
 
     init {
         scope.launch {
@@ -99,55 +99,53 @@ class LyricsRepository internal constructor(
         }
     }
 
+    private fun songMutex(songId: Long): Mutex = synchronized(lock) { songMutexes.getOrPut(songId) { Mutex() } }
+
     fun refresh() {
         val song = currentSong() ?: return
         scheduleResolve(song, refresh = true, all = false)
     }
 
     fun nextCandidate() {
-        val song = currentSong() ?: return
-        val busy = synchronized(offsetGuard) { inFlightResolveGen != null } || _state.value.loading
-        if (busy) return
-        if (_state.value.documents.size > 1) {
-            val index = (_state.value.selected + 1) % _state.value.documents.size
-            _state.update { it.copy(selected = index) }
-            launchDbWrite { dao.select(song.id, index) }
+        val action =
+            synchronized(lock) {
+                val song = currentSong() ?: return
+                if (inFlightGeneration != null || _state.value.loading) return
+                val current = _state.value
+                if (current.songId == song.id && current.documents.size > 1) {
+                    val index = (current.selected + 1) % current.documents.size
+                    _state.value = current.copy(selected = index)
+                    song to index
+                } else {
+                    song to null
+                }
+            }
+        val (song, nextIndex) = action
+        if (nextIndex != null) {
+            enqueueSongWrite(song.id) {
+                songMutex(song.id).withLock {
+                    withContext(NonCancellable) {
+                        dao.select(song.id, nextIndex)
+                    }
+                }
+            }
         } else {
             scheduleResolve(song, refresh = true, all = true)
         }
     }
 
     fun offsetBy(deltaMs: Long) {
-        val queuedSongId: Long?
-        val immediateTarget: Pair<Long, Long>?
-        synchronized(offsetGuard) {
-            val songId = trackedSongId ?: _state.value.songId ?: currentSong()?.id ?: return
-            val current = _state.value
-            if (inFlightResolveGen != null || current.loading || current.songId != songId) {
-                // 加载中或等待调度时将偏移调整入队，由当次 resolve 收尾合并提交，避免静默丢指令或被旧偏移覆盖
-                queuedOffsetDeltas += deltaMs
-                queuedSongId = songId
-                immediateTarget = null
-            } else {
-                val next = (current.offsetMs + deltaMs).coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
-                _state.update { if (it.songId == songId) it.copy(offsetMs = next) else it }
-                queuedSongId = null
-                immediateTarget = songId to next
-            }
-        }
-        if (queuedSongId != null) {
-            _state.update { state ->
-                if (state.songId == queuedSongId) {
-                    state.copy(offsetMs = (state.offsetMs + deltaMs).coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS))
-                } else {
-                    state
+        val targetSongId =
+            synchronized(lock) {
+                val songId = activeSongId ?: _state.value.songId ?: currentSong()?.id ?: return
+                pendingOffsets.getOrPut(songId) { ArrayList() }.add(deltaMs)
+                if (_state.value.songId == songId) {
+                    val next = (_state.value.offsetMs + deltaMs).coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+                    _state.value = _state.value.copy(offsetMs = next)
                 }
+                songId
             }
-            return
-        }
-        immediateTarget?.let { (id, offset) ->
-            launchDbWrite { dao.offset(id, offset) }
-        }
+        enqueuePersistOffsets(targetSongId)
     }
 
     private fun scheduleResolve(
@@ -155,38 +153,112 @@ class LyricsRepository internal constructor(
         refresh: Boolean,
         all: Boolean,
     ) {
-        job?.cancel()
-        if (song == null) {
-            synchronized(offsetGuard) {
-                trackedSongId = null
-                resolveGeneration += 1L
-                inFlightResolveGen = null
-                queuedOffsetDeltas.clear()
-            }
-            _state.value = LyricState()
-            return
-        }
-        val gen =
-            synchronized(offsetGuard) {
-                if (trackedSongId != song.id) {
-                    queuedOffsetDeltas.clear()
+        val previousJob: Job?
+        val newJob: Job? =
+            synchronized(lock) {
+                previousJob = job
+                if (song == null) {
+                    activeSongId = null
+                    activeGeneration += 1L
+                    inFlightGeneration = null
+                    _state.value = LyricState()
+                    job = null
+                    null
+                } else {
+                    activeSongId = song.id
+                    activeGeneration += 1L
+                    val gen = activeGeneration
+                    inFlightGeneration = gen
+                    val tentativeOffset =
+                        if (_state.value.songId == song.id) {
+                            _state.value.offsetMs
+                        } else {
+                            applyDeltas(0L, pendingOffsets[song.id].orEmpty())
+                        }
+                    _state.value = LyricState(songId = song.id, offsetMs = tentativeOffset, loading = true)
+                    val awaitWrite = songWriteJobs[song.id]
+                    scope
+                        .launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                            resolve(song, refresh = refresh, all = all, generation = gen, awaitWrite = awaitWrite)
+                        }.also { job = it }
                 }
-                trackedSongId = song.id
-                resolveGeneration += 1L
-                inFlightResolveGen = resolveGeneration
-                resolveGeneration
             }
-        val pending = pendingWrite
-        job = scope.launch { resolve(song, refresh = refresh, all = all, generation = gen, awaitWrite = pending) }
+        previousJob?.cancel()
+        newJob?.start()
     }
 
-    private fun launchDbWrite(block: suspend () -> Unit) {
-        val previous = pendingWrite
-        pendingWrite =
-            scope.launch {
-                previous?.join()
-                cacheMutex.withLock { block() }
+    private fun enqueuePersistOffsets(songId: Long) {
+        enqueueSongWrite(songId) {
+            songMutex(songId).withLock {
+                withContext(NonCancellable) {
+                    flushPendingOffsetsLocked(songId)
+                }
             }
+        }
+    }
+
+    private fun enqueueSongWrite(
+        songId: Long,
+        block: suspend () -> Unit,
+    ) {
+        val created =
+            synchronized(lock) {
+                val previous = songWriteJobs[songId]
+                scope
+                    .launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                        previous?.join()
+                        try {
+                            block()
+                        } catch (e: Throwable) {
+                            if (e !is CancellationException) {
+                                warnLog("Lyrics", "db write failed for song=$songId: ${e.javaClass.simpleName}")
+                            }
+                            throw e
+                        } finally {
+                            val self = currentCoroutineContext()[Job]
+                            synchronized(lock) {
+                                if (songWriteJobs[songId] === self) {
+                                    songWriteJobs.remove(songId)
+                                }
+                            }
+                        }
+                    }.also { songWriteJobs[songId] = it }
+            }
+        created.start()
+    }
+
+    private suspend fun flushPendingOffsetsLocked(songId: Long): Long? {
+        val deltas =
+            synchronized(lock) {
+                pendingOffsets.remove(songId)?.toList().orEmpty()
+            }
+        if (deltas.isEmpty()) return dao.getOffset(songId)
+        try {
+            val existing = dao.getOffset(songId)
+            val committed = applyDeltas(existing ?: 0L, deltas)
+            if (existing == null) {
+                // 首次无缓存行时先建有界失效占位行，保证后续 dao.offset UPDATE 与重启恢复不丢偏移。
+                dao.save(omittedCacheEntity(songId, selected = 0, offset = committed))
+            } else {
+                dao.offset(songId, committed)
+            }
+            synchronized(lock) {
+                if (activeSongId == songId && _state.value.songId == songId) {
+                    _state.value = _state.value.copy(offsetMs = applyDeltas(committed, pendingOffsets[songId].orEmpty()))
+                }
+            }
+            return committed
+        } catch (e: Throwable) {
+            if (e !is CancellationException) {
+                synchronized(lock) {
+                    pendingOffsets.getOrPut(songId) { ArrayList() }.addAll(0, deltas)
+                    if (activeSongId == songId && _state.value.songId == songId) {
+                        _state.value = _state.value.copy(message = "歌词偏移保存失败")
+                    }
+                }
+            }
+            throw e
+        }
     }
 
     private suspend fun resolve(
@@ -197,19 +269,25 @@ class LyricsRepository internal constructor(
         awaitWrite: Job? = null,
     ) = withContext(ioDispatcher) {
         try {
-            synchronized(offsetGuard) {
-                if (resolveGeneration != generation || trackedSongId != song.id) return@withContext
-                val current = _state.value
-                val tentativeOffset = if (current.songId == song.id) current.offsetMs else 0L
-                _state.value = LyricState(songId = song.id, offsetMs = tentativeOffset, loading = true)
+            synchronized(lock) {
+                if (activeGeneration != generation || activeSongId != song.id) return@withContext
             }
             awaitWrite?.join()
+            currentCoroutineContext().ensureActive()
             val fingerprint = "${song.size}:${song.modifiedMs}"
-            val (cached, preservedOffset) = cacheMutex.withLock { readCachedSafely(song.id) }
-            synchronized(offsetGuard) {
-                if (resolveGeneration == generation && trackedSongId == song.id) {
-                    val previewOffset = applyDeltas(cached?.offsetMs ?: preservedOffset, queuedOffsetDeltas)
-                    _state.update { if (it.songId == song.id && it.loading) it.copy(offsetMs = previewOffset) else it }
+            val (cached, preservedOffset) =
+                songMutex(song.id).withLock {
+                    withContext(NonCancellable) {
+                        flushPendingOffsetsLocked(song.id)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    readCachedSafely(song.id)
+                }
+            val loadedOffset = cached?.offsetMs ?: preservedOffset
+            synchronized(lock) {
+                if (activeGeneration == generation && activeSongId == song.id) {
+                    val previewOffset = applyDeltas(loadedOffset, pendingOffsets[song.id].orEmpty())
+                    _state.value = _state.value.copy(offsetMs = previewOffset)
                 }
             }
             val settings = currentSettings()
@@ -218,17 +296,20 @@ class LyricsRepository internal constructor(
                 val chosen = documents.getOrNull(cached.selected)
                 if (chosen == null || chosen.candidate.provider == "embedded" || chosen.candidate.provider in settings.enabledProviders) {
                     val selected = cached.selected.coerceIn(0, (documents.size - 1).coerceAtLeast(0))
-                    commitResolved(
-                        songId = song.id,
-                        generation = generation,
-                        baseOffset = cached.offsetMs,
-                        persistInitial = { committed ->
-                            if (committed != cached.offsetMs) {
-                                dao.offset(song.id, committed)
+                    songMutex(song.id).withLock {
+                        withContext(NonCancellable) {
+                            flushPendingOffsetsLocked(song.id)
+                        }
+                        currentCoroutineContext().ensureActive()
+                        val latestDbOffset = dao.getOffset(song.id) ?: cached.offsetMs
+                        synchronized(lock) {
+                            if (activeGeneration == generation && activeSongId == song.id) {
+                                if (inFlightGeneration == generation) inFlightGeneration = null
+                                val finalUiOffset = applyDeltas(latestDbOffset, pendingOffsets[song.id].orEmpty())
+                                _state.value = LyricState(song.id, documents, selected, finalUiOffset)
                             }
-                        },
-                        buildState = { committed -> LyricState(song.id, documents, selected, committed) },
-                    )
+                        }
+                    }
                     return@withContext
                 }
             }
@@ -280,87 +361,86 @@ class LyricsRepository internal constructor(
                     if (!all && found.isNotEmpty()) break
                 }
             }
+            val hasPrimaryMatch = found.isNotEmpty()
             plainEmbedded?.let { found += it }
             currentCoroutineContext().ensureActive()
             val unique = found.distinctBy { it.candidate.provider to it.candidate.id }
             val selected = if (all && unique.size > 1) 1 else 0
-            val preservedValidDocs =
-                if (unique.isEmpty() && failure != null) {
-                    decodeReusableCachedDocs(cached, fingerprint)
-                } else {
-                    null
+            val rawCachedDocs = decodeReusableCachedDocs(cached, fingerprint).orEmpty()
+            val cachedAllowedDocs =
+                rawCachedDocs.filter {
+                    it.candidate.provider == "embedded" || it.candidate.provider in settings.enabledProviders
                 }
-            val initialBaseOffset = cached?.offsetMs ?: preservedOffset
-            commitResolved(
-                songId = song.id,
-                generation = generation,
-                baseOffset = initialBaseOffset,
-                persistInitial = { committed ->
-                    when {
-                        preservedValidDocs != null -> dao.offset(song.id, committed)
-                        // 临时失败且无可用缓存正文时不得写入 "[]"+匹配指纹，维持失效占位行并保住偏移
-                        unique.isEmpty() && failure != null -> dao.save(omittedCacheEntity(song.id, selected = 0, offset = committed))
-                        else -> saveCacheIfBounded(song.id, fingerprint, unique, selected, committed)
+            // 临时来源失败时若既有同指纹仍启用的同步歌词缓存可用，不得用降级纯文本或空列表覆写成 24h 缓存。
+            val preserveValidCache =
+                failure != null &&
+                    cachedAllowedDocs.isNotEmpty() &&
+                    (unique.isEmpty() || (unique.none { it.lyrics.synced } && cachedAllowedDocs.any { it.lyrics.synced }))
+            val skipCacheSaveDueToFailure = failure != null && !hasPrimaryMatch && !preserveValidCache
+            val preservedSelected =
+                if (preserveValidCache) {
+                    val previousChosen = cached?.let { rawCachedDocs.getOrNull(it.selected) }
+                    previousChosen?.let { chosen -> cachedAllowedDocs.indexOf(chosen).takeIf { it >= 0 } }
+                        ?: cached!!.selected.coerceIn(0, cachedAllowedDocs.lastIndex)
+                } else {
+                    0
+                }
+            songMutex(song.id).withLock {
+                withContext(NonCancellable) {
+                    flushPendingOffsetsLocked(song.id)
+                }
+                currentCoroutineContext().ensureActive()
+                val persistedOffset = dao.getOffset(song.id) ?: loadedOffset
+                when {
+                    preserveValidCache -> {
+                        if (cachedAllowedDocs.size < rawCachedDocs.size) {
+                            saveCacheIfBounded(song.id, fingerprint, cachedAllowedDocs, preservedSelected, persistedOffset)
+                        }
                     }
-                },
-                buildState = { committed ->
-                    if (preservedValidDocs != null) {
-                        val clampedSelected = cached!!.selected.coerceIn(0, preservedValidDocs.lastIndex)
-                        LyricState(song.id, preservedValidDocs, clampedSelected, committed, message = failure)
-                    } else {
-                        LyricState(
-                            song.id,
-                            unique,
-                            selected,
-                            committed,
-                            message = if (unique.isEmpty()) failure ?: "未找到匹配歌词" else null,
-                        )
+                    // 临时失败且仅获降级纯文本或为空时，不得建立 24h 指纹缓存，维持失效占位行并保住偏移以便网络恢复后重试。
+                    skipCacheSaveDueToFailure -> dao.save(omittedCacheEntity(song.id, selected = 0, offset = persistedOffset))
+                    else -> saveCacheIfBounded(song.id, fingerprint, unique, selected, persistedOffset)
+                }
+                val latestDbOffset = dao.getOffset(song.id) ?: persistedOffset
+                synchronized(lock) {
+                    if (activeGeneration == generation && activeSongId == song.id) {
+                        if (inFlightGeneration == generation) inFlightGeneration = null
+                        val finalUiOffset = applyDeltas(latestDbOffset, pendingOffsets[song.id].orEmpty())
+                        _state.value =
+                            if (preserveValidCache) {
+                                LyricState(song.id, cachedAllowedDocs, preservedSelected, finalUiOffset, message = failure)
+                            } else {
+                                LyricState(
+                                    song.id,
+                                    unique,
+                                    selected,
+                                    finalUiOffset,
+                                    message = if (unique.isEmpty() || failure != null && !hasPrimaryMatch) failure ?: "未找到匹配歌词" else null,
+                                )
+                            }
                     }
-                },
-            )
-        } finally {
-            synchronized(offsetGuard) {
-                if (inFlightResolveGen == generation) {
-                    inFlightResolveGen = null
                 }
             }
-        }
-    }
-
-    private suspend fun commitResolved(
-        songId: Long,
-        generation: Long,
-        baseOffset: Long,
-        persistInitial: suspend (Long) -> Unit,
-        buildState: (Long) -> LyricState,
-    ) {
-        pendingWrite?.join()
-        cacheMutex.withLock {
-            val latestDbOffset = dao.getOffset(songId) ?: baseOffset
-            val firstDeltas =
-                synchronized(offsetGuard) {
-                    if (resolveGeneration != generation || trackedSongId != songId) return@withLock
-                    val copy = queuedOffsetDeltas.toList()
-                    queuedOffsetDeltas.clear()
-                    copy
-                }
-            var committedOffset = applyDeltas(latestDbOffset, firstDeltas)
-            persistInitial(committedOffset)
-            while (true) {
-                val extraDeltas =
-                    synchronized(offsetGuard) {
-                        if (resolveGeneration != generation || trackedSongId != songId) return@withLock
-                        if (queuedOffsetDeltas.isEmpty()) {
-                            inFlightResolveGen = null
-                            _state.value = buildState(committedOffset)
-                            return@withLock
-                        }
-                        val copy = queuedOffsetDeltas.toList()
-                        queuedOffsetDeltas.clear()
-                        copy
+        } catch (e: Throwable) {
+            if (e !is CancellationException) {
+                synchronized(lock) {
+                    if (activeGeneration == generation && activeSongId == song.id) {
+                        if (inFlightGeneration == generation) inFlightGeneration = null
+                        val errMessage = _state.value.message ?: "歌词加载失败"
+                        _state.value = _state.value.copy(loading = false, message = errMessage)
                     }
-                committedOffset = applyDeltas(committedOffset, extraDeltas)
-                dao.offset(songId, committedOffset)
+                }
+                warnLog("Lyrics", "resolve failed for song=${song.id}: ${e.javaClass.simpleName}")
+            }
+            throw e
+        } finally {
+            synchronized(lock) {
+                if (inFlightGeneration == generation) {
+                    inFlightGeneration = null
+                }
+                if (activeGeneration == generation && activeSongId == song.id && _state.value.loading) {
+                    _state.value = _state.value.copy(loading = false)
+                }
             }
         }
     }
