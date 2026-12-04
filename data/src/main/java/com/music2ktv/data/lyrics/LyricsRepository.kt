@@ -16,6 +16,7 @@ import com.music2ktv.engine.lyrics.LyricDocument
 import com.music2ktv.engine.lyrics.LyricDocumentCodec
 import com.music2ktv.engine.lyrics.LyricMatcher
 import com.music2ktv.engine.lyrics.Lyrics
+import com.music2ktv.engine.lyrics.LyricsCacheFormatException
 import com.music2ktv.engine.lyrics.SongQuery
 import com.music2ktv.engine.tags.TagReader
 import kotlinx.coroutines.CancellationException
@@ -94,7 +95,14 @@ class LyricsRepository internal constructor(
     init {
         scope.launch {
             songFlow.distinctUntilChanged().collect { song ->
-                scheduleResolve(song, refresh = false, all = false)
+                try {
+                    scheduleResolve(song, refresh = false, all = false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 顶层收集器同样不能因可恢复异常终止：记录脱敏类名后继续收集后续换歌
+                    warnLog("Lyrics", "schedule resolve failed: ${e.javaClass.simpleName}")
+                }
             }
         }
     }
@@ -113,16 +121,32 @@ class LyricsRepository internal constructor(
                 if (inFlightGeneration != null || _state.value.loading) return
                 val current = _state.value
                 if (current.songId == song.id && current.documents.size > 1) {
-                    val index = (current.selected + 1) % current.documents.size
-                    _state.value = current.copy(selected = index)
-                    song to index
+                    val prevSelected = current.selected
+                    val index = (prevSelected + 1) % current.documents.size
+                    _state.value =
+                        current.copy(
+                            selected = index,
+                            message = if (current.message == SELECT_SAVE_ERROR_MESSAGE) null else current.message,
+                        )
+                    Triple(song, activeGeneration, prevSelected to index)
                 } else {
-                    song to null
+                    Triple(song, activeGeneration, null)
                 }
             }
-        val (song, nextIndex) = action
-        if (nextIndex != null) {
-            enqueueSongWrite(song.id) {
+        val (song, targetGen, selection) = action
+        if (selection != null) {
+            val (prevSelected, nextIndex) = selection
+            enqueueSongWrite(
+                songId = song.id,
+                onFailure = {
+                    synchronized(lock) {
+                        if (activeGeneration == targetGen && activeSongId == song.id && _state.value.songId == song.id) {
+                            val reverted = if (_state.value.selected == nextIndex) prevSelected else _state.value.selected
+                            _state.value = _state.value.copy(selected = reverted, message = SELECT_SAVE_ERROR_MESSAGE)
+                        }
+                    }
+                },
+            ) {
                 songMutex(song.id).withLock {
                     withContext(NonCancellable) {
                         dao.select(song.id, nextIndex)
@@ -199,6 +223,7 @@ class LyricsRepository internal constructor(
 
     private fun enqueueSongWrite(
         songId: Long,
+        onFailure: ((Exception) -> Unit)? = null,
         block: suspend () -> Unit,
     ) {
         val created =
@@ -209,11 +234,12 @@ class LyricsRepository internal constructor(
                         previous?.join()
                         try {
                             block()
-                        } catch (e: Throwable) {
-                            if (e !is CancellationException) {
-                                warnLog("Lyrics", "db write failed for song=$songId: ${e.javaClass.simpleName}")
-                            }
+                        } catch (e: CancellationException) {
                             throw e
+                        } catch (e: Exception) {
+                            // 模块边界吸收可恢复异常：appScope 无 CoroutineExceptionHandler，顶层 launch 泄漏会终止进程。
+                            warnLog("Lyrics", "db write failed for song=$songId: ${e.javaClass.simpleName}")
+                            onFailure?.invoke(e)
                         } finally {
                             val self = currentCoroutineContext()[Job]
                             synchronized(lock) {
@@ -244,20 +270,34 @@ class LyricsRepository internal constructor(
             }
             synchronized(lock) {
                 if (activeSongId == songId && _state.value.songId == songId) {
-                    _state.value = _state.value.copy(offsetMs = applyDeltas(committed, pendingOffsets[songId].orEmpty()))
+                    val clearedError =
+                        if (_state.value.message == OFFSET_SAVE_ERROR_MESSAGE) null else _state.value.message
+                    _state.value =
+                        _state.value.copy(
+                            offsetMs = applyDeltas(committed, pendingOffsets[songId].orEmpty()),
+                            message = clearedError,
+                        )
                 }
             }
             return committed
-        } catch (e: Throwable) {
-            if (e !is CancellationException) {
-                synchronized(lock) {
-                    pendingOffsets.getOrPut(songId) { ArrayList() }.addAll(0, deltas)
-                    if (activeSongId == songId && _state.value.songId == songId) {
-                        _state.value = _state.value.copy(message = "歌词偏移保存失败")
-                    }
-                }
-            }
+        } catch (e: CancellationException) {
             throw e
+        } catch (e: Exception) {
+            restorePendingOffsets(songId, deltas)
+            throw e
+        }
+    }
+
+    /** 未落盘增量退回队列并发布失败提示；调用方负责把异常带到模块边界。 */
+    private fun restorePendingOffsets(
+        songId: Long,
+        deltas: List<Long>,
+    ) {
+        synchronized(lock) {
+            pendingOffsets.getOrPut(songId) { ArrayList() }.addAll(0, deltas)
+            if (activeSongId == songId && _state.value.songId == songId) {
+                _state.value = _state.value.copy(message = OFFSET_SAVE_ERROR_MESSAGE)
+            }
         }
     }
 
@@ -275,7 +315,7 @@ class LyricsRepository internal constructor(
             awaitWrite?.join()
             currentCoroutineContext().ensureActive()
             val fingerprint = "${song.size}:${song.modifiedMs}"
-            val (cached, preservedOffset) =
+            val (initialCached, preservedOffset) =
                 songMutex(song.id).withLock {
                     withContext(NonCancellable) {
                         flushPendingOffsetsLocked(song.id)
@@ -283,7 +323,8 @@ class LyricsRepository internal constructor(
                     currentCoroutineContext().ensureActive()
                     readCachedSafely(song.id)
                 }
-            val loadedOffset = cached?.offsetMs ?: preservedOffset
+            var currentCached = initialCached
+            var loadedOffset = currentCached?.offsetMs ?: preservedOffset
             synchronized(lock) {
                 if (activeGeneration == generation && activeSongId == song.id) {
                     val previewOffset = applyDeltas(loadedOffset, pendingOffsets[song.id].orEmpty())
@@ -291,26 +332,41 @@ class LyricsRepository internal constructor(
                 }
             }
             val settings = currentSettings()
-            if (!refresh && cached != null && isUsableCacheEntry(cached, fingerprint)) {
-                val documents = LyricDocumentCodec.decode(cached.documents)
-                val chosen = documents.getOrNull(cached.selected)
-                if (chosen == null || chosen.candidate.provider == "embedded" || chosen.candidate.provider in settings.enabledProviders) {
-                    val selected = cached.selected.coerceIn(0, (documents.size - 1).coerceAtLeast(0))
-                    songMutex(song.id).withLock {
-                        withContext(NonCancellable) {
-                            flushPendingOffsetsLocked(song.id)
-                        }
-                        currentCoroutineContext().ensureActive()
-                        val latestDbOffset = dao.getOffset(song.id) ?: cached.offsetMs
-                        synchronized(lock) {
-                            if (activeGeneration == generation && activeSongId == song.id) {
-                                if (inFlightGeneration == generation) inFlightGeneration = null
-                                val finalUiOffset = applyDeltas(latestDbOffset, pendingOffsets[song.id].orEmpty())
-                                _state.value = LyricState(song.id, documents, selected, finalUiOffset)
+            // 仅用于失败缓存复用的快照；损坏后仍保留，供内部解码而不用作定位回退。
+            var reusableCacheSource = currentCached
+            // 本曲缓存正文格式损坏但未取回可用歌词时，保留位置与偏移并以真实原因提示重试。
+            var cacheCorrupted = false
+            if (!refresh && currentCached != null && isUsableCacheEntry(currentCached, fingerprint)) {
+                val documents = decodeCachedDocumentsSafely(song.id, currentCached)
+                if (documents == null) {
+                    // 只原地失效正文（保留 offsetMs），随后重解析来源。
+                    cacheCorrupted = true
+                    reusableCacheSource = null
+                } else {
+                    val chosen = documents.getOrNull(currentCached.selected)
+                    if (chosen == null ||
+                        chosen.candidate.provider == "embedded" ||
+                        chosen.candidate.provider in settings.enabledProviders
+                    ) {
+                        val selected = currentCached.selected.coerceIn(0, (documents.size - 1).coerceAtLeast(0))
+                        songMutex(song.id).withLock {
+                            withContext(NonCancellable) {
+                                flushPendingOffsetsLocked(song.id)
+                            }
+                            currentCoroutineContext().ensureActive()
+                            val latestDbOffset = dao.getOffset(song.id)
+                            synchronized(lock) {
+                                if (activeGeneration == generation && activeSongId == song.id) {
+                                    if (inFlightGeneration == generation) inFlightGeneration = null
+                                    // 事务内最新值优先；不得回退到旧快照，否则已落库偏移会被旧值覆盖。
+                                    val resolvedOffset = latestDbOffset ?: currentCached.offsetMs
+                                    val finalUiOffset = applyDeltas(resolvedOffset, pendingOffsets[song.id].orEmpty())
+                                    _state.value = LyricState(song.id, documents, selected, finalUiOffset)
+                                }
                             }
                         }
+                        return@withContext
                     }
-                    return@withContext
                 }
             }
             val found = ArrayList<LyricDocument>()
@@ -366,7 +422,12 @@ class LyricsRepository internal constructor(
             currentCoroutineContext().ensureActive()
             val unique = found.distinctBy { it.candidate.provider to it.candidate.id }
             val selected = if (all && unique.size > 1) 1 else 0
-            val rawCachedDocs = decodeReusableCachedDocs(cached, fingerprint).orEmpty()
+            val rawCachedDocs =
+                if (failure != null) {
+                    decodeReusableCachedDocsSafely(song.id, reusableCacheSource, fingerprint).orEmpty()
+                } else {
+                    emptyList()
+                }
             val cachedAllowedDocs =
                 rawCachedDocs.filter {
                     it.candidate.provider == "embedded" || it.candidate.provider in settings.enabledProviders
@@ -379,9 +440,10 @@ class LyricsRepository internal constructor(
             val skipCacheSaveDueToFailure = failure != null && !hasPrimaryMatch && !preserveValidCache
             val preservedSelected =
                 if (preserveValidCache) {
-                    val previousChosen = cached?.let { rawCachedDocs.getOrNull(it.selected) }
+                    val cachedRow = reusableCacheSource!!
+                    val previousChosen = rawCachedDocs.getOrNull(cachedRow.selected)
                     previousChosen?.let { chosen -> cachedAllowedDocs.indexOf(chosen).takeIf { it >= 0 } }
-                        ?: cached!!.selected.coerceIn(0, cachedAllowedDocs.lastIndex)
+                        ?: cachedRow.selected.coerceIn(0, cachedAllowedDocs.lastIndex)
                 } else {
                     0
                 }
@@ -398,7 +460,13 @@ class LyricsRepository internal constructor(
                         }
                     }
                     // 临时失败且仅获降级纯文本或为空时，不得建立 24h 指纹缓存，维持失效占位行并保住偏移以便网络恢复后重试。
-                    skipCacheSaveDueToFailure -> dao.save(omittedCacheEntity(song.id, selected = 0, offset = persistedOffset))
+                    skipCacheSaveDueToFailure ->
+                        if (cacheCorrupted) {
+                            // 正文已被 clearDocuments 原地失效，无需再写占位行；保留偏移即保留重试入口。
+                            Unit
+                        } else {
+                            dao.save(omittedCacheEntity(song.id, selected = 0, offset = persistedOffset))
+                        }
                     else -> saveCacheIfBounded(song.id, fingerprint, unique, selected, persistedOffset)
                 }
                 val latestDbOffset = dao.getOffset(song.id) ?: persistedOffset
@@ -415,24 +483,30 @@ class LyricsRepository internal constructor(
                                     unique,
                                     selected,
                                     finalUiOffset,
-                                    message = if (unique.isEmpty() || failure != null && !hasPrimaryMatch) failure ?: "未找到匹配歌词" else null,
+                                    message =
+                                        when {
+                                            unique.isEmpty() || failure != null && !hasPrimaryMatch ->
+                                                // 来源失败的真实原因优先于缓存损坏提示。
+                                                failure ?: if (cacheCorrupted) CACHE_CORRUPT_MESSAGE else "未找到匹配歌词"
+                                            else -> null
+                                        },
                                 )
                             }
                     }
                 }
             }
-        } catch (e: Throwable) {
-            if (e !is CancellationException) {
-                synchronized(lock) {
-                    if (activeGeneration == generation && activeSongId == song.id) {
-                        if (inFlightGeneration == generation) inFlightGeneration = null
-                        val errMessage = _state.value.message ?: "歌词加载失败"
-                        _state.value = _state.value.copy(loading = false, message = errMessage)
-                    }
-                }
-                warnLog("Lyrics", "resolve failed for song=${song.id}: ${e.javaClass.simpleName}")
-            }
+        } catch (e: CancellationException) {
             throw e
+        } catch (e: Exception) {
+            // 顶层任务边界终止失败并发布明确状态，避免无 CoroutineExceptionHandler 的 appScope 崩溃；Error 仍正常传播。
+            synchronized(lock) {
+                if (activeGeneration == generation && activeSongId == song.id) {
+                    if (inFlightGeneration == generation) inFlightGeneration = null
+                    val errMessage = _state.value.message ?: RESOLVE_ERROR_MESSAGE
+                    _state.value = _state.value.copy(loading = false, message = errMessage)
+                }
+            }
+            warnLog("Lyrics", "resolve failed for song=${song.id}: ${e.javaClass.simpleName}")
         } finally {
             synchronized(lock) {
                 if (inFlightGeneration == generation) {
@@ -456,14 +530,34 @@ class LyricsRepository internal constructor(
         return offset
     }
 
-    private fun decodeReusableCachedDocs(
+    private suspend fun decodeCachedDocumentsSafely(
+        songId: Long,
+        cached: LyricsEntity,
+    ): List<LyricDocument>? {
+        if (cached.documents.isBlank()) return emptyList()
+        return try {
+            LyricDocumentCodec.decode(cached.documents)
+        } catch (e: LyricsCacheFormatException) {
+            // 仅针对可识别的缓存正文格式异常原地失效正文并保住 offsetMs，无关 DB 错误绝不清空。
+            warnLog("Lyrics", "corrupt cache json for song=$songId: ${e.javaClass.simpleName}")
+            songMutex(songId).withLock {
+                withContext(NonCancellable) {
+                    dao.clearDocuments(songId)
+                }
+            }
+            null
+        }
+    }
+
+    private suspend fun decodeReusableCachedDocsSafely(
+        songId: Long,
         cached: LyricsEntity?,
         fingerprint: String,
     ): List<LyricDocument>? {
         if (cached == null || cached.fingerprint != fingerprint || cached.documents.isBlank() || cached.documents == "[]") {
             return null
         }
-        val decoded = LyricDocumentCodec.decode(cached.documents)
+        val decoded = decodeCachedDocumentsSafely(songId, cached) ?: return null
         return decoded.takeIf { it.isNotEmpty() }
     }
 
@@ -525,6 +619,10 @@ class LyricsRepository internal constructor(
         private const val CACHE_OMITTED_DOCUMENTS = ""
         private const val MIN_OFFSET_MS = -30_000L
         private const val MAX_OFFSET_MS = 30_000L
+        private const val OFFSET_SAVE_ERROR_MESSAGE = "歌词偏移保存失败"
+        private const val SELECT_SAVE_ERROR_MESSAGE = "歌词切换保存失败"
+        private const val RESOLVE_ERROR_MESSAGE = "歌词加载失败"
+        private const val CACHE_CORRUPT_MESSAGE = "歌词缓存已损坏，暂时无法恢复歌词"
     }
 }
 

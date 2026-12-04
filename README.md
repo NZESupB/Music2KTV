@@ -122,7 +122,7 @@ adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 
 ## 验证范围
 
-- Kotlin 格式（`ktlintCheck`）、Android Lint、94 项 `:engine` + 77 项 `:data` + 8 项 `:app` 单元测试以及 Debug / Release（`assembleRelease` 未签名包，`versionCode=4`、`versionName=0.3.0`，`arm64-v8a` / `armeabi-v7a`）构建与 R8/badging 校验通过。
+- Kotlin 格式（`ktlintCheck`）、Android Lint、95 项 `:engine` + 83 项 `:data` + 8 项 `:app` 单元测试以及 Debug / Release（`assembleRelease` 未签名包，`versionCode=4`、`versionName=0.3.0`，`arm64-v8a` / `armeabi-v7a`）构建与 R8/badging 校验通过。
 - Android 手机 API 35 模拟器（`ktdbg`）：验证冷启动/后台返回/输入法收起/系统弹窗后沉浸式全屏恢复与边缘手势呼出、刘海安全区与搜索输入、从 `v0.2.0`（含自定义模板表及偏好）升级至 `v0.3.0` 保留曲库/队列/歌词/非模板设置、横屏 40/60 封面歌词/长句翻译/无封面占位/二维码与浮层避让、设置重启持久化、本地无缓冲速率展示、限速 12 KB/s WebDAV 实时缓冲速率及就绪/seek/暂停重置，以及 LAN 网页无模板页签。
 - Android TV API 34 ARM64 只读模拟器（`phonetics_tv4k`）：验证 D-pad 添加本地数据源扫描、点歌入队、队列置顶焦点保持、固定 40/60 演唱页、快捷设置/控制条/退出弹窗单次返回键关闭与退出流程，以及历史版本中的 WebDAV/SMB/FLAC 流程。
 - 尚未验收真机手机/电视与低端 GPU 性能、API 24 真机、真实 SMB 服务器、物理 U 盘热插拔、麦克风延迟与真实外部浏览器手机触控。模拟器帧耗时不能代表实体设备性能；`v0.3.0` 尚未发布 GitHub Release。

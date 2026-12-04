@@ -9,6 +9,11 @@ import com.music2ktv.data.source.SourceFs
 import com.music2ktv.engine.io.ByteArraySource
 import com.music2ktv.engine.io.RandomAccessSource
 import com.music2ktv.engine.ktv.PlainLyricPagingState
+import com.music2ktv.engine.lyrics.LyricCandidate
+import com.music2ktv.engine.lyrics.LyricDocument
+import com.music2ktv.engine.lyrics.LyricDocumentCodec
+import com.music2ktv.engine.lyrics.LyricLine
+import com.music2ktv.engine.lyrics.Lyrics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -21,6 +26,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.withTimeout
@@ -51,6 +57,7 @@ class LyricsRepositoryTest {
         var failNextGetWith: Throwable? = null
         var beforeSave: (suspend (LyricsEntity) -> Unit)? = null
         var beforeOffset: (suspend (Long, Long) -> Unit)? = null
+        var beforeSelect: (suspend (Long, Int) -> Unit)? = null
 
         fun row(id: Long): LyricsEntity? = synchronized(lock) { rowsMap[id] }
 
@@ -99,6 +106,7 @@ class LyricsRepositoryTest {
             id: Long,
             selected: Int,
         ) {
+            beforeSelect?.invoke(id, selected)
             synchronized(lock) {
                 rowsMap[id]?.let { rowsMap[id] = it.copy(selected = selected) }
             }
@@ -284,25 +292,28 @@ class LyricsRepositoryTest {
             }
 
             try {
-                // 2) 解析抛出未捕获异常失败时，原有偏移仍留在库中
-                val caught = CompletableDeferred<Throwable>()
+                // 2) 解析抛可恢复异常时终止本次任务：不泄漏未捕获异常，失败状态可见，偏移仍留在库中
+                val leaked = CopyOnWriteArrayList<Throwable>()
                 val failFlow = MutableStateFlow<SongEntity?>(song)
                 failScope =
                     CoroutineScope(
                         SupervisorJob() + Dispatchers.IO +
                             CoroutineExceptionHandler { _, throwable ->
-                                if (throwable !is CancellationException) caught.complete(throwable)
+                                if (throwable !is CancellationException) leaked += throwable
                             },
                     )
-                createRepo(
-                    scope = failScope,
-                    songFlow = failFlow,
-                    dao = dao,
-                    openTagFs = { throw IllegalStateException("tag read crash") },
-                    settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
-                )
-                val err = withTimeout(5_000) { caught.await() }
-                assertEquals("tag read crash", err.message)
+                val repoFail =
+                    createRepo(
+                        scope = failScope,
+                        songFlow = failFlow,
+                        dao = dao,
+                        openTagFs = { throw IllegalStateException("tag read crash") },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                val failedState = withTimeout(5_000) { repoFail.state.first { it.songId == song.id && !it.loading } }
+                assertEquals("歌词加载失败", failedState.message)
+                assertTrue(failScope.isActive)
+                assertEquals(emptyList<Throwable>(), leaked)
                 assertEquals(1_500L, dao.row(song.id)?.offsetMs)
             } finally {
                 failScope?.cancel()
@@ -638,23 +649,26 @@ class LyricsRepositoryTest {
             }
 
             try {
-                val caught = CompletableDeferred<Throwable>()
+                val leaked = CopyOnWriteArrayList<Throwable>()
                 failScope =
                     CoroutineScope(
                         SupervisorJob() + Dispatchers.IO +
                             CoroutineExceptionHandler { _, throwable ->
-                                if (throwable !is CancellationException) caught.complete(throwable)
+                                if (throwable !is CancellationException) leaked += throwable
                             },
                     )
-                createRepo(
-                    scope = failScope,
-                    songFlow = MutableStateFlow(song),
-                    dao = dao,
-                    openTagFs = { throw IllegalStateException("network or fs boom") },
-                    settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
-                )
-                val err = withTimeout(5_000) { caught.await() }
-                assertEquals("network or fs boom", err.message)
+                val repoFail =
+                    createRepo(
+                        scope = failScope,
+                        songFlow = MutableStateFlow(song),
+                        dao = dao,
+                        openTagFs = { throw IllegalStateException("network or fs boom") },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                val failedState = withTimeout(5_000) { repoFail.state.first { it.songId == song.id && !it.loading } }
+                assertEquals("歌词加载失败", failedState.message)
+                assertTrue(failScope.isActive)
+                assertEquals(emptyList<Throwable>(), leaked)
                 assertEquals(700L, dao.row(song.id)?.offsetMs)
                 assertEquals("", dao.row(song.id)?.documents)
             } finally {
@@ -663,41 +677,420 @@ class LyricsRepositoryTest {
         }
 
     @Test
-    fun unexpectedRuntimeExceptionOnCacheReadIsNotSwallowed() =
+    fun unexpectedDatabaseFailureAtResolveBoundaryIsReportedWithoutCrashingAndRetriesCleanly() =
         runBlocking {
             val song = testSong(id = 9L, path = "err.mp3", size = 100L, hasLyrics = false)
-            val dao =
-                FakeLyricsDao().apply {
-                    failNextGetWith = IllegalStateException("database disk malformed")
-                }
-            val caught = CompletableDeferred<Throwable>()
+            val dao = FakeLyricsDao().apply { failNextGetWith = IllegalStateException("database disk malformed") }
+            val leaked = CopyOnWriteArrayList<Throwable>()
             val currentSong = MutableStateFlow<SongEntity?>(null)
             val scope =
                 CoroutineScope(
                     SupervisorJob() + Dispatchers.IO +
                         CoroutineExceptionHandler { _, throwable ->
-                            if (throwable !is CancellationException) {
-                                caught.complete(throwable)
-                            }
+                            if (throwable !is CancellationException) leaked += throwable
                         },
                 )
             try {
-                createRepo(
-                    scope = scope,
-                    songFlow = currentSong,
-                    dao = dao,
-                    openTagFs = { MemoryTagFs(emptyMap()) },
-                    settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
-                )
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = currentSong,
+                        dao = dao,
+                        openTagFs = { MemoryTagFs(emptyMap()) },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
                 currentSong.value = song
-                val err = withTimeout(5_000) { caught.await() }
-                assertTrue(err is IllegalStateException)
-                assertEquals("database disk malformed", err.message)
+                val failed = withTimeout(5_000) { repo.state.first { it.songId == song.id && !it.loading } }
+                assertEquals("歌词加载失败", failed.message)
+                assertTrue("无关 DB 错误不能当作坏 JSON 清掉缓存", dao.clearedIds.isEmpty())
+                assertTrue(scope.isActive)
+                assertEquals(emptyList<Throwable>(), leaked)
+
+                // 同曲重试：失败不会卡住 loading，控制入口仍可恢复
+                repo.refresh()
+                val retried =
+                    withTimeout(5_000) { repo.state.first { it.songId == song.id && !it.loading && it.message != "歌词加载失败" } }
+                assertEquals("未找到匹配歌词", retried.message)
+                assertTrue(retried.lyrics.lines.isEmpty())
                 assertTrue(dao.clearedIds.isEmpty())
+                assertEquals(emptyList<Throwable>(), leaked)
             } finally {
                 scope.cancel()
             }
         }
+
+    @Test
+    fun corruptCacheJsonIsInvalidatedInPlaceThenRecoveredKeepingOffsetAndRetriedAfterSourceFailure(): Unit =
+        runBlocking {
+            val bytes = mp3WithId3Uslt("坏缓存恢复第一行\n坏缓存恢复第二行")
+            val song = testSong(id = 811L, path = "corrupt.mp3", size = bytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            dao.save(
+                LyricsEntity(
+                    songId = song.id,
+                    fingerprint = "${song.size}:${song.modifiedMs}",
+                    documents = """{"candidate":"oops"}""",
+                    selected = 1,
+                    offsetMs = 900L,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            val leaked = CopyOnWriteArrayList<Throwable>()
+            val warnings = CopyOnWriteArrayList<String>()
+            val failSource = AtomicBoolean(false)
+            val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO + leakRecorder(leaked))
+            var scope2: CoroutineScope? = null
+            try {
+                val repo =
+                    createRepo(
+                        scope = scope1,
+                        songFlow = MutableStateFlow(song),
+                        dao = dao,
+                        openTagFs = {
+                            if (failSource.get()) throw IOException("source offline")
+                            MemoryTagFs(mapOf("corrupt.mp3" to bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                        warnLog = { tag, message -> warnings += "$tag:$message" },
+                    )
+                // 1) 坏 JSON 首次命中：原地失效正文、保住 offset，并重新从源解析成功
+                val recovered = withTimeout(5_000) { repo.state.first { it.songId == song.id && !it.loading } }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertTrue("坏正文必须被原地清除", song.id in dao.clearedIds)
+                assertTrue(warnings.any { "corrupt cache json" in it })
+                assertEquals(listOf("坏缓存恢复第一行", "坏缓存恢复第二行"), recovered.lyrics.lines.map { it.text })
+                assertEquals(null, recovered.message)
+                assertEquals(900L, recovered.offsetMs)
+                val repairedRow = dao.row(song.id)!!
+                assertEquals(900L, repairedRow.offsetMs)
+                assertTrue(repairedRow.documents.contains("坏缓存恢复第一行"))
+
+                // 2) 再次损坏（指纹匹配但已过 TTL，走失败后复用缓存的第二条解码路径）+ 来源失败：显示真实原因、保留 offset 与重试入口
+                dao.save(
+                    LyricsEntity(
+                        songId = song.id,
+                        fingerprint = "${song.size}:${song.modifiedMs}",
+                        documents = "not-a-json",
+                        selected = 0,
+                        offsetMs = 900L,
+                        updatedAt = 0L,
+                    ),
+                )
+                failSource.set(true)
+                scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO + leakRecorder(leaked))
+                val failRepo =
+                    createRepo(
+                        scope = scope2,
+                        songFlow = MutableStateFlow(song),
+                        dao = dao,
+                        openTagFs = {
+                            if (failSource.get()) throw IOException("source offline")
+                            MemoryTagFs(mapOf("corrupt.mp3" to bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                val failed = withTimeout(5_000) { failRepo.state.first { it.songId == song.id && !it.loading } }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertEquals("内嵌歌词读取失败", failed.message)
+                assertTrue(failed.lyrics.lines.isEmpty())
+                assertEquals(900L, failed.offsetMs)
+                assertEquals("", dao.row(song.id)?.documents)
+                assertEquals("", dao.row(song.id)?.fingerprint)
+                assertEquals(900L, dao.row(song.id)?.offsetMs)
+
+                // 3) 源恢复后重进同曲（仍为同一个 scope 的失败态 repo）：重试可拿回歌词且无遗留错误
+                failSource.set(false)
+                failRepo.refresh()
+                val retried =
+                    withTimeout(5_000) {
+                        failRepo.state.first { it.songId == song.id && !it.loading && it.documents.isNotEmpty() }
+                    }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertEquals(null, retried.message)
+                assertEquals(listOf("坏缓存恢复第一行", "坏缓存恢复第二行"), retried.lyrics.lines.map { it.text })
+                assertEquals(900L, retried.offsetMs)
+            } finally {
+                scope2?.cancel()
+                scope1.cancel()
+            }
+        }
+
+    @Test
+    fun corruptCacheWithoutAnyRecoverableSourceReportsReasonKeepsOffsetAndRecoversOnRetry(): Unit =
+        runBlocking {
+            val bytes = mp3WithId3Uslt("恢复后的歌词行")
+            val song = testSong(id = 812L, path = "corrupt_nosource.mp3", size = bytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            dao.save(
+                LyricsEntity(
+                    songId = song.id,
+                    fingerprint = "${song.size}:${song.modifiedMs}",
+                    documents = "[{\"candidate\":\"oops\"}]",
+                    selected = 0,
+                    offsetMs = 1_200L,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            val leaked = CopyOnWriteArrayList<Throwable>()
+            val sourceAvailable = AtomicBoolean(false)
+            val songFlow = MutableStateFlow<SongEntity?>(song)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + leakRecorder(leaked))
+            try {
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = songFlow,
+                        dao = dao,
+                        openTagFs = {
+                            if (!sourceAvailable.get()) throw IOException("source offline")
+                            MemoryTagFs(mapOf("corrupt_nosource.mp3" to bytes))
+                        },
+                        settings = SettingsState(providerOrder = emptyList(), enabledProviders = emptySet()),
+                    )
+                // 坏正文 + 来源不可用 + 无可用在线源：必须提示可重试原因、保住偏移且不写 24h 负缓存。
+                val failed = withTimeout(5_000) { repo.state.first { it.songId == song.id && !it.loading } }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertTrue("坏正文必须被原地清除", song.id in dao.clearedIds)
+                assertEquals(1_200L, failed.offsetMs)
+                assertTrue(failed.lyrics.lines.isEmpty())
+                assertEquals("内嵌歌词读取失败", failed.message)
+                assertEquals("", dao.row(song.id)?.documents)
+                assertEquals("", dao.row(song.id)?.fingerprint)
+                assertEquals(1_200L, dao.row(song.id)?.offsetMs)
+
+                // 来源恢复后 refresh：重试可恢复歌词且不再保留错误
+                sourceAvailable.set(true)
+                repo.refresh()
+                val recovered =
+                    withTimeout(5_000) {
+                        repo.state.first { it.songId == song.id && !it.loading && it.documents.isNotEmpty() }
+                    }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertEquals(null, recovered.message)
+                assertEquals(listOf("恢复后的歌词行"), recovered.lyrics.lines.map { it.text })
+                assertEquals(1_200L, recovered.offsetMs)
+
+                // 坏正文 + 无内嵌歌词且无在线源：没有其他失败原因时提示缓存损坏而非空结果
+                val plainSong = testSong(id = 814L, path = "corrupt_nolyric.mp3", size = 500L, hasLyrics = false)
+                dao.save(
+                    LyricsEntity(
+                        songId = plainSong.id,
+                        fingerprint = "${plainSong.size}:${plainSong.modifiedMs}",
+                        documents = "not-a-json",
+                        selected = 0,
+                        offsetMs = 0L,
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+                songFlow.value = plainSong
+                val plainFailed =
+                    withTimeout(5_000) { repo.state.first { it.songId == plainSong.id && !it.loading } }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertEquals("歌词缓存已损坏，暂时无法恢复歌词", plainFailed.message)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun cacheSaveFailureAtResolveCommitIsReportedWithoutCrashingAndRetryPersists(): Unit =
+        runBlocking {
+            val bytes = mp3WithId3Uslt("收尾写库失败行")
+            val song = testSong(id = 813L, path = "commit_fail.mp3", size = bytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            val leaked = CopyOnWriteArrayList<Throwable>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + leakRecorder(leaked))
+            try {
+                val failOnce = AtomicBoolean(true)
+                dao.beforeSave = { entity ->
+                    if (entity.songId == song.id && entity.documents.isNotEmpty() && failOnce.getAndSet(false)) {
+                        throw IllegalStateException("disk full on cache save")
+                    }
+                }
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = MutableStateFlow(song),
+                        dao = dao,
+                        openTagFs = { MemoryTagFs(mapOf("commit_fail.mp3" to bytes)) },
+                        settings = SettingsState(providerOrder = emptyList(), enabledProviders = emptySet()),
+                    )
+                // 收尾写缓存失败：任务边界吸收异常、退出 loading 并发布错误，不终止 appScope。
+                val failed = withTimeout(5_000) { repo.state.first { it.songId == song.id && !it.loading } }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertTrue(scope.isActive)
+                assertEquals("歌词加载失败", failed.message)
+                assertEquals(null, dao.row(song.id))
+
+                // 失败后控制入口仍可用，重试能写入缓存并清除错误
+                repo.refresh()
+                val recovered =
+                    withTimeout(5_000) {
+                        repo.state.first { it.songId == song.id && !it.loading && it.documents.isNotEmpty() }
+                    }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertEquals(null, recovered.message)
+                assertTrue(dao.row(song.id)!!.documents.contains("收尾写库失败行"))
+            } finally {
+                dao.beforeSave = null
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun nextCandidateDbWriteFailureIsVisibleRevertsSelectionAndSucceedsOnRetry(): Unit =
+        runBlocking {
+            val song = testSong(id = 821L, path = "cand.mp3", size = 400L, hasLyrics = false)
+            val dao = FakeLyricsDao()
+            dao.save(
+                LyricsEntity(
+                    songId = song.id,
+                    fingerprint = "${song.size}:${song.modifiedMs}",
+                    documents = cachedDocumentsJson("候选一", "候选二"),
+                    selected = 0,
+                    offsetMs = 0L,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            val leaked = CopyOnWriteArrayList<Throwable>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + leakRecorder(leaked))
+            try {
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = MutableStateFlow(song),
+                        dao = dao,
+                        openTagFs = { MemoryTagFs(emptyMap()) },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { repo.state.first { it.songId == song.id && !it.loading } }
+                val failOnce = AtomicBoolean(true)
+                dao.beforeSelect = { id, _ ->
+                    if (id == song.id && failOnce.getAndSet(false)) {
+                        throw IllegalStateException("select write failed")
+                    }
+                }
+                repo.nextCandidate()
+                awaitCondition { repo.state.value.message == "歌词切换保存失败" }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertTrue(scope.isActive)
+                assertEquals(0, repo.state.value.selected)
+                assertEquals(0, dao.row(song.id)?.selected)
+
+                // 失败后重试：切换成功并清除历史错误提示
+                repo.nextCandidate()
+                awaitCondition { dao.row(song.id)?.selected == 1 }
+                val switched = repo.state.value
+                assertEquals(1, switched.selected)
+                assertEquals(null, switched.message)
+                assertEquals(emptyList<Throwable>(), leaked)
+            } finally {
+                dao.beforeSelect = null
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun firstPlaceholderSaveFailureKeepsAcceptedOffsetVisibleAndAppliesItOnceOnRetry(): Unit =
+        runBlocking {
+            val bytes = mp3WithId3Uslt("首次占位失败行")
+            val song = testSong(id = 831L, path = "first.mp3", size = bytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            val leaked = CopyOnWriteArrayList<Throwable>()
+            val tagReadEntered = CompletableDeferred<Unit>()
+            val holdTagRead = CompletableDeferred<Unit>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + leakRecorder(leaked))
+            try {
+                val failOnce = AtomicBoolean(true)
+                dao.beforeSave = { entity ->
+                    if (entity.songId == song.id && entity.fingerprint.isEmpty() && failOnce.getAndSet(false)) {
+                        throw IllegalStateException("disk full on save")
+                    }
+                }
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = MutableStateFlow(song),
+                        dao = dao,
+                        openTagFs = {
+                            tagReadEntered.complete(Unit)
+                            holdTagRead.await()
+                            MemoryTagFs(mapOf("first.mp3" to bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { tagReadEntered.await() }
+                repo.offsetBy(300L)
+                awaitCondition { repo.state.value.message == "歌词偏移保存失败" }
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertEquals(300L, repo.state.value.offsetMs)
+                assertTrue(scope.isActive)
+
+                // 首次占位行 save 失败后仍未建行；重试调解必须只落一次库并使 UI 与库一致
+                holdTagRead.complete(Unit)
+                repo.offsetBy(250L)
+                awaitCondition { dao.row(song.id)?.offsetMs == 550L }
+                awaitCondition { repo.state.value.message == null }
+                assertEquals(550L, repo.state.value.offsetMs)
+                assertEquals(emptyList<Throwable>(), leaked)
+            } finally {
+                dao.beforeSave = null
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun cancellationPropagatesWithoutLeakingBoundaryErrorsAndNextSongLoadsCleanly(): Unit =
+        runBlocking {
+            val bytes = mp3WithId3Uslt("取消测试行")
+            val songA = testSong(id = 841L, path = "cancel_a.mp3", size = bytes.size.toLong(), hasLyrics = true)
+            val songB = testSong(id = 842L, path = "cancel_b.mp3", size = bytes.size.toLong(), hasLyrics = true)
+            val dao = FakeLyricsDao()
+            val leaked = CopyOnWriteArrayList<Throwable>()
+            val entered = CompletableDeferred<Unit>()
+            val hold = CompletableDeferred<Unit>()
+            val flow = MutableStateFlow<SongEntity?>(songA)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + leakRecorder(leaked))
+            try {
+                val repo =
+                    createRepo(
+                        scope = scope,
+                        songFlow = flow,
+                        dao = dao,
+                        openTagFs = { s ->
+                            if (s.id == songA.id) {
+                                entered.complete(Unit)
+                                hold.await()
+                            }
+                            MemoryTagFs(mapOf("cancel_b.mp3" to bytes))
+                        },
+                        settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                    )
+                withTimeout(5_000) { entered.await() }
+                flow.value = songB
+                val loadedB = withTimeout(5_000) { repo.state.first { it.songId == songB.id && !it.loading } }
+                hold.complete(Unit)
+                assertEquals(emptyList<Throwable>(), leaked)
+                assertEquals(listOf("取消测试行"), loadedB.lyrics.lines.map { it.text })
+                assertEquals(null, loadedB.message)
+                assertTrue(scope.isActive)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    private fun leakRecorder(leaked: MutableList<Throwable>): CoroutineExceptionHandler =
+        CoroutineExceptionHandler { _, throwable -> if (throwable !is CancellationException) leaked += throwable }
+
+    private fun cachedDocumentsJson(vararg texts: String): String =
+        LyricDocumentCodec.encode(
+            texts.mapIndexed { index, text ->
+                LyricDocument(
+                    LyricCandidate("embedded", "doc$index", "Twin", "Singer", 180_000L),
+                    Lyrics(listOf(LyricLine(0L, 1_000L, text)), synced = false),
+                )
+            },
+        )
 
     @Test
     fun nextCandidateBetweenEqualPageCountPlainCandidatesResetsPagingCleanly() =
@@ -1348,15 +1741,13 @@ class LyricsRepositoryTest {
                 val restarted = withTimeout(5_000) { repoRestart.state.first { it.songId == songA.id && !it.loading } }
                 assertEquals(500L, restarted.offsetMs)
 
-                // 5) 真实 DB 失败时显式报错且不静默丢失队列中增量
-                val dbErrors = CompletableDeferred<Throwable>()
+                // 5) 真实 DB 失败时在任务边界显式报错（不泄漏未捕获异常）且不静默丢失队列中增量
+                val leaked = CopyOnWriteArrayList<Throwable>()
                 val errScope =
                     CoroutineScope(
                         SupervisorJob() + Dispatchers.IO +
                             CoroutineExceptionHandler { _, throwable ->
-                                if (throwable !is CancellationException && !dbErrors.isCompleted) {
-                                    dbErrors.complete(throwable)
-                                }
+                                if (throwable !is CancellationException) leaked += throwable
                             },
                     )
                 try {
@@ -1376,12 +1767,15 @@ class LyricsRepositoryTest {
                         )
                     withTimeout(5_000) { repoErr.state.first { it.songId == songA.id && !it.loading } }
                     repoErr.offsetBy(100L)
-                    val err = withTimeout(5_000) { dbErrors.await() }
-                    assertEquals("disk full on offset", err.message)
-                    assertEquals("歌词偏移保存失败", repoErr.state.value.message)
-                    // 重试一次普通调节，上次失败未落盘的 +100L 仍一并生效（500 + 100 + 50 = 650）
+                    awaitCondition { repoErr.state.value.message == "歌词偏移保存失败" }
+                    assertEquals(600L, repoErr.state.value.offsetMs)
+                    assertEquals(emptyList<Throwable>(), leaked)
+                    assertTrue(errScope.isActive)
+                    // 重试一次普通调节，上次失败未落盘的 +100L 仍一并生效且只应用一次（500 + 100 + 50 = 650）
                     repoErr.offsetBy(50L)
                     awaitCondition { dao.row(songA.id)?.offsetMs == 650L }
+                    awaitCondition { repoErr.state.value.message == null }
+                    assertEquals(650L, repoErr.state.value.offsetMs)
                 } finally {
                     dao.beforeOffset = null
                     errScope.cancel()
@@ -1473,7 +1867,8 @@ class LyricsRepositoryTest {
                     )
                 val failed = withTimeout(5_000) { repo.state.first { it.songId == song1.id && !it.loading } }
                 assertEquals("歌词加载失败", failed.message)
-                awaitCondition { caughtErrors.any { it.message == "unexpected fs crash" } }
+                // 生产语义：appScope 无 CoroutineExceptionHandler，普通异常必须被任务边界吸收，不得泄漏
+                assertEquals(emptyList<Throwable>(), caughtErrors)
 
                 // 失败退出 loading 后：offsetBy 与 nextCandidate/refresh 都可用（不因 loading=true 死锁）
                 repo.offsetBy(150L)
@@ -1492,6 +1887,7 @@ class LyricsRepositoryTest {
                 val gen1Entered = CompletableDeferred<Unit>()
                 val gen1CrashNow = CompletableDeferred<Unit>()
                 val flowIso = MutableStateFlow<SongEntity?>(songIsoOld)
+                val isoWarnings = CopyOnWriteArrayList<String>()
                 val repoIso =
                     createRepo(
                         scope = scope,
@@ -1506,14 +1902,16 @@ class LyricsRepositoryTest {
                             MemoryTagFs(mapOf("ok2.mp3" to mp3Bytes))
                         },
                         settings = SettingsState(providerOrder = listOf("lrclib"), enabledProviders = emptySet()),
+                        warnLog = { tag, message -> isoWarnings += "$tag:$message" },
                     )
                 withTimeout(5_000) { gen1Entered.await() }
                 flowIso.value = song2
                 val settled2 = withTimeout(5_000) { repoIso.state.first { it.songId == song2.id && !it.loading } }
                 assertEquals(listOf("异常恢复第一行", "异常恢复第二行"), settled2.lyrics.lines.map { it.text })
                 gen1CrashNow.complete(Unit)
-                awaitCondition { caughtErrors.any { it.message == "late stale failure" } }
-                // 确认 song2 的状态未被旧任务 gen1 污染
+                awaitCondition { isoWarnings.any { it.contains("resolve failed for song=${songIsoOld.id}") } }
+                // 确认 song2 的状态未被旧任务 gen1 污染，且旧代失败同样不泄漏到 scope
+                assertEquals(emptyList<Throwable>(), caughtErrors)
                 assertEquals(song2.id, repoIso.state.value.songId)
                 assertFalse(repoIso.state.value.loading)
                 assertEquals(null, repoIso.state.value.message)
