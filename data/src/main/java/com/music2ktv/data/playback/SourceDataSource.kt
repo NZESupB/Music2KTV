@@ -6,21 +6,100 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
+import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.library.Library
+import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceFs
+import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.io.CachedSource
+import com.music2ktv.engine.io.RandomAccessSource
+import com.music2ktv.engine.io.RemoteReadObserver
+import com.music2ktv.engine.io.SongCacheKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
+import java.net.URI
 
-/** Media3 加载线程使用，URI 只含数据库歌曲 id，凭据不会出现在播放地址里。 */
-class SourceDataSource(
-    private val library: Library,
-    private val sources: SourceRepository,
+/** 提供给 [SourceDataSource] 的文件系统打开器，可透传整块或流式读取观测器。 */
+internal fun interface ObservedFsOpener {
+    fun open(
+        config: SourceConfig,
+        observer: RemoteReadObserver?,
+    ): SourceFs
+}
+
+/** Media3 加载线程使用，URI 只含数据库歌曲 id 与临时加载令牌，凭据不会出现在播放地址里。 */
+class SourceDataSource internal constructor(
+    private val loadSong: suspend (Long) -> SongEntity?,
+    private val loadConfig: suspend (Long) -> SourceConfig,
+    private val openObservedFs: ObservedFsOpener,
+    private val sessionOpener: ((Long?) -> RemoteReadSession?)? = null,
+    private val cancellation: SourceCancellation? = null,
 ) : BaseDataSource(true) {
+    internal constructor(
+        loadSong: suspend (Long) -> SongEntity?,
+        loadConfig: suspend (Long) -> SourceConfig,
+        openFs: (SourceConfig, ((Int) -> Unit)?) -> SourceFs,
+        sessionOpener: ((Long?) -> RemoteReadSession?)? = null,
+    ) : this(
+        loadSong = loadSong,
+        loadConfig = loadConfig,
+        openObservedFs =
+            ObservedFsOpener { config, observer ->
+                openFs(config, observer?.let { obs -> obs::onBytesRead })
+            },
+        sessionOpener = sessionOpener,
+    )
+
+    internal constructor(
+        library: Library,
+        sources: SourceRepository,
+        monitor: PlaybackBufferingMonitor,
+        cancellation: SourceCancellation? = null,
+    ) : this(
+        loadSong = library::song,
+        loadConfig = sources::config,
+        openObservedFs =
+            ObservedFsOpener { config, observer ->
+                sources.openFs(config, readObserver = observer)
+            },
+        sessionOpener = monitor::openRemoteSession,
+        cancellation = cancellation,
+    )
+
+    constructor(
+        library: Library,
+        sources: SourceRepository,
+        onRemoteBytesRead: ((Int) -> Unit)? = null,
+    ) : this(
+        loadSong = library::song,
+        loadConfig = sources::config,
+        openFs = sources::openFs,
+        sessionOpener =
+            onRemoteBytesRead?.let { callback ->
+                {
+                    object : RemoteReadSession {
+                        override fun beginReadCall(): Long = 1L
+
+                        override fun recordBytes(
+                            callEpoch: Long,
+                            bytes: Int,
+                        ) {
+                            callback(bytes)
+                        }
+
+                        override fun close() = Unit
+                    }
+                }
+            },
+    )
+
     private var fs: SourceFs? = null
     private var source: CachedSource? = null
+    private var randomSource: RandomAccessSource? = null
+    private var readSession: RemoteReadSession? = null
+    private val activeCallEpoch = ThreadLocal<Long>()
     private var uri: Uri? = null
     private var position = 0L
     private var remaining = 0L
@@ -28,23 +107,74 @@ class SourceDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
+        val result =
+            openRequest(
+                uriString = dataSpec.uri.toString(),
+                startPosition = dataSpec.position,
+                requestedLength = dataSpec.length,
+            )
+        uri = dataSpec.uri
+        opened = true
+        transferStarted(dataSpec)
+        return result
+    }
+
+    internal fun openRequest(
+        uriString: String,
+        startPosition: Long = 0L,
+        requestedLength: Long = C.LENGTH_UNSET.toLong(),
+    ): Long {
+        closeInternal()
         try {
-            val id = dataSpec.uri.lastPathSegment?.toLongOrNull() ?: throw IOException("无效歌曲地址")
-            val song = runBlocking(Dispatchers.IO) { library.song(id) } ?: throw IOException("歌曲已被移除")
-            val config = runBlocking(Dispatchers.IO) { sources.config(song.sourceId) }
-            val fileSystem = sources.openFs(config)
+            val (id, loadToken) = parseSongRequest(uriString) ?: throw IOException("无效歌曲地址")
+            val song = runBlocking(Dispatchers.IO) { loadSong(id) } ?: throw IOException("歌曲已被移除")
+            // 地址里的版本必须与当前数据库版本一致：文件被替换后继续用旧地址会混流
+            if (!SongCacheKey.matches(uriString, song.size, song.modifiedMs)) {
+                throw IOException("歌曲文件已更新，请重新点播该歌曲")
+            }
+            val config = runBlocking(Dispatchers.IO) { loadConfig(song.sourceId) }
+            val session = if (config is SourceConfig.Local) null else sessionOpener?.invoke(loadToken)
+            readSession = session
+            val observer: RemoteReadObserver? =
+                session?.let { boundSession ->
+                    object : RemoteReadObserver {
+                        override fun onBytesRead(bytes: Int) {
+                            val epoch = activeCallEpoch.get()
+                            if (epoch != null) boundSession.recordBytes(epoch, bytes)
+                        }
+
+                        override fun setBlockingReadInFlight(inFlight: Boolean) {
+                            val epoch = activeCallEpoch.get()
+                            if (epoch != null) boundSession.setBlockingReadInFlight(epoch, inFlight)
+                        }
+
+                        override fun onTimedBytesRead(
+                            bytes: Int,
+                            elapsedNs: Long,
+                        ) {
+                            val epoch = activeCallEpoch.get()
+                            if (epoch != null) boundSession.recordTimedBytes(epoch, bytes, elapsedNs)
+                        }
+                    }
+                }
+            val fileSystem = openObservedFs.open(config, observer)
             fs = fileSystem
-            source = CachedSource(fileSystem.openRandomAccess(song.path, song.size))
-            if (dataSpec.position > song.size) throw IOException("播放位置超过文件长度")
-            position = dataSpec.position
+            val opened = fileSystem.openRandomAccess(song.path, song.size, SourceReadIntent.PLAYBACK)
+            randomSource = opened
+            // 预取任务可从其他线程通过该句柄安全中断底层网络；Media3 数据源仍归本线程关闭
+            cancellation?.register(opened)
+            source = CachedSource(opened)
+            if (startPosition < 0 || startPosition > song.size) throw IOException("播放位置超过文件长度")
+            position = startPosition
             remaining =
-                if (dataSpec.length == C.LENGTH_UNSET.toLong()) song.size - position else minOf(dataSpec.length, song.size - position)
-            uri = dataSpec.uri
-            opened = true
-            transferStarted(dataSpec)
+                if (requestedLength == C.LENGTH_UNSET.toLong()) {
+                    song.size - position
+                } else {
+                    minOf(requestedLength, song.size - position)
+                }
             return remaining
         } catch (e: Exception) {
-            close()
+            closeInternal()
             if (e is IOException) throw e
             throw IOException("无法打开歌曲：${e.message}", e)
         }
@@ -57,12 +187,25 @@ class SourceDataSource(
     ): Int {
         if (length == 0) return 0
         if (remaining <= 0) return C.RESULT_END_OF_INPUT
-        val data = source?.readUpTo(position, minOf(length.toLong(), remaining).toInt()) ?: throw IOException("播放源未打开")
+        val currentSource = source ?: throw IOException("播放源未打开")
+        val session = readSession
+        val epoch = session?.beginReadCall()
+        if (epoch != null && epoch != PlaybackBufferingMonitor.INVALID_EPOCH) {
+            activeCallEpoch.set(epoch)
+        } else {
+            activeCallEpoch.remove()
+        }
+        val data =
+            try {
+                currentSource.readUpTo(position, minOf(length.toLong(), remaining).toInt())
+            } finally {
+                activeCallEpoch.remove()
+            }
         if (data.isEmpty()) return C.RESULT_END_OF_INPUT
         data.copyInto(buffer, offset)
         position += data.size
         remaining -= data.size
-        bytesTransferred(data.size)
+        if (opened) bytesTransferred(data.size)
         return data.size
     }
 
@@ -70,15 +213,64 @@ class SourceDataSource(
 
     override fun close() {
         try {
-            fs?.close()
+            closeInternal()
         } finally {
-            fs = null
-            source = null
             uri = null
             if (opened) {
                 opened = false
                 transferEnded()
             }
+        }
+    }
+
+    private fun closeInternal() {
+        activeCallEpoch.remove()
+        try {
+            readSession?.close()
+        } finally {
+            readSession = null
+            try {
+                source?.close()
+            } finally {
+                source = null
+                val opened = randomSource
+                randomSource = null
+                if (opened != null) cancellation?.unregister(opened)
+                try {
+                    fs?.close()
+                } finally {
+                    fs = null
+                }
+            }
+        }
+    }
+
+    companion object {
+        internal fun buildSongUri(
+            songId: Long,
+            loadToken: Long,
+            cacheTag: String? = null,
+        ): String = if (cacheTag == null) "ktv://song/$songId?load=$loadToken" else "ktv://song/$songId?load=$loadToken&v=$cacheTag"
+
+        internal fun parseSongRequest(uri: String): Pair<Long, Long?>? {
+            val parsed = runCatching { URI(uri) }.getOrNull() ?: return null
+            val id =
+                parsed.path
+                    ?.trim('/')
+                    ?.substringAfterLast('/')
+                    ?.toLongOrNull() ?: return null
+            val loadToken =
+                parsed.rawQuery
+                    ?.split('&')
+                    ?.firstNotNullOfOrNull { param ->
+                        val idx = param.indexOf('=')
+                        if (idx > 0 && param.substring(0, idx) == "load") {
+                            param.substring(idx + 1).toLongOrNull()
+                        } else {
+                            null
+                        }
+                    }
+            return id to loadToken
         }
     }
 }

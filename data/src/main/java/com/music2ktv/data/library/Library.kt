@@ -70,6 +70,8 @@ class Library(
 
     suspend fun song(id: Long): SongEntity? = db.songDao().get(id)
 
+    suspend fun knownSongs(sourceId: Long): List<KnownSong> = db.songDao().known(sourceId)
+
     fun queue(): Flow<List<QueueRow>> = db.queueDao().observe()
 
     /** 点歌，返回排队位置（1 起）。 */

@@ -9,22 +9,24 @@ import com.music2ktv.data.lan.LanOwner
 import com.music2ktv.data.lan.RepositoryLanActions
 import com.music2ktv.data.library.ArtworkRepository
 import com.music2ktv.data.library.Library
-import com.music2ktv.data.library.LibraryScanner
 import com.music2ktv.data.library.RoomSongStore
 import com.music2ktv.data.library.ScanManager
 import com.music2ktv.data.lyrics.LyricsRepository
+import com.music2ktv.data.playback.PlaybackCache
 import com.music2ktv.data.playback.PlaybackEngine
 import com.music2ktv.data.playback.PlaybackOwner
 import com.music2ktv.data.security.KeystoreCredentialCipher
 import com.music2ktv.data.settings.Preferences
+import com.music2ktv.data.source.SourceEditCoordinator
+import com.music2ktv.data.source.SourceMaintenance
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageMonitor
 import com.music2ktv.data.source.StorageVolumeInfo
 import com.music2ktv.data.source.StorageVolumes
-import com.music2ktv.data.template.TemplateRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** 手写依赖容器：进程内单例，生命周期与 Application 一致。 */
 class AppContainer(
@@ -34,25 +36,66 @@ class AppContainer(
     private val db = MusicDatabase.create(context)
     val library = Library(db)
     val sources = SourceRepository(db, KeystoreCredentialCipher(), context = context)
-    val scans = ScanManager(appScope, sources, LibraryScanner(RoomSongStore(db)))
+    val scans =
+        ScanManager(
+            scope = appScope,
+            store = RoomSongStore(db),
+            loadConfig = sources::config,
+            openFs = { config -> sources.openFs(config) },
+            recordScan = sources::recordScan,
+        )
     val storage = StorageMonitor(context, appScope, sources, scans) { playback }
-    val playback by lazy { PlaybackEngine(context, appScope, library, sources) }
     val preferences = Preferences(context)
+    val playbackCache by lazy { PlaybackCache(context, preferences) }
+    val playback by lazy { PlaybackEngine(context, appScope, library, sources, playbackCache, preferences) }
+
+    /** 源编辑/删除的提交后编排（G6）：验证可取消、提交后维护与重扫由门禁内受控收尾完成。 */
+    val sourceEdits by lazy {
+        SourceEditCoordinator(
+            repository = sources,
+            scans = scans,
+            maintenance =
+                object : SourceMaintenance {
+                    // 旧 key 来自提交事务内、删除旧行之前的快照；此处**不能**重新查询歌曲表
+                    // （身份变化时旧行已删除，重查恒为空，旧缓存会一直残留）。
+                    override suspend fun afterEdit(
+                        sourceId: Long,
+                        identityChanged: Boolean,
+                        staleCacheKeys: List<String>,
+                    ) {
+                        val retired = playback.sourceEdited(sourceId)
+                        if (identityChanged) playback.evictCache(staleCacheKeys, retired)
+                    }
+
+                    override suspend fun afterDelete(
+                        sourceId: Long,
+                        staleCacheKeys: List<String>,
+                    ) {
+                        val retired = playback.sourceDeleted(sourceId)
+                        playback.evictCache(staleCacheKeys, retired)
+                    }
+                },
+        )
+    }
     val lyrics by lazy { LyricsRepository(appScope, playback, sources, db.lyricsDao(), preferences) }
-    val templates by lazy { TemplateRepository(db, preferences, appScope) }
     val artwork by lazy { ArtworkRepository(context, sources) }
     val microphone by lazy { MicrophoneMonitor(context, appScope) }
     val lan by lazy {
         LanController(
             context,
             appScope,
-            RepositoryLanActions(library, sources, scans, playback, lyrics, templates, preferences) {
+            RepositoryLanActions(library, sources, scans, playback, lyrics) {
                 if (StorageVolumes.hasAccess(context)) storageVolumes() else emptyList()
             },
         )
     }
 
     fun storageVolumes(): List<StorageVolumeInfo> = StorageVolumes.list(context)
+
+    init {
+        // SimpleCache 首次创建要读盘重建索引，预热到 IO 线程，避免首次播放阻塞主线程
+        appScope.launch(Dispatchers.IO) { runCatching { playbackCache.simpleCache() } }
+    }
 }
 
 class Music2KtvApp :

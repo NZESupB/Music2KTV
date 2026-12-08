@@ -24,9 +24,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,14 +44,17 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
-import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.playback.PlaybackState
-import com.music2ktv.engine.template.LyricLayout
-import com.music2ktv.engine.template.SongInfoPosition
+import com.music2ktv.engine.io.BufferingSpeedTracker
+import com.music2ktv.engine.io.DownloadProgress
+import com.music2ktv.engine.ktv.LyricFont
+import com.music2ktv.engine.ktv.LyricLayoutMetrics
+import com.music2ktv.engine.ktv.PlainLyricPagingState
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.CapsuleButton
@@ -64,10 +67,9 @@ import com.music2ktv.ui.ktv.KtvScene
 import com.music2ktv.ui.ktv.rememberArtwork
 import com.music2ktv.ui.theme.Palette
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlin.math.abs
 import android.view.KeyEvent as AndroidKeyEvent
 
-private enum class PlaybackOverlay { NONE, CONTROLS, QUICK, EXIT }
+private enum class PlaybackOverlay { NONE, CONTROLS, QUICK, HOME }
 
 private val StaticZeroLevels = MutableStateFlow(List(32) { 0f })
 
@@ -94,13 +96,17 @@ fun rememberPlaybackPosition(state: PlaybackState): () -> Long {
 fun KtvScreen(
     vm: MainViewModel,
     onExit: () -> Unit,
-    onEditor: () -> Unit,
     onPhone: () -> Unit,
 ) {
     val playback by vm.playback.collectAsStateWithLifecycle()
     val lyric by vm.lyrics.collectAsStateWithLifecycle()
-    val template by vm.template.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val download =
+        DownloadProgress.describe(
+            bytesPerSec = playback.downloadBytesPerSec,
+            cachedBytes = playback.cachedBytes,
+            contentBytes = playback.song?.size ?: 0L,
+        )
     val animateScene = settings.animations && playback.playing
     val levels by remember(animateScene) {
         if (animateScene) vm.levels else StaticZeroLevels
@@ -109,26 +115,23 @@ fun KtvScreen(
     val lan by vm.lan.state.collectAsStateWithLifecycle()
     val isTouch = LocalIsTouch.current
     val density = LocalDensity.current
-    var topHudReserveDp by remember { mutableFloatStateOf(0f) }
-    var topEndQrReserveDp by remember { mutableFloatStateOf(0f) }
+    var qrWidthDp by remember { mutableFloatStateOf(0f) }
+    var qrHeightDp by remember { mutableFloatStateOf(0f) }
     var bottomHudReserveDp by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(template.songInfoPosition) {
-        if (template.songInfoPosition != SongInfoPosition.TOP) topHudReserveDp = 0f
-    }
-    val artwork by rememberArtwork(
-        vm.artwork,
-        playback.song,
-        template.background,
-        loadCover = template.lyric.layout == LyricLayout.SIDE_COVER,
-    )
+    val artwork by rememberArtwork(vm.artwork, playback.song)
     val position = rememberPlaybackPosition(playback)
     var overlay by remember { mutableStateOf(PlaybackOverlay.NONE) }
-    var plainOffset by remember(playback.song?.id) { mutableIntStateOf(0) }
+    var pagingState by remember { mutableStateOf(PlainLyricPagingState()) }
+    val effectivePaging = pagingState.syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+    SideEffect {
+        if (pagingState != effectivePaging) pagingState = effectivePaging
+    }
+    var displayNotice by remember(playback.song?.id, lyric.selected, lyric.lyrics) { mutableStateOf<String?>(null) }
     val root = remember { FocusRequester() }
     var longPress by remember { mutableStateOf(false) }
     LaunchedEffect(overlay, isTouch) { if (!isTouch && overlay == PlaybackOverlay.NONE) root.requestFocus() }
     BackHandler {
-        overlay = if (overlay == PlaybackOverlay.NONE) PlaybackOverlay.EXIT else PlaybackOverlay.NONE
+        overlay = if (overlay == PlaybackOverlay.NONE) PlaybackOverlay.HOME else PlaybackOverlay.NONE
     }
     val keys =
         Modifier.onPreviewKeyEvent { event ->
@@ -169,20 +172,14 @@ fun KtvScreen(
                     true
                 }
                 overlay == PlaybackOverlay.NONE &&
-                    !lyric.lyrics.synced &&
+                    effectivePaging.active &&
                     code in listOf(AndroidKeyEvent.KEYCODE_DPAD_UP, AndroidKeyEvent.KEYCODE_DPAD_DOWN) -> {
                     if (down) {
-                        plainOffset =
-                            (
-                                plainOffset +
-                                    if (code ==
-                                        AndroidKeyEvent.KEYCODE_DPAD_UP
-                                    ) {
-                                        -1
-                                    } else {
-                                        1
-                                    }
-                            ).coerceIn(0, (lyric.lyrics.lines.size - 1).coerceAtLeast(0))
+                        val delta = if (code == AndroidKeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                        pagingState =
+                            pagingState
+                                .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                                .step(delta)
                     }
                     true
                 }
@@ -190,34 +187,42 @@ fun KtvScreen(
             }
         }
     val pairingUrl = lan.urls.firstOrNull()
-    val qrUrl = if (template.showQrCode && overlay == PlaybackOverlay.NONE) pairingUrl else null
-    val touchTopEndQr = qrUrl != null && isTouch
+    val qrUrl = if (overlay == PlaybackOverlay.NONE) pairingUrl else null
+    val songTitle = playback.song?.title ?: "队列已唱完"
+    val songArtist = "${playback.song?.artist ?: "请选择歌曲"}${playback.singer?.let { " · $it 点" }.orEmpty()}"
+
     KtvScene(
-        template,
-        lyric.lyrics,
-        { position() + lyric.offsetMs },
-        levels,
+        songTitle = songTitle,
+        songArtist = songArtist,
+        lyrics = lyric.lyrics,
+        positionMs = { position() + lyric.offsetMs },
+        levels = levels,
+        lyricFontSizeSp = settings.lyricFontSizeSp,
+        lyricFont = settings.lyricFont,
+        showTranslation = settings.showTranslation,
         modifier =
             Modifier
                 .fillMaxSize()
                 .then(keys)
                 .focusRequester(root)
-                .focusable(),
-        bitmap = artwork.bitmap,
+                .focusable(enabled = overlay == PlaybackOverlay.NONE),
         cover = artwork.cover,
         ambient = artwork.ambient,
         animate = animateScene,
-        plainOffset = plainOffset,
-        isPreview = false,
-        topHudReserveDp = topHudReserveDp,
+        plainOffset = effectivePaging.pageIndex,
+        lyricCandidateKey = Triple(playback.song?.id, lyric.selected, lyric.lyrics),
+        onPlainPageCount = { count ->
+            pagingState =
+                pagingState
+                    .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                    .updatePageCount(count)
+        },
+        onDisplayNotice = { displayNotice = it },
         bottomHudReserveDp = bottomHudReserveDp,
-        topEndReserveDp = if (touchTopEndQr) topEndQrReserveDp else 0f,
+        topEndQrWidthDp = if (qrUrl != null) qrWidthDp else 0f,
+        topEndQrHeightDp = if (qrUrl != null) qrHeightDp else 0f,
     ) {
         if (isTouch) {
-            // 仅置于背景与歌词之上、底部栏与浮层之下，避免吞掉控制按钮与进度条指针事件；
-            // 纯文本垂直翻行放在独立 pointerInput 中消费拖动事件，从而自然取消背景 tap，不改变浮层状态
-            val plainLinesCount = lyric.lyrics.lines.size
-            val enablePlainSwipe = !lyric.lyrics.synced && plainLinesCount > 0
             Box(
                 Modifier
                     .fillMaxSize()
@@ -228,41 +233,39 @@ fun KtvScreen(
                                     when (overlay) {
                                         PlaybackOverlay.NONE -> PlaybackOverlay.CONTROLS
                                         PlaybackOverlay.CONTROLS, PlaybackOverlay.QUICK -> PlaybackOverlay.NONE
-                                        PlaybackOverlay.EXIT -> PlaybackOverlay.EXIT
+                                        PlaybackOverlay.HOME -> PlaybackOverlay.HOME
                                     }
                             },
                             onLongPress = {
                                 if (overlay == PlaybackOverlay.NONE) overlay = PlaybackOverlay.QUICK
                             },
                         )
-                    }.pointerInput(enablePlainSwipe, plainLinesCount) {
-                        if (!enablePlainSwipe) return@pointerInput
+                    }.pointerInput(effectivePaging.active, playback.song?.id, lyric.selected, lyric.lyrics) {
+                        if (!effectivePaging.active) return@pointerInput
                         val thresholdPx = 48.dp.toPx()
                         var totalDrag = 0f
-                        var flipped = false
                         detectVerticalDragGestures(
-                            onDragStart = {
-                                totalDrag = 0f
-                                flipped = false
-                            },
+                            onDragStart = { totalDrag = 0f },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
                                 totalDrag += dragAmount
-                                if (!flipped && abs(totalDrag) >= thresholdPx) {
-                                    // 上滑（totalDrag < 0）向下翻一行，下滑（totalDrag > 0）向上翻一行
-                                    val delta = if (totalDrag < 0f) 1 else -1
-                                    plainOffset = (plainOffset + delta).coerceIn(0, (plainLinesCount - 1).coerceAtLeast(0))
-                                    flipped = true
+                                while (totalDrag <= -thresholdPx) {
+                                    pagingState =
+                                        pagingState
+                                            .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                                            .step(1)
+                                    totalDrag += thresholdPx
+                                }
+                                while (totalDrag >= thresholdPx) {
+                                    pagingState =
+                                        pagingState
+                                            .syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
+                                            .step(-1)
+                                    totalDrag -= thresholdPx
                                 }
                             },
-                            onDragEnd = {
-                                totalDrag = 0f
-                                flipped = false
-                            },
-                            onDragCancel = {
-                                totalDrag = 0f
-                                flipped = false
-                            },
+                            onDragEnd = { totalDrag = 0f },
+                            onDragCancel = { totalDrag = 0f },
                         )
                     },
             )
@@ -273,45 +276,19 @@ fun KtvScreen(
         val verticalEdgePad = if (isTouch) 12.dp else 27.dp
         Box(Modifier.fillMaxSize().then(hudInsets)) {
             if (qrUrl != null) {
-                if (touchTopEndQr) {
-                    Column(
-                        Modifier
-                            .align(Alignment.TopEnd)
-                            .onSizeChanged { topEndQrReserveDp = with(density) { it.height.toDp().value } }
-                            .padding(top = verticalEdgePad, end = horizontalEdgePad),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        PairingQr(qrUrl, Modifier.size(56.dp))
-                        Text("扫码点歌", style = MaterialTheme.typography.labelMedium)
-                    }
-                } else {
-                    val qrBottomPad = maxOf(110f, bottomHudReserveDp + 8f).dp
-                    Column(
-                        Modifier.align(Alignment.BottomStart).padding(start = horizontalEdgePad, bottom = qrBottomPad),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        PairingQr(qrUrl, Modifier.size(76.dp))
-                        Text("扫码点歌", style = MaterialTheme.typography.bodyMedium)
-                    }
+                Column(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = verticalEdgePad, end = horizontalEdgePad)
+                        .onSizeChanged {
+                            qrWidthDp = with(density) { it.width.toDp().value }
+                            qrHeightDp = with(density) { it.height.toDp().value }
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    PairingQr(qrUrl, Modifier.size(if (isTouch) 56.dp else 68.dp))
+                    Text("扫码点歌", style = MaterialTheme.typography.labelMedium)
                 }
-            }
-            if (template.songInfoPosition == SongInfoPosition.TOP) {
-                SongInfoRow(
-                    playback = playback,
-                    next = next,
-                    showNextSong = template.showNextSong,
-                    isTouch = isTouch,
-                    modifier =
-                        Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .onSizeChanged { topHudReserveDp = with(density) { it.height.toDp().value } }
-                            .padding(
-                                start = horizontalEdgePad,
-                                end = if (touchTopEndQr) horizontalEdgePad + 72.dp else horizontalEdgePad,
-                                top = verticalEdgePad,
-                            ),
-                )
             }
             Column(
                 Modifier
@@ -321,54 +298,74 @@ fun KtvScreen(
                     .padding(start = horizontalEdgePad, end = horizontalEdgePad, bottom = verticalEdgePad),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (template.songInfoPosition == SongInfoPosition.BOTTOM) {
-                    SongInfoRow(
-                        playback = playback,
-                        next = next,
-                        showNextSong = template.showNextSong,
-                        isTouch = isTouch,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                val banner =
+                    resolveKtvStatusBanner(
+                        playbackError = playback.error,
+                        buffering = playback.buffering,
+                        download = download,
+                        downloadError = playback.downloadError,
+                        lyricLoading = lyric.loading,
+                        lyricMessage = lyric.message,
+                        displayNotice = displayNotice,
+                        artworkError = artwork.error,
+                        lanError = lan.error,
                     )
-                }
-                val status =
-                    playback.error ?: if (playback.buffering) {
-                        "正在缓冲…"
-                    } else if (lyric.loading) {
-                        "正在查找歌词…"
-                    } else {
-                        lyric.message
-                    }
-                val lanFailure = if (status == null && artwork.error == null) lan.error?.let { "手机点歌启动失败：$it" } else null
-                val detail = status ?: artwork.error ?: lanFailure
-                if (detail != null) {
+                if (banner != null) {
                     Text(
-                        detail,
+                        banner.text,
                         style = MaterialTheme.typography.bodyMedium,
                         color =
-                            if (playback.error != null || lanFailure != null) {
-                                Palette.Danger
-                            } else {
-                                Palette.InkDim
+                            when (banner.tone) {
+                                KtvStatusTone.DANGER -> Palette.Danger
+                                KtvStatusTone.WARNING -> Palette.Amber
+                                KtvStatusTone.MUTED -> Palette.InkDim
                             },
                     )
+                }
+                // 缓冲速度持续显示：播放中与暂停回填期间都展示真实载荷速率，无传输时明确显示 0 / 已缓存
+                val downloadLabel =
+                    when (download) {
+                        DownloadProgress.Cached -> "已缓存"
+                        is DownloadProgress.Transferring ->
+                            "下载 " + BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)
+                        DownloadProgress.Idle -> ""
+                    }
+                if (downloadLabel.isNotEmpty() && !playback.buffering && playback.error == null) {
+                    Text(downloadLabel, style = MaterialTheme.typography.labelMedium, color = Palette.InkDim, maxLines = 1)
                 }
                 var dragFraction by remember(playback.queueId) { mutableStateOf<Float?>(null) }
                 val latestDurationMs by rememberUpdatedState(playback.durationMs)
                 val shownPositionMs = dragFraction?.let { (it * playback.durationMs).toLong() } ?: playback.positionMs
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val vocalLabel = if (playback.vocalCut) "简易消人声" else "原唱"
+                    val nextLabel =
+                        if (!isTouch) {
+                            " · " + (next?.let { "下一首：${it.title}" } ?: "没有待唱歌曲")
+                        } else {
+                            ""
+                        }
                     Text(
-                        "${formatDuration(shownPositionMs)} / ${formatDuration(playback.durationMs)}",
+                        "${formatDuration(shownPositionMs)} / ${formatDuration(playback.durationMs)} · $vocalLabel$nextLabel",
                         style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     Text(
-                        if (!lyric.lyrics.synced && lyric.lyrics.lines.isNotEmpty()) {
-                            if (isTouch) "纯文本歌词 · 上下滑动翻行" else "纯文本歌词 · ↑↓翻行"
+                        if (effectivePaging.active) {
+                            val hintAction = if (isTouch) "上下滑动翻页" else "↑↓翻页"
+                            "纯文本歌词 ${effectivePaging.shownPageNumber}/${effectivePaging.pageCount} · $hintAction"
                         } else if (isTouch) {
                             "轻触控制 · 长按快捷设置 · 拖动进度条"
                         } else {
                             "OK 控制 · ←→ 5 秒 · 菜单 快捷设置"
                         },
                         style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
                     )
                 }
                 if (isTouch) {
@@ -444,9 +441,7 @@ fun KtvScreen(
                             CapsuleButton(
                                 if (playback.playing) {
                                     "暂停"
-                                } else if (playback.error !=
-                                    null
-                                ) {
+                                } else if (playback.error != null) {
                                     "重试"
                                 } else {
                                     "播放"
@@ -458,7 +453,7 @@ fun KtvScreen(
                             CapsuleButton(if (playback.vocalCut) "恢复原唱" else "消人声", { vm.player.setVocalCut(!playback.vocalCut) })
                             CapsuleButton("重唱", vm.player::restart)
                             CapsuleButton("更多", { overlay = PlaybackOverlay.QUICK })
-                            if (isTouch) CapsuleButton("离开", { overlay = PlaybackOverlay.EXIT })
+                            if (isTouch) CapsuleButton("返回主页", { overlay = PlaybackOverlay.HOME })
                             CapsuleButton("收起", { overlay = PlaybackOverlay.NONE })
                         }
                     }
@@ -466,46 +461,78 @@ fun KtvScreen(
                 PlaybackOverlay.QUICK -> {
                     val focus = rememberFocusOn(Unit)
                     GlassPanel(
-                        Modifier.align(Alignment.CenterEnd).padding(end = if (isTouch) 20.dp else 48.dp).width(294.dp),
+                        Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(top = verticalEdgePad, bottom = verticalEdgePad, end = horizontalEdgePad)
+                            .width(332.dp),
                         style = GlassStyles.Sheet,
                     ) {
                         Column(
-                            Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(9.dp),
+                            Modifier.padding(horizontal = 16.dp, vertical = 14.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text("快捷设置", style = MaterialTheme.typography.titleMedium)
-                            CapsuleButton(
-                                if (playback.vocalCut) "简易消人声 · 开" else "原唱",
-                                { vm.player.setVocalCut(!playback.vocalCut) },
-                                Modifier.focusRequester(focus),
-                            )
-                            CapsuleButton("模板 · ${template.name}", vm::cycleTemplate)
-                            CapsuleButton("编辑模板", onEditor)
-                            Text("歌词偏移 ${lyric.offsetMs}ms · 正值提前", style = MaterialTheme.typography.bodyMedium)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("快捷设置", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                                CapsuleButton("关闭", { overlay = PlaybackOverlay.NONE })
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CapsuleButton(
+                                    if (playback.vocalCut) "消人声 · 开" else "原唱",
+                                    { vm.player.setVocalCut(!playback.vocalCut) },
+                                    Modifier.focusRequester(focus),
+                                )
+                                CapsuleButton(
+                                    "翻译 · ${if (settings.showTranslation) "开" else "关"}",
+                                    { vm.setShowTranslation(!settings.showTranslation) },
+                                    selected = settings.showTranslation,
+                                )
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "字号 ${settings.lyricFontSizeSp}sp",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                CapsuleButton("−", {
+                                    vm.setLyricFontSize(settings.lyricFontSizeSp - LyricLayoutMetrics.FONT_SIZE_STEP_SP)
+                                })
+                                CapsuleButton("+", {
+                                    vm.setLyricFontSize(settings.lyricFontSizeSp + LyricLayoutMetrics.FONT_SIZE_STEP_SP)
+                                })
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CapsuleButton("字体 · ${lyricFontLabel(settings.lyricFont)}", vm::cycleLyricFont)
+                                CapsuleButton("换一个歌词", vm.lyricRepository::nextCandidate)
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("偏移 ${lyric.offsetMs}ms", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                                 CapsuleButton("−100ms", { vm.lyricRepository.offsetBy(-100) })
                                 CapsuleButton("+100ms", { vm.lyricRepository.offsetBy(100) })
                             }
-                            CapsuleButton("换一个歌词", vm.lyricRepository::nextCandidate)
-                            CapsuleButton("重新查找歌词", vm.lyricRepository::refresh)
-                            CapsuleButton("手机点歌", onPhone)
-                            CapsuleButton("关闭", { overlay = PlaybackOverlay.NONE })
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CapsuleButton("重新查找歌词", vm.lyricRepository::refresh)
+                                CapsuleButton("手机点歌", onPhone)
+                            }
                         }
                     }
                 }
-                PlaybackOverlay.EXIT -> {
+                PlaybackOverlay.HOME -> {
                     val focus = rememberFocusOn(Unit)
                     GlassPanel(Modifier.align(Alignment.Center), style = GlassStyles.Sheet) {
                         Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Text("离开演唱画面？", style = MaterialTheme.typography.titleMedium)
-                            Text("返回点歌可继续点歌，音乐保持播放。", style = MaterialTheme.typography.bodyMedium)
+                            Text("返回主页？", style = MaterialTheme.typography.titleMedium)
+                            Text("回到点歌主界面，演唱继续播放。", style = MaterialTheme.typography.bodyMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 CapsuleButton("继续演唱", { overlay = PlaybackOverlay.NONE }, Modifier.focusRequester(focus))
-                                CapsuleButton("返回点歌", onExit)
-                                CapsuleButton("暂停并返回", {
-                                    vm.player.stop()
-                                    onExit()
-                                })
+                                CapsuleButton("返回主页", onExit)
                             }
                         }
                     }
@@ -515,34 +542,47 @@ fun KtvScreen(
     }
 }
 
-@Composable
-private fun SongInfoRow(
-    playback: PlaybackState,
-    next: QueueRow?,
-    showNextSong: Boolean,
-    isTouch: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    Row(modifier, horizontalArrangement = Arrangement.SpaceBetween) {
-        Column(Modifier.weight(1f)) {
-            Text(playback.song?.title ?: "队列已唱完", style = MaterialTheme.typography.titleLarge, maxLines = 1)
-            Text(
-                "${playback.song?.artist ?: "请选择歌曲"}${playback.singer?.let { " · $it 点" }.orEmpty()}",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        }
-        if (!isTouch) {
-            Column(horizontalAlignment = Alignment.End, modifier = Modifier.width(260.dp)) {
-                Text(if (playback.vocalCut) "简易消人声" else "原唱", color = Palette.Cyan)
-                if (showNextSong) {
-                    Text(
-                        next?.let { "下一首：${it.title}${it.singer?.let { singer -> " · $singer" }.orEmpty()}" } ?: "没有待唱歌曲",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Palette.InkDim,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
+private fun lyricFontLabel(font: LyricFont): String =
+    when (font) {
+        LyricFont.SANS -> "黑体"
+        LyricFont.SERIF -> "衬线"
+        LyricFont.MONOSPACE -> "等宽"
     }
+
+internal enum class KtvStatusTone { MUTED, WARNING, DANGER }
+
+internal data class KtvStatusBanner(
+    val text: String,
+    val tone: KtvStatusTone,
+)
+
+internal fun resolveKtvStatusBanner(
+    playbackError: String?,
+    buffering: Boolean,
+    download: DownloadProgress,
+    downloadError: String? = null,
+    lyricLoading: Boolean,
+    lyricMessage: String?,
+    displayNotice: String?,
+    artworkError: String?,
+    lanError: String?,
+): KtvStatusBanner? {
+    if (playbackError != null) return KtvStatusBanner(playbackError, KtvStatusTone.DANGER)
+    if (buffering) {
+        val speed =
+            when (download) {
+                is DownloadProgress.Transferring -> BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)
+                DownloadProgress.Cached -> "已缓存"
+                DownloadProgress.Idle -> ""
+            }
+        return KtvStatusBanner(if (speed.isNotEmpty()) "正在缓冲 · $speed" else "正在缓冲…", KtvStatusTone.MUTED)
+    }
+    if (lyricLoading) return KtvStatusBanner("正在查找歌词…", KtvStatusTone.MUTED)
+    val lyricCombined = listOfNotNull(displayNotice, lyricMessage).joinToString(" · ").ifEmpty { null }
+    if (lyricCombined != null) {
+        return KtvStatusBanner(lyricCombined, if (displayNotice != null) KtvStatusTone.WARNING else KtvStatusTone.MUTED)
+    }
+    if (downloadError != null) return KtvStatusBanner("缓存未完成：$downloadError", KtvStatusTone.WARNING)
+    if (artworkError != null) return KtvStatusBanner(artworkError, KtvStatusTone.MUTED)
+    return lanError?.let { KtvStatusBanner("手机点歌启动失败：$it", KtvStatusTone.DANGER) }
 }

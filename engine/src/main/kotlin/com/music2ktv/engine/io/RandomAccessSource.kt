@@ -1,10 +1,16 @@
 package com.music2ktv.engine.io
 
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.EOFException
 
-/** 可随机读取的字节源；本地文件、SMB、WebDAV(Range) 都实现它，供标签解析按需读取文件头。 */
-interface RandomAccessSource {
+/**
+ * 可随机读取的字节源；本地文件、SMB、WebDAV(Range) 都实现它，供标签解析按需读取文件头。
+ *
+ * 只需实现 [read]；顺序流式的远程实现（[com.music2ktv.engine.io] 之外的 WebDAV）会持有已打开的响应，
+ * 必须实现 [close]，调用方读完即释放，避免整个扫描过程中堆积连接。
+ */
+interface RandomAccessSource : Closeable {
     /** 总长度；未知时为 -1。 */
     val length: Long
 
@@ -15,6 +21,15 @@ interface RandomAccessSource {
         offset: Int,
         length: Int,
     ): Int
+
+    /**
+     * 线程安全的中断：可从任意线程调用，仅撤销底层 I/O 阻塞（OkHttp Call.cancel / SMB 句柄），
+     * 不释放资源；最终 [close] 由读取方（IO owner）完成。默认无操作。
+     */
+    fun cancel() = Unit
+
+    /** 释放底层资源；默认无操作。 */
+    override fun close() = Unit
 }
 
 class ByteArraySource(
@@ -43,7 +58,7 @@ class CachedSource(
     private val source: RandomAccessSource,
     private val blockSize: Int = 64 * 1024,
     private val maxBlocks: Int = 8,
-) {
+) : Closeable {
     val length: Long get() = source.length
 
     private val blocks =
@@ -95,4 +110,9 @@ class CachedSource(
             }
             if (filled == blockSize) buf else buf.copyOf(filled)
         }
+
+    override fun close() {
+        blocks.clear()
+        source.close()
+    }
 }

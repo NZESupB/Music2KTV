@@ -9,15 +9,15 @@
 | GET | `/api/songs` | `q`（≤100 字符）、`limit`、`offset` | 返回数组：`id/title/artist/durationMs/format/hasLyrics/source` |
 | GET | `/api/queue` | – | 数组：`id/songId/title/artist/singer` |
 | POST | `/api/queue` | body `{songId, singer?}` | 返回 `{position}`；`songId` 不存在 → 404“歌曲已不存在”；`singer` 截断 24 字符 |
-| GET | `/api/state` | – | `queueId/title/artist/playing/buffering/positionMs/durationMs/vocalCut/error/templateId/lyricOffsetMs` |
+| GET | `/api/state` | – | `queueId/title/artist/playing/buffering/bufferingBytesPerSec/positionMs/durationMs/vocalCut/error/lyricOffsetMs` |
 | POST | `/api/queue/{id}/top` | – | 置顶 |
 | DELETE | `/api/queue/{id}` | – | 从队列移除 |
-| POST | `/api/control/{action}` | 视 action | `play` / `pause` / `next` / `restart` / `seek`(`deltaMs` 夹取 ±30_000) / `vocal`(`enabled` 缺省取反) / `lyrics-next` / `lyrics-refresh` / `offset`(`deltaMs` 夹取 ±1_000) / `template`(`id` 必须在模板表里) |
+| POST | `/api/control/{action}` | 视 action | `play` / `pause` / `next` / `restart` / `seek`(`deltaMs` 夹取 ±30_000) / `vocal`(`enabled` 缺省取反) / `lyrics-next` / `lyrics-refresh` / `offset`(`deltaMs` 夹取 ±1_000) |
 | GET | `/api/sources` | – | `sources[]` + `volumes[]`（`name/path`，不含密码） |
 | POST | `/api/sources` | `{name,type,url|host+port+share|path,username,password,domain}` | 先连接测试 `sources.openFs(config).use { it.list("") }` 通过才 `add` 并触发扫描 |
 | POST | `/api/sources/{id}/scan` | – | 触发重扫 |
-| GET | `/api/templates` | – | 数组，元素为 `TemplateCodec.encode` 结果 |
-| PUT | `/api/templates` | body 为模板 JSON | 导入为新模板，返回 `{id,name}` |
+
+`bufferingBytesPerSec` 说明：整数 bytes/s（可为 `null`），仅在活跃远程源（WebDAV / SMB）处于真实缓冲且已确认最近有效网络下载速率时返回正整数；未缓冲、本地源、首个阻塞块尚未返回前、超过停滞阈值或 seek / 暂停 / 切歌 / 报错后返回 `null`。`CachedSource` 内存缓存命中不触发远程读取观测，不会产生新样本或重置已有速率窗口，已发布速率按常规发布节拍与停滞超时规则保持或失效。
 
 ## 参数校验规则（服务器侧）
 

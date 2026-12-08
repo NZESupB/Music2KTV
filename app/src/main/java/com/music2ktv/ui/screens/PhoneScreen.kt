@@ -65,7 +65,7 @@ fun PhoneScreen(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("1. 手机与电视连接同一 Wi-Fi / 局域网\n2. 扫描二维码，在浏览器中打开\n3. 填写昵称，即可搜索与点歌", style = MaterialTheme.typography.bodyLarge)
                     Text(url.substringBefore('#'), style = MaterialTheme.typography.bodyMedium)
-                    Text("还可在手机上配置 WebDAV / SMB、导入和导出模板。", style = MaterialTheme.typography.bodyMedium)
+                    Text("还可在手机上配置 WebDAV / SMB 数据源与控制演唱播放。", style = MaterialTheme.typography.bodyMedium)
                     if (state.urls.size > 1) CapsuleButton("切换网络地址", { addressIndex++ })
                     CapsuleButton("重置配对", vm.lan::resetPairing)
                 }

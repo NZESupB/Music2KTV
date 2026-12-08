@@ -12,12 +12,16 @@ import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.db.SongRow
 import com.music2ktv.data.library.FolderRow
 import com.music2ktv.data.library.ScanState
+import com.music2ktv.data.playback.CacheLimitOutcome
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceInfo
+import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageVolumeInfo
-import com.music2ktv.engine.template.KtvTemplate
-import kotlinx.coroutines.Dispatchers
+import com.music2ktv.engine.io.DiskCachePolicy
+import com.music2ktv.engine.ktv.LyricFont
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -27,24 +31,23 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 data class ToastMessage(
     val id: Long,
     val text: String,
 )
 
-/** 添加数据源表单的提交状态。 */
-sealed interface AddSourceState {
-    data object Idle : AddSourceState
+/** 数据源表单的提交状态（新增与编辑共用）。 */
+sealed interface SourceFormState {
+    data object Idle : SourceFormState
 
-    data object Testing : AddSourceState
+    data object Testing : SourceFormState
 
     data class Error(
         val message: String,
-    ) : AddSourceState
+    ) : SourceFormState
 
-    data object Added : AddSourceState
+    data object Saved : SourceFormState
 }
 
 enum class BrowseMode(
@@ -78,9 +81,6 @@ class MainViewModel(
     val lyrics = lyricRepository.state
     val preferences = app.preferences
     val settings = preferences.state
-    val templateRepository = app.templates
-    val templates = templateRepository.all
-    val template = templateRepository.selected
     val artwork = app.artwork
     val lan = app.lan
     val microphone = app.microphone
@@ -89,8 +89,19 @@ class MainViewModel(
     private val _toast = MutableStateFlow<ToastMessage?>(null)
     val toast: StateFlow<ToastMessage?> = _toast.asStateFlow()
 
-    private val _addState = MutableStateFlow<AddSourceState>(AddSourceState.Idle)
-    val addState: StateFlow<AddSourceState> = _addState.asStateFlow()
+    private val _formState = MutableStateFlow<SourceFormState>(SourceFormState.Idle)
+    val formState: StateFlow<SourceFormState> = _formState.asStateFlow()
+
+    /** 正在编辑的数据源 id；null 表示新增。 */
+    private val _editingId = MutableStateFlow<Long?>(null)
+    val editingId: StateFlow<Long?> = _editingId.asStateFlow()
+
+    /** 表单代次：关闭/重开表单后，旧的提交不得回写状态（避免污染下一份表单）。 */
+    private var formGeneration = 0
+    private var submitJob: Job? = null
+
+    private val _cacheUsage = MutableStateFlow(0L)
+    val cacheUsage: StateFlow<Long> = _cacheUsage.asStateFlow()
 
     private var handledLanErrorId = lan.state.value.errorId
     private var pendingAutoStartFeedback = false
@@ -166,37 +177,26 @@ class MainViewModel(
         }
     }
 
-    fun cycleTemplate() {
-        val all = templates.value
-        val next = (all.indexOfFirst { it.id == template.value.id } + 1) % all.size
-        preferences.selectTemplate(all[next].id)
+    fun setLyricFontSize(sizeSp: Int) {
+        preferences.lyricFontSize(sizeSp)
+        toast("已自动保存")
     }
 
-    fun saveTemplate(value: KtvTemplate) =
-        viewModelScope.launch {
-            try {
-                templateRepository.save(value)
-                toast("模板已保存")
-            } catch (e: IllegalArgumentException) {
-                toast(e.message ?: "模板无效")
-            }
-        }
+    fun setLyricFont(font: LyricFont) {
+        preferences.lyricFont(font)
+        toast("已自动保存")
+    }
 
-    fun copyTemplate(value: KtvTemplate) =
-        viewModelScope.launch {
-            try {
-                templateRepository.duplicate(value)
-                toast("已创建模板副本")
-            } catch (e: IllegalArgumentException) {
-                toast(e.message ?: "模板无效")
-            }
-        }
+    fun cycleLyricFont() {
+        val entries = LyricFont.entries
+        val next = entries[(entries.indexOf(settings.value.lyricFont) + 1) % entries.size]
+        setLyricFont(next)
+    }
 
-    fun resetTemplate(id: String) =
-        viewModelScope.launch {
-            templateRepository.reset(id)
-            toast("模板已重置")
-        }
+    fun setShowTranslation(enabled: Boolean) {
+        preferences.showTranslation(enabled)
+        toast("已自动保存")
+    }
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
@@ -270,42 +270,169 @@ class MainViewModel(
             toast("已移除「${item.title}」")
         }
 
-    fun scan(sourceId: Long) = app.scans.scan(sourceId)
+    fun scan(sourceId: Long) {
+        if (!app.scans.scan(sourceId)) {
+            toast("该数据源正在编辑或扫描中，请稍后再试")
+        }
+    }
 
     fun deleteSource(source: SourceInfo) =
         viewModelScope.launch {
-            app.scans.cancel(source.id)
-            app.sources.delete(source.id)
-            toast("已删除数据源「${source.name}」及其 ${source.songCount} 首歌曲")
+            try {
+                // 删除的停旧播放/旧 key 失效/删库由协调器在按源门禁内以 NonCancellable 完成（G6）。
+                val result = app.sourceEdits.applyDelete(source.id)
+                toast(
+                    buildString {
+                        append("已删除数据源「${source.name}」及其 ${source.songCount} 首歌曲")
+                        result.maintenanceError?.let { append("；旧缓存清理未完成：$it") }
+                    },
+                )
+                refreshCacheUsage()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast("删除数据源失败：${e.message ?: e.javaClass.simpleName}")
+            }
         }
 
     fun storageVolumes(): List<StorageVolumeInfo> = app.storageVolumes()
 
-    /** 先试列根目录确认可访问，再保存并立即扫描；失败时不保存，错误原文展示在表单上。 */
-    fun addSource(
+    /** 新增：先验证可访问再保存并扫描；失败时不保存，错误原文展示在表单上。 */
+    fun submitNewSource(
         name: String,
         config: SourceConfig,
     ) {
-        if (_addState.value == AddSourceState.Testing) return
-        _addState.value = AddSourceState.Testing
-        viewModelScope.launch {
-            val error =
-                withContext(Dispatchers.IO) {
-                    runCatching { app.sources.openFs(config).use { it.list("") } }.exceptionOrNull()
-                }
-            if (error != null) {
-                _addState.value = AddSourceState.Error(error.message ?: error.javaClass.simpleName)
-                return@launch
-            }
-            val id = app.sources.add(name, config)
-            app.scans.scan(id)
-            _addState.value = AddSourceState.Added
-            toast("已添加「$name」，正在扫描歌曲")
+        submit(name) { app.sources.add(name, config) }
+    }
+
+    /**
+     * 编辑：保留数据源 id 与队列关联。
+     * 先停止旧扫描与旧播放，再写入新配置；只有连接信息变化时才清库重扫，改名称/凭据保留曲库。
+     * 提交前验证可取消；提交已生效后，必要维护与重扫登记由受控收尾完成（G6，见 SourceEditCoordinator）。
+     */
+    fun submitEditedSource(
+        name: String,
+        config: SourceConfig,
+        passwordChange: SourceRepository.PasswordChange,
+    ) {
+        submit(name) {
+            val id = requireNotNull(_editingId.value) { "没有正在编辑的数据源" }
+            val result = app.sourceEdits.applyEdit(id, name, config, passwordChange)
+            EditOutcome(result.identityChanged, result.scanStarted, result.maintenanceError)
         }
     }
 
-    fun resetAddState() {
-        _addState.value = AddSourceState.Idle
+    /** 编辑提交结果：是否改变连接身份、重扫是否真的启动、提交后维护失败根因（三者分开反馈）。 */
+    private data class EditOutcome(
+        val identityChanged: Boolean,
+        val scanStarted: Boolean,
+        val maintenanceError: String?,
+    )
+
+    private fun submit(
+        name: String,
+        action: suspend () -> Any,
+    ) {
+        if (_formState.value == SourceFormState.Testing) return
+        val generation = formGeneration
+        _formState.value = SourceFormState.Testing
+        submitJob?.cancel()
+        submitJob =
+            viewModelScope.launch {
+                try {
+                    when (val result = action()) {
+                        is Long -> {
+                            app.scans.scan(result)
+                            toast("已添加「$name」，正在扫描歌曲")
+                        }
+                        is EditOutcome ->
+                            toast(
+                                buildString {
+                                    append("已保存「$name」")
+                                    if (result.identityChanged) {
+                                        append(if (result.scanStarted) "，连接信息已变更，正在重新扫描" else "，连接信息已变更")
+                                    }
+                                    result.maintenanceError?.let { append("；旧缓存清理未完成：$it") }
+                                },
+                            )
+                        is Boolean -> toast(if (result) "已保存「$name」，连接信息已变更" else "已保存「$name」")
+                    }
+                    // 表单已被关闭/被新表单取代时不再回写状态，避免污染下一份表单
+                    if (generation == formGeneration) _formState.value = SourceFormState.Saved
+                    refreshCacheUsage()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (generation == formGeneration) {
+                        _formState.value = SourceFormState.Error(e.message ?: e.javaClass.simpleName)
+                    } else {
+                        toast("保存失败：${e.message ?: e.javaClass.simpleName}")
+                    }
+                }
+            }
+    }
+
+    fun beginAddSource() {
+        formGeneration++
+        submitJob?.cancel()
+        submitJob = null
+        _editingId.value = null
+        _formState.value = SourceFormState.Idle
+    }
+
+    fun beginEditSource(source: SourceInfo) {
+        formGeneration++
+        submitJob?.cancel()
+        submitJob = null
+        _editingId.value = source.id
+        _formState.value = SourceFormState.Idle
+    }
+
+    /** 关闭表单：作废提交前验证与 UI。
+     * 已提交的本地事务不会回滚；其必要维护已由受控流程完成，不随表单取消（G6）。
+     */
+    fun resetFormState() {
+        formGeneration++
+        submitJob?.cancel()
+        submitJob = null
+        _formState.value = SourceFormState.Idle
+    }
+
+    fun setCacheMaxBytes(bytes: Long) {
+        val normalized = DiskCachePolicy.normalizeMaxBytes(bytes)
+        viewModelScope.launch {
+            when (val outcome = player.setCacheMaxBytes(normalized)) {
+                is CacheLimitOutcome.Rejected -> toast(outcome.reason)
+                is CacheLimitOutcome.Applied -> {
+                    refreshCacheUsage()
+                    toast(
+                        if (outcome.droppedActive) {
+                            "上限已改为 ${DiskCachePolicy.formatBytes(normalized)}；当前播放曲目超过新上限，已停止缓存并改为直读"
+                        } else {
+                            "已自动保存，磁盘缓存上限 ${DiskCachePolicy.formatBytes(normalized)}"
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearPlaybackCache() {
+        viewModelScope.launch {
+            try {
+                val freed = player.clearCache()
+                refreshCacheUsage()
+                toast("已清理磁盘缓存 ${DiskCachePolicy.formatBytes(freed)}（当前播放曲目保留）")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast("清理缓存失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun refreshCacheUsage() {
+        _cacheUsage.value = player.cacheUsageBytes()
     }
 
     private fun toast(text: String) {

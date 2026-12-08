@@ -38,7 +38,7 @@ object GlassStyles {
     /** 侧栏、二维码面板、搜索框等大面板。 */
     val Panel = GlassStyle(RoundedCornerShape(16.dp), scrimAlpha = 0.30f, fillAlpha = 0.08f, focusedFillAlpha = 0.14f)
 
-    /** 继续演唱、歌曲卡片、列表行、模板属性行。 */
+    /** 继续演唱、歌曲卡片、列表行。 */
     val Card = GlassStyle(RoundedCornerShape(12.dp), scrimAlpha = 0.25f, fillAlpha = 0.10f, focusedFillAlpha = 0.22f)
 
     /** 标签、状态胶囊、控制条按钮、Toast、徽标。 */

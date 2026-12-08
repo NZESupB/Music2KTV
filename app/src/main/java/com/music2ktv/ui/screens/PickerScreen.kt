@@ -40,7 +40,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
@@ -79,7 +78,6 @@ fun PickerScreen(
     focusToken: Int,
 ) {
     val isTouch = LocalIsTouch.current
-    val context = LocalContext.current
     val firstKey = rememberFocusOn(focusToken)
     val query by vm.query.collectAsStateWithLifecycle()
     val results by vm.results.collectAsStateWithLifecycle()
@@ -94,8 +92,6 @@ fun PickerScreen(
         if (inSubBrowse) {
             if (!isTouch) firstKey.requestFocus()
             vm.browseMode(browse.mode)
-        } else {
-            context.findActivity()?.finish()
         }
     }
     BackHandler(inSubBrowse) { handleBack() }
@@ -112,7 +108,8 @@ fun PickerScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TouchBackButton(handleBack, label = "← 退出")
+                    // 主页不提供显式退出按钮；只有进入歌手/文件夹子浏览时才显示返回分类
+                    if (inSubBrowse) TouchBackButton(handleBack, label = "← 返回")
                     TouchSearchField(
                         query = query,
                         onQueryChange = vm::setQuery,
@@ -136,7 +133,7 @@ fun PickerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    TouchBackButton(handleBack, label = if (inSubBrowse) "← 返回" else "← 退出")
+                    if (inSubBrowse) TouchBackButton(handleBack, label = "← 返回")
                     Text("点歌", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                     Text("已点 ${queue.size} 首", style = MaterialTheme.typography.labelMedium)
                 }

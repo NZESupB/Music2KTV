@@ -11,7 +11,7 @@ if (fragmentToken) {
 }
 $("nickname").value = readStorage("localStorage", "ktv-nickname");
 $("nickname").addEventListener("input", () => saveStorage("localStorage", "ktv-nickname", $("nickname").value));
-let toastTimer, queryTimer, searchGeneration = 0, songs = [], templates = [], currentState = {}, queueSnapshot = "";
+let toastTimer, queryTimer, searchGeneration = 0, songs = [], queueSnapshot = "";
 
 function notify(message) {
   clearTimeout(toastTimer);
@@ -71,6 +71,24 @@ function time(ms) {
   const seconds = Math.floor(Math.max(0, ms || 0) / 1000);
   return String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
 }
+function formatSpeed(bps) {
+  if (bps === null || bps === undefined) return "";
+  if (bps <= 0) return "0 KB/s";
+  if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + " MB/s";
+  if (bps >= 10 * 1024) return Math.round(bps / 1024) + " KB/s";
+  return Math.max(0.1, bps / 1024).toFixed(1) + " KB/s";
+}
+// 持续下载状态：与原生端 DownloadProgress 一致——先判完整缓存，再看速率。
+// null 表示没有下载会话（本地曲目等），0 表示有会话但此刻无传输。
+function downloadStatus(state) {
+  if (state.downloadError) return { text: "缓存未完成 · " + state.downloadError, warn: true };
+  // 完整缓存必须优先：此时 downloadBytesPerSec 已经为 null（没有网络会话），
+  // 若先判速率会把“已缓存”整条吞掉，用户看到的是没有任何下载提示。
+  if (state.songBytes > 0 && state.cachedBytes >= state.songBytes) return { text: "已缓存", warn: false };
+  var speed = formatSpeed(state.downloadBytesPerSec);
+  if (!speed) return null;
+  return { text: "下载 " + speed, warn: false };
+}
 function songRow(song, detail) {
   const row = element("article", null, "song glass");
   const cover = element("span", "♪", "cover");
@@ -103,9 +121,12 @@ async function search(append = false) {
 async function refresh() {
   if (!token || document.hidden) return;
   const [state, queue] = await Promise.all([api("state"), api("queue")]);
-  currentState = state;
   $("now-title").textContent = state.title || "还未开始";
-  $("now-artist").textContent = state.error || (state.buffering ? "正在缓冲…" : state.artist || "从曲库中点一首喜欢的歌");
+  const speedText = formatSpeed(state.downloadBytesPerSec);
+  const status = downloadStatus(state);
+  const base = state.error || (state.buffering ? (speedText ? "正在缓冲 · " + speedText : "正在缓冲…") : state.artist || "从曲库中点一首喜欢的歌");
+  $("now-artist").textContent = status ? base + " · " + status.text : base;
+  $("now-artist").className = status && status.warn ? "warn" : "";
   $("pause").textContent = state.playing ? "暂停" : "播放";
   $("mode").textContent = state.vocalCut ? "简易消人声" : "原唱";
   $("time").textContent = time(state.positionMs) + " / " + time(state.durationMs);
@@ -133,7 +154,7 @@ async function refresh() {
 document.querySelectorAll("[data-tab]").forEach((tab) => tab.addEventListener("click", () => {
   document.querySelectorAll("main>section").forEach((section) => { section.hidden = section.id !== tab.dataset.tab; });
   document.querySelectorAll("[data-tab]").forEach((item) => item.setAttribute("aria-selected", String(item === tab)));
-  const task = tab.dataset.tab === "sources" ? loadSources : tab.dataset.tab === "templates" ? loadTemplates : refresh;
+  const task = tab.dataset.tab === "sources" ? loadSources : refresh;
   task().catch((error) => notify(error.message));
 }));
 document.querySelectorAll("[data-control]").forEach((node) => node.addEventListener("click", () => act(node, async () => {
@@ -193,50 +214,6 @@ $("source-form").addEventListener("submit", (event) => {
       await search();
     } catch (error) { $("source-result").textContent = error.message; throw error; }
   });
-});
-async function loadTemplates() {
-  templates = await api("templates");
-  $("template-select").replaceChildren();
-  templates.forEach((template) => {
-    const option = element("option", template.name);
-    option.value = template.id;
-    $("template-select").append(option);
-  });
-  if (templates.some((template) => template.id === currentState.templateId)) $("template-select").value = currentState.templateId;
-  selectedTemplate();
-}
-function selectedTemplate() {
-  const template = templates.find((item) => item.id === $("template-select").value);
-  if (template) $("template-json").value = JSON.stringify(template, null, 2);
-}
-$("template-select").addEventListener("change", selectedTemplate);
-$("template-use").addEventListener("click", () => act($("template-use"), async () => {
-  await api("control/template", "POST", { id: $("template-select").value });
-  notify("已应用到电视"); await refresh();
-}));
-$("template-file").addEventListener("change", async () => {
-  const file = $("template-file").files[0];
-  if (!file) return;
-  if (file.size > 128 * 1024) return notify("模板文件不能超过 128KB");
-  try { $("template-json").value = await file.text(); } catch { notify("无法读取模板文件"); }
-});
-$("template-import").addEventListener("click", () => act($("template-import"), async () => {
-  const text = $("template-json").value;
-  if (new Blob([text]).size > 128 * 1024) throw new Error("模板不能超过 128KB");
-  let template;
-  try { template = JSON.parse(text); } catch { throw new Error("模板 JSON 格式无效"); }
-  const result = await api("templates", "PUT", template);
-  notify("已创建并应用「" + result.name + "」");
-  await refresh(); await loadTemplates();
-}));
-$("template-export").addEventListener("click", () => {
-  const template = templates.find((item) => item.id === $("template-select").value);
-  if (!template) return;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(template, null, 2)], { type: "application/json" }));
-  const link = element("a");
-  link.href = url; link.download = "music2ktv-template.json";
-  document.body.append(link); link.click(); link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
 async function poll() {
