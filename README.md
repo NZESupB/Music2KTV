@@ -2,7 +2,7 @@
 
 将自己的 MP3 / FLAC 曲库带到 Android TV，用遥控器或同一局域网内的手机点歌，以 KTV 画面显示同步歌词。
 
-`v0.3.0-rc2` 为实机测试预发布版（`versionCode 5`），包含 WebDAV 顺序读复用（消除每 64KiB 一次 RTT 的缓冲瓶颈）、数据源二次编辑、主页常驻迷你播放器（侧栏已无「演唱」项）、播放与暂停回填期间的持续下载速率、可设上限（默认 500MB）的磁盘缓存与 LRU 自动清理，以及移除显式退出按钮并统一「返回主页」语义。安装前请阅读下方升级说明。真实手机/电视、API 24、SMB NAS、USB 和麦克风验证仍待完成。
+`v0.3.0` 为正式版（`versionCode 6`），包含 WebDAV 顺序读复用（消除每 64KiB 一次 RTT 的缓冲瓶颈）、数据源二次编辑、主页常驻迷你播放器（侧栏已无「演唱」项）、播放与暂停回填期间的持续下载速率、可设上限（默认 500MB）的磁盘缓存与 LRU 自动清理，以及移除显式退出按钮并统一「返回主页」语义。安装前请阅读下方升级说明。真实手机/电视、API 24、SMB NAS、USB 和麦克风验证仍待完成。
 
 ## 当前功能
 
@@ -124,13 +124,13 @@ adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 
 ## 验证范围
 
-- Kotlin 格式（`ktlintCheck`）、Android Lint、117 项 `:engine` + 162 项 `:data` + 8 项 `:app` 单元测试（共 287 项）以及 Debug / Release（`assembleRelease` 未签名包，`versionCode=5`、`versionName=0.3.0-rc2`，`arm64-v8a` / `armeabi-v7a`）构建与 R8/badging 校验通过。
+- Kotlin 格式（`ktlintCheck`）、Android Lint、117 项 `:engine` + 162 项 `:data` + 8 项 `:app` 单元测试（共 287 项）以及 Debug / Release（`assembleRelease` 未签名包，`versionCode=6`、`versionName=0.3.0`，`arm64-v8a` / `armeabi-v7a`）构建与 R8/badging 校验通过。
 - Android 手机 API 35 模拟器（`ktdbg`）：验证冷启动/后台返回/输入法收起/系统弹窗后沉浸式全屏恢复与边缘手势呼出、刘海安全区与搜索输入、从 `v0.2.0`（含自定义模板表及偏好）升级至 `v0.3.0` 保留曲库/队列/歌词/非模板设置、横屏 40/60 封面歌词/长句翻译/无封面占位/二维码与浮层避让、设置重启持久化、本地无缓冲速率展示、限速 12 KB/s WebDAV 实时缓冲速率及就绪/seek/暂停重置，以及 LAN 网页无模板页签。
 - Android TV API 34 ARM64 只读模拟器（`phonetics_tv4k`）：验证 D-pad 添加本地数据源扫描、点歌入队、队列置顶焦点保持、固定 40/60 演唱页、快捷设置/控制条/退出弹窗单次返回键关闭与退出流程，以及历史版本中的 WebDAV/SMB/FLAC 流程。
-- 尚未验收真机手机/电视与低端 GPU 性能、API 24 真机、真实 SMB 服务器、物理 U 盘热插拔、麦克风延迟与真实外部浏览器手机触控。模拟器帧耗时不能代表实体设备性能；`v0.3.0` 尚未发布 GitHub Release。
+- 尚未验收真机手机/电视与低端 GPU 性能、API 24 真机、真实 SMB 服务器、物理 U 盘热插拔、麦克风延迟与真实外部浏览器手机触控。模拟器帧耗时不能代表实体设备性能；`v0.3.0` 已发布 GitHub Release。
 
 ## 代码与第三方许可
 
 模块为 `:engine`（纯 Kotlin 解析、匹配、DSP、KTV 布局与缓冲测速）、`:data`（文件系统、Room、播放、歌词与局域网）和 `:app`（Compose TV / 触屏界面）。播放使用 Media3 1.9.0 与 Jellyfin FFmpeg 1.9.0+1。
 
-第三方归属、GPL 组件、源码链接及完整依赖清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。项目尚未声明自有代码的发行许可证；第三方许可证不自动成为本项目的许可证。对外分发二进制前，需要由项目所有者确定兼容的发行许可并提供对应源码和构建材料。当前 `v0.3.0` 分支为开发验收构建，未发布 GitHub Release。
+第三方归属、GPL 组件、源码链接及完整依赖清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。项目尚未声明自有代码的发行许可证；第三方许可证不自动成为本项目的许可证。对外分发二进制前，需要由项目所有者确定兼容的发行许可并提供对应源码和构建材料。`v0.3.0` 已发布 GitHub Release（附件为按 ABI 拆分的已签名 APK）。

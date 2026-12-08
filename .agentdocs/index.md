@@ -23,7 +23,7 @@
 - 暂停/回填语义：回填在**正常播放与暂停期间都运行**（用户要求“暂停也可以缓冲”，不是“只有暂停才缓存”），恢复播放/切歌/换源/删源/淘汰/释放时取消；不承诺进程退出后继续下载。`SourceFs.openRandomAccess` 新增显式 `SourceReadIntent`：标签/封面/歌词用 `METADATA`（Range 限定 64KB 上界），播放用 `PLAYBACK`（复用长响应）。
 - 数据源编辑用 `SourceRepository.update`：保留 id/createdAt，`PasswordChange.Keep/Clear/Set` 表达留空保留/显式清除/替换；仅连接身份（type/location/port/share/subPath）变化才清该源歌曲并重扫，改名称/凭据保留曲库。编辑或删除前必须 `ScanManager.cancelAndJoin`，并调用 `PlaybackEngine.sourceEdited/sourceDeleted`。
 - 侧栏不再有「演唱」；全屏演唱只能由主页常驻迷你播放器（`AppShell` + `MiniPlayer`，全屏演唱页除外）进入。主页不提供显式退出按钮、点歌根层级不拦截系统返回；其他页面返回与系统返回回主页；KTV 返回浮层为「继续演唱」/「返回主页」且保持播放。
-- 2026-12-04 已发布 `v0.3.0-rc1`（`versionCode=4`）；2026-12-08 发布 `v0.3.0-rc2`（`versionCode=5`、`versionName=0.3.0-rc2`），沿用 `feat/phone-landscape-singing`（PR #4）创建 GitHub 预发布 Release。后续版本须继续提升 `versionCode` 以支持覆盖安装。
+- 2026-12-04 已发布 `v0.3.0-rc1`（`versionCode=4`）；2026-12-08 发布 `v0.3.0-rc2`（`versionCode=5`、`versionName=0.3.0-rc2`），沿用 `feat/phone-landscape-singing`（PR #4）创建 GitHub 预发布 Release。后续版本须继续提升 `versionCode` 以支持覆盖安装。2026-12-08 发布 `v0.3.0` 正式版（`versionCode=6`、`versionName=0.3.0`），PR #4 squash 合并至 `main`，GitHub Release 标记为 Latest。注意：`.gitignore` 中的 `**/src/test/` 导致该分支及 `main` 不包含测试源码（测试仅在本地产物保留），后续如需恢复入库，需先移除该忽略规则并重新提交测试文件。
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
 - compileSdk 固定 36、AGP 8.13.x：androidx 最新版（core 1.19+、activity 1.13+、compose-bom 2026.06+）要求 compileSdk 37 + AGP 9.1，升级前必须整体评估，不要单独升某个库。
 - 纯逻辑（解析、匹配、DSP、KTV 布局度量、缓冲测速）一律放 `:engine`（纯 JVM，可直接 JUnit），不要放进 Android 模块。
