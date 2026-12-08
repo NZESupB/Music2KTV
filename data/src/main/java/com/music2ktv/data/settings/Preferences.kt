@@ -2,6 +2,7 @@ package com.music2ktv.data.settings
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.music2ktv.engine.io.DiskCachePolicy
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +18,8 @@ data class SettingsState(
     val lyricFontSizeSp: Int = LyricLayoutMetrics.DEFAULT_FONT_SIZE_SP,
     val lyricFont: LyricFont = LyricFont.SANS,
     val showTranslation: Boolean = true,
+    /** 播放磁盘缓存总大小上限（字节），默认 500MB。 */
+    val playbackCacheMaxBytes: Long = DiskCachePolicy.DEFAULT_MAX_BYTES,
 )
 
 /** 轻量设置；歌词偏移属于领域数据，另存 Room。返听开关不持久化。 */
@@ -36,6 +39,8 @@ class Preferences(
     fun lyricFont(font: LyricFont) = update { putString(KEY_LYRIC_FONT, font.name) }
 
     fun showTranslation(enabled: Boolean) = update { putBoolean(KEY_SHOW_TRANSLATION, enabled) }
+
+    fun playbackCacheMaxBytes(bytes: Long) = update { putLong(KEY_PLAYBACK_CACHE_MAX_BYTES, DiskCachePolicy.normalizeMaxBytes(bytes)) }
 
     fun providerEnabled(
         id: String,
@@ -61,6 +66,7 @@ class Preferences(
         internal const val KEY_LYRIC_FONT_SIZE = "lyric_font_size"
         internal const val KEY_LYRIC_FONT = "lyric_font"
         internal const val KEY_SHOW_TRANSLATION = "show_translation"
+        internal const val KEY_PLAYBACK_CACHE_MAX_BYTES = "playback_cache_max_bytes"
 
         internal fun reorderProviderFirst(
             order: List<String>,
@@ -81,6 +87,7 @@ class Preferences(
             lyricFontSizeSp: Int,
             lyricFontRaw: String?,
             showTranslation: Boolean,
+            playbackCacheMaxBytes: Long = DiskCachePolicy.DEFAULT_MAX_BYTES,
         ): SettingsState {
             val order =
                 orderRaw
@@ -96,6 +103,7 @@ class Preferences(
                 lyricFontSizeSp = LyricLayoutMetrics.clampFontSizeSp(lyricFontSizeSp),
                 lyricFont = parseLyricFont(lyricFontRaw),
                 showTranslation = showTranslation,
+                playbackCacheMaxBytes = DiskCachePolicy.normalizeMaxBytes(playbackCacheMaxBytes),
             )
         }
     }
@@ -114,5 +122,6 @@ class Preferences(
             lyricFontSizeSp = prefs.getInt(KEY_LYRIC_FONT_SIZE, LyricLayoutMetrics.DEFAULT_FONT_SIZE_SP),
             lyricFontRaw = prefs.getString(KEY_LYRIC_FONT, LyricFont.SANS.name),
             showTranslation = prefs.getBoolean(KEY_SHOW_TRANSLATION, true),
+            playbackCacheMaxBytes = prefs.getLong(KEY_PLAYBACK_CACHE_MAX_BYTES, DiskCachePolicy.DEFAULT_MAX_BYTES),
         )
 }

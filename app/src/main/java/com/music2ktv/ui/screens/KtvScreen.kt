@@ -51,6 +51,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.playback.PlaybackState
 import com.music2ktv.engine.io.BufferingSpeedTracker
+import com.music2ktv.engine.io.DownloadProgress
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.ktv.PlainLyricPagingState
@@ -68,7 +69,7 @@ import com.music2ktv.ui.theme.Palette
 import kotlinx.coroutines.flow.MutableStateFlow
 import android.view.KeyEvent as AndroidKeyEvent
 
-private enum class PlaybackOverlay { NONE, CONTROLS, QUICK, EXIT }
+private enum class PlaybackOverlay { NONE, CONTROLS, QUICK, HOME }
 
 private val StaticZeroLevels = MutableStateFlow(List(32) { 0f })
 
@@ -100,6 +101,12 @@ fun KtvScreen(
     val playback by vm.playback.collectAsStateWithLifecycle()
     val lyric by vm.lyrics.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val download =
+        DownloadProgress.describe(
+            bytesPerSec = playback.downloadBytesPerSec,
+            cachedBytes = playback.cachedBytes,
+            contentBytes = playback.song?.size ?: 0L,
+        )
     val animateScene = settings.animations && playback.playing
     val levels by remember(animateScene) {
         if (animateScene) vm.levels else StaticZeroLevels
@@ -124,7 +131,7 @@ fun KtvScreen(
     var longPress by remember { mutableStateOf(false) }
     LaunchedEffect(overlay, isTouch) { if (!isTouch && overlay == PlaybackOverlay.NONE) root.requestFocus() }
     BackHandler {
-        overlay = if (overlay == PlaybackOverlay.NONE) PlaybackOverlay.EXIT else PlaybackOverlay.NONE
+        overlay = if (overlay == PlaybackOverlay.NONE) PlaybackOverlay.HOME else PlaybackOverlay.NONE
     }
     val keys =
         Modifier.onPreviewKeyEvent { event ->
@@ -226,7 +233,7 @@ fun KtvScreen(
                                     when (overlay) {
                                         PlaybackOverlay.NONE -> PlaybackOverlay.CONTROLS
                                         PlaybackOverlay.CONTROLS, PlaybackOverlay.QUICK -> PlaybackOverlay.NONE
-                                        PlaybackOverlay.EXIT -> PlaybackOverlay.EXIT
+                                        PlaybackOverlay.HOME -> PlaybackOverlay.HOME
                                     }
                             },
                             onLongPress = {
@@ -295,7 +302,8 @@ fun KtvScreen(
                     resolveKtvStatusBanner(
                         playbackError = playback.error,
                         buffering = playback.buffering,
-                        bufferingBytesPerSec = playback.bufferingBytesPerSec,
+                        download = download,
+                        downloadError = playback.downloadError,
                         lyricLoading = lyric.loading,
                         lyricMessage = lyric.message,
                         displayNotice = displayNotice,
@@ -313,6 +321,17 @@ fun KtvScreen(
                                 KtvStatusTone.MUTED -> Palette.InkDim
                             },
                     )
+                }
+                // 缓冲速度持续显示：播放中与暂停回填期间都展示真实载荷速率，无传输时明确显示 0 / 已缓存
+                val downloadLabel =
+                    when (download) {
+                        DownloadProgress.Cached -> "已缓存"
+                        is DownloadProgress.Transferring ->
+                            "下载 " + BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)
+                        DownloadProgress.Idle -> ""
+                    }
+                if (downloadLabel.isNotEmpty() && !playback.buffering && playback.error == null) {
+                    Text(downloadLabel, style = MaterialTheme.typography.labelMedium, color = Palette.InkDim, maxLines = 1)
                 }
                 var dragFraction by remember(playback.queueId) { mutableStateOf<Float?>(null) }
                 val latestDurationMs by rememberUpdatedState(playback.durationMs)
@@ -434,7 +453,7 @@ fun KtvScreen(
                             CapsuleButton(if (playback.vocalCut) "恢复原唱" else "消人声", { vm.player.setVocalCut(!playback.vocalCut) })
                             CapsuleButton("重唱", vm.player::restart)
                             CapsuleButton("更多", { overlay = PlaybackOverlay.QUICK })
-                            if (isTouch) CapsuleButton("离开", { overlay = PlaybackOverlay.EXIT })
+                            if (isTouch) CapsuleButton("返回主页", { overlay = PlaybackOverlay.HOME })
                             CapsuleButton("收起", { overlay = PlaybackOverlay.NONE })
                         }
                     }
@@ -505,19 +524,15 @@ fun KtvScreen(
                         }
                     }
                 }
-                PlaybackOverlay.EXIT -> {
+                PlaybackOverlay.HOME -> {
                     val focus = rememberFocusOn(Unit)
                     GlassPanel(Modifier.align(Alignment.Center), style = GlassStyles.Sheet) {
                         Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Text("离开演唱画面？", style = MaterialTheme.typography.titleMedium)
-                            Text("返回点歌可继续点歌，音乐保持播放。", style = MaterialTheme.typography.bodyMedium)
+                            Text("返回主页？", style = MaterialTheme.typography.titleMedium)
+                            Text("回到点歌主界面，演唱继续播放。", style = MaterialTheme.typography.bodyMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 CapsuleButton("继续演唱", { overlay = PlaybackOverlay.NONE }, Modifier.focusRequester(focus))
-                                CapsuleButton("返回点歌", onExit)
-                                CapsuleButton("暂停并返回", {
-                                    vm.player.stop()
-                                    onExit()
-                                })
+                                CapsuleButton("返回主页", onExit)
                             }
                         }
                     }
@@ -544,7 +559,8 @@ internal data class KtvStatusBanner(
 internal fun resolveKtvStatusBanner(
     playbackError: String?,
     buffering: Boolean,
-    bufferingBytesPerSec: Long?,
+    download: DownloadProgress,
+    downloadError: String? = null,
     lyricLoading: Boolean,
     lyricMessage: String?,
     displayNotice: String?,
@@ -553,7 +569,12 @@ internal fun resolveKtvStatusBanner(
 ): KtvStatusBanner? {
     if (playbackError != null) return KtvStatusBanner(playbackError, KtvStatusTone.DANGER)
     if (buffering) {
-        val speed = bufferingBytesPerSec?.let(BufferingSpeedTracker::formatSpeed).orEmpty()
+        val speed =
+            when (download) {
+                is DownloadProgress.Transferring -> BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)
+                DownloadProgress.Cached -> "已缓存"
+                DownloadProgress.Idle -> ""
+            }
         return KtvStatusBanner(if (speed.isNotEmpty()) "正在缓冲 · $speed" else "正在缓冲…", KtvStatusTone.MUTED)
     }
     if (lyricLoading) return KtvStatusBanner("正在查找歌词…", KtvStatusTone.MUTED)
@@ -561,6 +582,7 @@ internal fun resolveKtvStatusBanner(
     if (lyricCombined != null) {
         return KtvStatusBanner(lyricCombined, if (displayNotice != null) KtvStatusTone.WARNING else KtvStatusTone.MUTED)
     }
+    if (downloadError != null) return KtvStatusBanner("缓存未完成：$downloadError", KtvStatusTone.WARNING)
     if (artworkError != null) return KtvStatusBanner(artworkError, KtvStatusTone.MUTED)
     return lanError?.let { KtvStatusBanner("手机点歌启动失败：$it", KtvStatusTone.DANGER) }
 }

@@ -72,10 +72,22 @@ function time(ms) {
   return String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
 }
 function formatSpeed(bps) {
-  if (!bps || bps <= 0) return "";
+  if (bps === null || bps === undefined) return "";
+  if (bps <= 0) return "0 KB/s";
   if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + " MB/s";
   if (bps >= 10 * 1024) return Math.round(bps / 1024) + " KB/s";
   return Math.max(0.1, bps / 1024).toFixed(1) + " KB/s";
+}
+// 持续下载状态：与原生端 DownloadProgress 一致——先判完整缓存，再看速率。
+// null 表示没有下载会话（本地曲目等），0 表示有会话但此刻无传输。
+function downloadStatus(state) {
+  if (state.downloadError) return { text: "缓存未完成 · " + state.downloadError, warn: true };
+  // 完整缓存必须优先：此时 downloadBytesPerSec 已经为 null（没有网络会话），
+  // 若先判速率会把“已缓存”整条吞掉，用户看到的是没有任何下载提示。
+  if (state.songBytes > 0 && state.cachedBytes >= state.songBytes) return { text: "已缓存", warn: false };
+  var speed = formatSpeed(state.downloadBytesPerSec);
+  if (!speed) return null;
+  return { text: "下载 " + speed, warn: false };
 }
 function songRow(song, detail) {
   const row = element("article", null, "song glass");
@@ -110,9 +122,11 @@ async function refresh() {
   if (!token || document.hidden) return;
   const [state, queue] = await Promise.all([api("state"), api("queue")]);
   $("now-title").textContent = state.title || "还未开始";
-  const speedText = formatSpeed(state.bufferingBytesPerSec);
-  $("now-artist").textContent =
-    state.error || (state.buffering ? (speedText ? "正在缓冲 · " + speedText : "正在缓冲…") : state.artist || "从曲库中点一首喜欢的歌");
+  const speedText = formatSpeed(state.downloadBytesPerSec);
+  const status = downloadStatus(state);
+  const base = state.error || (state.buffering ? (speedText ? "正在缓冲 · " + speedText : "正在缓冲…") : state.artist || "从曲库中点一首喜欢的歌");
+  $("now-artist").textContent = status ? base + " · " + status.text : base;
+  $("now-artist").className = status && status.warn ? "warn" : "";
   $("pause").textContent = state.playing ? "暂停" : "播放";
   $("mode").textContent = state.vocalCut ? "简易消人声" : "原唱";
   $("time").textContent = time(state.positionMs) + " / " + time(state.durationMs);

@@ -20,6 +20,12 @@ android {
     packaging {
         resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES")
     }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 kotlin {
@@ -41,10 +47,13 @@ dependencies {
     implementation(libs.smbj)
     api(libs.media3.exoplayer)
     api(libs.media3.session)
+    api(libs.media3.datasource)
+    implementation(libs.media3.database)
     implementation(libs.media3.ffmpeg)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.nanohttpd)
     testImplementation(libs.junit)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
 }

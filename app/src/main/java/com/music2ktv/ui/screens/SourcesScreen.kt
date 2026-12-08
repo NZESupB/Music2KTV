@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
@@ -38,9 +39,10 @@ import com.music2ktv.data.library.ScanResult
 import com.music2ktv.data.library.ScanState
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceInfo
-import com.music2ktv.ui.AddSourceState
+import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
+import com.music2ktv.ui.SourceFormState
 import com.music2ktv.ui.components.Badge
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.EmptyHint
@@ -63,27 +65,36 @@ private val SourceType.label get() =
         SourceType.SMB -> "SMB"
     }
 
-/** 数据源管理：列表（扫描/删除）+ 添加（本地卷、WebDAV、SMB）。 */
+/** 数据源管理：列表（编辑/扫描/删除）+ 新增或编辑表单（本地卷、WebDAV、SMB）。 */
 @Composable
 fun SourcesScreen(
     vm: MainViewModel,
     focusToken: Int,
     onBack: () -> Unit,
 ) {
-    var adding by rememberSaveable { mutableStateOf(false) }
-    // 列表与添加面板互相切换时节点被移除，需显式把焦点交给新面板
+    // null = 列表；否则为正在编辑的数据源（null 值表示新增）
+    var formOpen by rememberSaveable { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<SourceInfo?>(null) }
+    // 列表与表单互相切换时节点被移除，需显式把焦点交给新面板
     var localToken by remember { mutableIntStateOf(0) }
-    val setAdding: (Boolean) -> Unit = {
-        adding = it
+    val openForm: (SourceInfo?) -> Unit = { source ->
+        editing = source
+        formOpen = true
         localToken++
+        if (source == null) vm.beginAddSource() else vm.beginEditSource(source)
+    }
+    val closeForm: () -> Unit = {
+        formOpen = false
+        localToken++
+        vm.resetFormState()
     }
     val sources by vm.sources.collectAsStateWithLifecycle()
-    val handleBack: () -> Unit = { if (adding) setAdding(false) else onBack() }
-    BackHandler(enabled = adding) { handleBack() }
+    val handleBack: () -> Unit = { if (formOpen) closeForm() else onBack() }
+    BackHandler(enabled = formOpen) { handleBack() }
     val focusKey = focusToken to localToken
 
-    if (adding) {
-        AddSourcePanel(vm, focusKey, onBack = handleBack, onDone = { setAdding(false) })
+    if (formOpen) {
+        SourceFormPanel(vm, focusKey, editing, onBack = handleBack, onDone = closeForm)
         return
     }
     val isTouch = LocalIsTouch.current
@@ -94,7 +105,7 @@ fun SourcesScreen(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TouchBackButton(handleBack)
             Text("数据源", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            CapsuleButton("+ 添加数据源", onClick = { setAdding(true) }, modifier = Modifier.focusRequester(addButton))
+            CapsuleButton("+ 添加数据源", onClick = { openForm(null) }, modifier = Modifier.focusRequester(addButton))
         }
         if (sources.isEmpty()) {
             EmptyHint("还没有数据源", "支持 U 盘/本地存储、WebDAV（坚果云、Alist、群晖等）与 SMB 局域网共享", Modifier.fillMaxSize())
@@ -104,11 +115,17 @@ fun SourcesScreen(
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
             ) {
                 items(sources, key = { it.id }) { source ->
-                    SourceRow(source, scans[source.id], onScan = { vm.scan(source.id) }, onDelete = {
-                        // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
-                        if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
-                        vm.deleteSource(source)
-                    })
+                    SourceRow(
+                        source = source,
+                        scan = scans[source.id],
+                        onEdit = { openForm(source) },
+                        onScan = { vm.scan(source.id) },
+                        onDelete = {
+                            // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
+                            if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
+                            vm.deleteSource(source)
+                        },
+                    )
                 }
             }
         }
@@ -119,6 +136,7 @@ fun SourcesScreen(
 private fun SourceRow(
     source: SourceInfo,
     scan: ScanState?,
+    onEdit: () -> Unit,
     onScan: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -142,6 +160,7 @@ private fun SourceRow(
                     }
                 Text(status, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1)
             }
+            CapsuleButton("编辑", onClick = onEdit)
             val running = scan is ScanState.Running
             CapsuleButton(if (running) "扫描中…" else "重新扫描", onClick = { if (!running) onScan() })
             var confirm by remember { mutableStateOf(false) }
@@ -192,19 +211,32 @@ private fun formatTime(ms: Long): String = SimpleDateFormat("MM-dd HH:mm", Local
 
 private enum class AddType { LOCAL, WEBDAV, SMB }
 
+private fun addTypeOf(type: SourceType): AddType =
+    when (type) {
+        SourceType.LOCAL -> AddType.LOCAL
+        SourceType.WEBDAV -> AddType.WEBDAV
+        SourceType.SMB -> AddType.SMB
+    }
+
+/**
+ * 新增与编辑共用同一表单：编辑时预填并固定类型（换类型等于换数据源），
+ * 密码始终遮罩且不回显；留空表示保留原密码，需显式勾选「清除密码」才丢弃。
+ */
 @Composable
-private fun AddSourcePanel(
+private fun SourceFormPanel(
     vm: MainViewModel,
     focusKey: Any,
+    editing: SourceInfo?,
     onBack: () -> Unit,
     onDone: () -> Unit,
 ) {
     val isTouch = LocalIsTouch.current
-    val firstType = rememberFocusOn(focusKey)
-    val state by vm.addState.collectAsStateWithLifecycle()
-    var type by rememberSaveable { mutableStateOf(AddType.WEBDAV) }
-    LaunchedEffect(Unit) { vm.resetAddState() }
-    LaunchedEffect(state) { if (state == AddSourceState.Added) onDone() }
+    // 新增时焦点交给类型选择；编辑时类型行不存在，必须交给实际存在的名称字段
+    val formFocus = rememberFocusOn(focusKey)
+    val firstType = if (editing == null) formFocus else null
+    val state by vm.formState.collectAsStateWithLifecycle()
+    var type by rememberSaveable(editing?.id) { mutableStateOf(editing?.let { addTypeOf(it.type) } ?: AddType.WEBDAV) }
+    LaunchedEffect(state) { if (state == SourceFormState.Saved) onDone() }
 
     Column(
         Modifier.fillMaxSize().let { if (isTouch) it.verticalScroll(rememberScrollState()) else it },
@@ -212,34 +244,75 @@ private fun AddSourcePanel(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TouchBackButton(onBack)
-            Text("添加数据源", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            Text(
+                if (editing == null) "添加数据源" else "编辑数据源",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.weight(1f),
+            )
             if (!isTouch) Text("返回键取消", style = MaterialTheme.typography.labelMedium)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CapsuleButton(
-                "WebDAV 网盘",
-                onClick = { type = AddType.WEBDAV },
-                selected = type == AddType.WEBDAV,
-                modifier = Modifier.focusRequester(firstType),
-            )
-            CapsuleButton("SMB 局域网共享", onClick = { type = AddType.SMB }, selected = type == AddType.SMB)
-            CapsuleButton("U 盘 / 本地", onClick = { type = AddType.LOCAL }, selected = type == AddType.LOCAL)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (editing != null) {
+                Badge(editing.type.label, accent = true)
+                Text("类型不可修改", style = MaterialTheme.typography.labelMedium)
+            } else {
+                CapsuleButton(
+                    "WebDAV 网盘",
+                    onClick = { type = AddType.WEBDAV },
+                    selected = type == AddType.WEBDAV,
+                    modifier = firstType?.let { Modifier.focusRequester(it) } ?: Modifier,
+                )
+                CapsuleButton("SMB 局域网共享", onClick = { type = AddType.SMB }, selected = type == AddType.SMB)
+                CapsuleButton("U 盘 / 本地", onClick = { type = AddType.LOCAL }, selected = type == AddType.LOCAL)
+            }
         }
         when (type) {
-            AddType.LOCAL -> LocalForm(vm)
-            AddType.WEBDAV -> WebDavForm(vm, state)
-            AddType.SMB -> SmbForm(vm, state)
+            AddType.LOCAL -> LocalForm(vm, state, editing, formFocus)
+            AddType.WEBDAV -> WebDavForm(vm, state, editing, formFocus)
+            AddType.SMB -> SmbForm(vm, state, editing, formFocus)
         }
     }
 }
 
 @Composable
-private fun LocalForm(vm: MainViewModel) {
+private fun LocalForm(
+    vm: MainViewModel,
+    state: SourceFormState,
+    editing: SourceInfo?,
+    nameFocus: FocusRequester,
+) {
     val isTouch = LocalIsTouch.current
     val permission = rememberStoragePermission()
     var settingsMissing by remember { mutableStateOf(false) }
+    var name by rememberSaveable(editing?.id) { mutableStateOf(editing?.name.orEmpty()) }
     val volumes by vm.storage.volumes.collectAsStateWithLifecycle()
     LaunchedEffect(permission.granted) { vm.storage.refresh() }
+    // 本地源不能在编辑里换卷（换卷等于新数据源），否则会点出一条重复源
+    if (editing != null) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            GlassTextField(
+                name,
+                { name = it },
+                "名称",
+                if (editing != null) Modifier.fillMaxWidth().focusRequester(nameFocus) else Modifier.fillMaxWidth(),
+                placeholder = "如：U 盘音乐",
+            )
+            Text("存储位置：${editing.location}", style = MaterialTheme.typography.labelMedium)
+            Text(
+                "要换存储卷或目录，请返回列表删除后重新添加；修改名称不会清空曲库。",
+                style = MaterialTheme.typography.labelMedium,
+                color = Palette.InkDim,
+            )
+            SubmitRow(state) {
+                vm.submitEditedSource(
+                    name.ifBlank { editing.name },
+                    SourceConfig.Local(editing.location),
+                    SourceRepository.PasswordChange.Keep,
+                )
+            }
+        }
+        return
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!permission.granted) {
             GlassPanel(Modifier.fillMaxWidth(), style = GlassStyles.Card) {
@@ -265,7 +338,7 @@ private fun LocalForm(vm: MainViewModel) {
         if (permission.granted) {
             volumes.forEach { volume ->
                 GlassSurface(
-                    onClick = { vm.addSource(volume.label, SourceConfig.Local(volume.path)) },
+                    onClick = { vm.submitNewSource(volume.label, SourceConfig.Local(volume.path)) },
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                 ) {
                     Row(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -278,7 +351,7 @@ private fun LocalForm(vm: MainViewModel) {
                 }
             }
         }
-        val error = (vm.addState.collectAsStateWithLifecycle().value as? AddSourceState.Error)?.message
+        val error = (state as? SourceFormState.Error)?.message
         if (error != null) Text(error, style = MaterialTheme.typography.bodyMedium, color = Palette.Danger)
     }
 }
@@ -286,26 +359,63 @@ private fun LocalForm(vm: MainViewModel) {
 @Composable
 private fun WebDavForm(
     vm: MainViewModel,
-    state: AddSourceState,
+    state: SourceFormState,
+    editing: SourceInfo?,
+    nameFocus: FocusRequester,
 ) {
-    var name by rememberSaveable { mutableStateOf("") }
-    var url by rememberSaveable { mutableStateOf("") }
-    var user by rememberSaveable { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var name by rememberSaveable(editing?.id) { mutableStateOf(editing?.name.orEmpty()) }
+    var url by rememberSaveable(editing?.id) { mutableStateOf(editing?.location.orEmpty()) }
+    var user by rememberSaveable(editing?.id) { mutableStateOf(editing?.username.orEmpty()) }
+    var domain by rememberSaveable(editing?.id) { mutableStateOf(editing?.domain.orEmpty()) }
+    var password by remember(editing?.id) { mutableStateOf("") }
+    var clearPassword by remember(editing?.id) { mutableStateOf(false) }
+    val keepPassword = editing?.hasPassword == true
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GlassTextField(name, { name = it }, "名称", Modifier.weight(1f), placeholder = "如：坚果云")
+            GlassTextField(
+                name,
+                { name = it },
+                "名称",
+                if (editing != null) Modifier.weight(1f).focusRequester(nameFocus) else Modifier.weight(1f),
+                placeholder = "如：坚果云",
+            )
             GlassTextField(user, { user = it }, "用户名", Modifier.weight(1f), placeholder = "可留空")
         }
         GlassTextField(url, {
             url = it
         }, "地址", Modifier.fillMaxWidth(), placeholder = "https://dav.example.com/音乐/", keyboardType = KeyboardType.Uri)
-        GlassTextField(password, { password = it }, "密码", Modifier.fillMaxWidth(), password = true, placeholder = "坚果云需使用应用密码")
+        GlassTextField(
+            password,
+            {
+                password = it
+                if (it.isNotEmpty()) clearPassword = false
+            },
+            "密码",
+            Modifier.fillMaxWidth(),
+            password = true,
+            placeholder = if (keepPassword) "已保存，留空则保持原密码" else "坚果云需使用应用密码",
+        )
+        if (keepPassword) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                CapsuleButton(
+                    if (clearPassword) "将清除已保存密码" else "保留已保存密码",
+                    onClick = {
+                        clearPassword = !clearPassword
+                        if (clearPassword) password = ""
+                    },
+                    selected = clearPassword,
+                )
+                Text("勾选后保存将删除密码", style = MaterialTheme.typography.labelMedium)
+            }
+        }
         SubmitRow(state) {
-            vm.addSource(
-                name.ifBlank { "WebDAV" },
-                SourceConfig.WebDav(url.trim(), user.trim().ifEmpty { null }, password.ifEmpty { null }),
-            )
+            val config = SourceConfig.WebDav(url.trim(), user.trim().ifEmpty { null }, null)
+            val label = name.ifBlank { "WebDAV" }
+            if (editing == null) {
+                vm.submitNewSource(label, config.copy(password = password.ifEmpty { null }))
+            } else {
+                vm.submitEditedSource(label, config, passwordChangeOf(password, clearPassword, keepPassword))
+            }
         }
     }
 }
@@ -313,18 +423,29 @@ private fun WebDavForm(
 @Composable
 private fun SmbForm(
     vm: MainViewModel,
-    state: AddSourceState,
+    state: SourceFormState,
+    editing: SourceInfo?,
+    nameFocus: FocusRequester,
 ) {
-    var name by rememberSaveable { mutableStateOf("") }
-    var host by rememberSaveable { mutableStateOf("") }
-    var port by rememberSaveable { mutableStateOf("445") }
-    var share by rememberSaveable { mutableStateOf("") }
-    var path by rememberSaveable { mutableStateOf("") }
-    var user by rememberSaveable { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var name by rememberSaveable(editing?.id) { mutableStateOf(editing?.name.orEmpty()) }
+    var host by rememberSaveable(editing?.id) { mutableStateOf(editing?.location.orEmpty()) }
+    var port by rememberSaveable(editing?.id) { mutableStateOf((editing?.port ?: 445).toString()) }
+    var share by rememberSaveable(editing?.id) { mutableStateOf(editing?.share.orEmpty()) }
+    var path by rememberSaveable(editing?.id) { mutableStateOf(editing?.subPath.orEmpty()) }
+    var user by rememberSaveable(editing?.id) { mutableStateOf(editing?.username.orEmpty()) }
+    var domain by rememberSaveable(editing?.id) { mutableStateOf(editing?.domain.orEmpty()) }
+    var password by remember(editing?.id) { mutableStateOf("") }
+    var clearPassword by remember(editing?.id) { mutableStateOf(false) }
+    val keepPassword = editing?.hasPassword == true
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GlassTextField(name, { name = it }, "名称", Modifier.weight(1f), placeholder = "如：客厅 NAS")
+            GlassTextField(
+                name,
+                { name = it },
+                "名称",
+                if (editing != null) Modifier.weight(1f).focusRequester(nameFocus) else Modifier.weight(1f),
+                placeholder = "如：客厅 NAS",
+            )
             GlassTextField(host, { host = it }, "主机", Modifier.weight(1f), placeholder = "192.168.1.10", keyboardType = KeyboardType.Uri)
             GlassTextField(
                 port,
@@ -340,41 +461,82 @@ private fun SmbForm(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             GlassTextField(user, { user = it }, "用户名", Modifier.weight(1f), placeholder = "留空为匿名")
-            GlassTextField(password, { password = it }, "密码", Modifier.weight(1f), password = true)
+            // 域账号必须能预填与保留，缺失时不能静默按空域保存
+            GlassTextField(domain, { domain = it }, "域", Modifier.width(180.dp), placeholder = "可留空")
+            GlassTextField(
+                password,
+                {
+                    password = it
+                    if (it.isNotEmpty()) clearPassword = false
+                },
+                "密码",
+                Modifier.weight(1f),
+                password = true,
+                placeholder = if (keepPassword) "留空则保持原密码" else "",
+            )
+        }
+        if (keepPassword) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                CapsuleButton(
+                    if (clearPassword) "将清除已保存密码" else "保留已保存密码",
+                    onClick = {
+                        clearPassword = !clearPassword
+                        if (clearPassword) password = ""
+                    },
+                    selected = clearPassword,
+                )
+                Text("勾选后保存将删除密码", style = MaterialTheme.typography.labelMedium)
+            }
         }
         SubmitRow(state) {
-            vm.addSource(
-                name.ifBlank { host.ifBlank { "SMB" } },
+            val config =
                 SourceConfig.Smb(
                     host = host.trim(),
                     port = port.toIntOrNull() ?: 445,
                     share = share.trim().trim('/', '\\'),
                     path = path.trim(),
                     username = user.trim().ifEmpty { null },
-                    password = password.ifEmpty { null },
-                    domain = null,
-                ),
-            )
+                    password = null,
+                    domain = domain.trim().ifEmpty { null },
+                )
+            val label = name.ifBlank { host.ifBlank { "SMB" } }
+            if (editing == null) {
+                vm.submitNewSource(label, config.copy(password = password.ifEmpty { null }))
+            } else {
+                vm.submitEditedSource(label, config, passwordChangeOf(password, clearPassword, keepPassword))
+            }
         }
     }
 }
 
+/** 留空保留原密码；显式勾选清除才丢弃；输入了内容则替换。 */
+private fun passwordChangeOf(
+    password: String,
+    clearPassword: Boolean,
+    keepPassword: Boolean,
+): SourceRepository.PasswordChange =
+    when {
+        clearPassword -> SourceRepository.PasswordChange.Clear
+        password.isNotEmpty() || !keepPassword -> SourceRepository.PasswordChange.Set(password)
+        else -> SourceRepository.PasswordChange.Keep
+    }
+
 @Composable
 private fun SubmitRow(
-    state: AddSourceState,
+    state: SourceFormState,
     onSubmit: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        CapsuleButton(if (state == AddSourceState.Testing) "正在连接…" else "测试连接并保存", onClick = onSubmit)
+        CapsuleButton(if (state == SourceFormState.Testing) "正在连接…" else "测试连接并保存", onClick = onSubmit)
         when (state) {
-            is AddSourceState.Error ->
+            is SourceFormState.Error ->
                 Text(
                     state.message,
                     style = MaterialTheme.typography.bodyMedium,
                     color = Palette.Danger,
-                    maxLines = 2,
+                    maxLines = 3,
                 )
-            AddSourceState.Testing -> Text("正在列出目录以确认可访问", style = MaterialTheme.typography.labelMedium)
+            SourceFormState.Testing -> Text("正在列出目录以确认可访问", style = MaterialTheme.typography.labelMedium)
             else -> Text("保存后自动扫描 mp3 / flac", style = MaterialTheme.typography.labelMedium)
         }
     }

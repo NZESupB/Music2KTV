@@ -38,6 +38,16 @@ interface SourceFs : Closeable {
         path: String,
         size: Long,
     ): RandomAccessSource
+
+    /**
+     * 带显式用途的随机读：播放需要复用长响应直到 seek，元数据短读（标签/封面/歌词）必须限定请求上界，
+     * 不能把整曲拉到 EOF。默认实现忽略用途、退回两参版本，便于既有来源与测试保持兼容。
+     */
+    fun openRandomAccess(
+        path: String,
+        size: Long,
+        intent: SourceReadIntent,
+    ): RandomAccessSource = openRandomAccess(path, size)
 }
 
 /** 数据源连接参数。密码只在内存中以明文存在，落库前经 [com.music2ktv.data.security.CredentialCipher] 加密。 */
@@ -64,6 +74,15 @@ sealed interface SourceConfig {
         val password: String?,
         val domain: String?,
     ) : SourceConfig
+}
+
+/** 随机读的用途，供远程源决定单次请求的范围预算。 */
+enum class SourceReadIntent {
+    /** 播放：顺序读，复用同一响应直到 seek。 */
+    PLAYBACK,
+
+    /** 标签/封面/歌词：只需少量字节，Range 请求必须限定上界。 */
+    METADATA,
 }
 
 object FsPaths {

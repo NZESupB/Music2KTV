@@ -1,6 +1,7 @@
 package com.music2ktv.data.source
 
 import com.music2ktv.engine.io.RandomAccessSource
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -12,6 +13,7 @@ import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
 import org.xml.sax.helpers.DefaultHandler
+import java.io.Closeable
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
@@ -79,7 +81,13 @@ class WebDavFs(
     override fun openRandomAccess(
         path: String,
         size: Long,
-    ): RandomAccessSource = RangeSource(resolve(checkedPath(path), directory = false), checkedPath(path), size)
+    ): RandomAccessSource = RangeSource(resolve(checkedPath(path), directory = false), checkedPath(path), size, SourceReadIntent.PLAYBACK)
+
+    override fun openRandomAccess(
+        path: String,
+        size: Long,
+        intent: SourceReadIntent,
+    ): RandomAccessSource = RangeSource(resolve(checkedPath(path), directory = false), checkedPath(path), size, intent)
 
     override fun close() {
         if (!ownsClient) return
@@ -98,9 +106,11 @@ class WebDavFs(
         return builder.build()
     }
 
-    private fun execute(request: Request): Response =
+    private fun execute(request: Request): Response = executeCall(client.newCall(request))
+
+    private fun executeCall(call: Call): Response =
         try {
-            client.newCall(request).execute()
+            call.execute()
         } catch (e: UnknownHostException) {
             throw IOException("无法解析 WebDAV 服务器地址 ${baseUrl.host}", e)
         } catch (e: SSLException) {
@@ -108,6 +118,7 @@ class WebDavFs(
         } catch (e: InterruptedIOException) {
             throw IOException("连接 WebDAV 服务器超时 ${baseUrl.host}:${baseUrl.port}", e)
         } catch (e: IOException) {
+            if (call.isCanceled()) throw IOException("WebDAV 请求已取消", e)
             throw IOException("无法连接 WebDAV 服务器 ${baseUrl.host}:${baseUrl.port}", e)
         }
 
@@ -115,7 +126,27 @@ class WebDavFs(
         private val url: HttpUrl,
         private val path: String,
         private val size: Long,
+        intent: SourceReadIntent,
     ) : RandomAccessSource {
+        /**
+         * 顺序播放复用同一个响应。远程 WebDAV 上每个请求都要付一次 RTT，逐块新发 Range 会把吞吐
+         * 压到由 RTT 决定的低速；只有读取位置不连续（seek）时才重开响应。
+         */
+        private var stream: Stream? = null
+
+        @Volatile
+        private var released = false
+
+        /** 当前在途 OkHttp 调用；仅 [cancel]/[close] 从其他线程安全地 cancel，不在此关闭流。 */
+        @Volatile
+        private var activeCall: Call? = null
+
+        /** 保护 [activeCall] 的发布与取消原子交接：创建后已取消则立即 cancel，不漏新网络操作。 */
+        private val callLock = Any()
+
+        /** 元数据短读的单次 Range 上界；0 表示播放的长响应。 */
+        private val requestBudget: Int = if (intent == SourceReadIntent.METADATA) METADATA_REQUEST_BUDGET else 0
+
         override val length: Long get() = size
 
         override fun read(
@@ -127,33 +158,194 @@ class WebDavFs(
             require(position >= 0 && length >= 0) { "非法读取范围 position=$position length=$length" }
             if (length == 0) return 0
             if (size in 0..position) return -1
+            if (released) throw IOException("WebDAV 播放源已关闭：$path")
+            var reopens = 0
+            while (true) {
+                val reused = stream?.let { it.next == position } == true
+                val active = ensureStream(position) ?: return -1
+                val n = readFrom(active, position, buffer, offset, length)
+                if (n > 0) return n
+                releaseStream()
+                if (released) throw IOException("WebDAV 播放源已关闭：$path")
+                if (active.limit >= size) {
+                    // 刚打开的响应即到末尾：文件确实至此结束；复用旧响应时提前结束才是应重试的短读/截断
+                    if (reused && position < size && reopens++ < MAX_REOPENS) continue
+                    return -1
+                }
+                // 元数据有界响应提前结束，且未到文件末尾：同一位置重新请求，继续读取
+                if (reopens++ >= MAX_REOPENS) return -1
+            }
+        }
+
+        private fun readFrom(
+            active: Stream,
+            position: Long,
+            buffer: ByteArray,
+            offset: Int,
+            length: Int,
+        ): Int {
+            var done = 0
+            while (done < length) {
+                val n =
+                    try {
+                        active.body.read(buffer, offset + done, length - done)
+                    } catch (e: IOException) {
+                        releaseStream()
+                        if (released) throw IOException("WebDAV 播放源已关闭：$path", e)
+                        throw IOException("WebDAV 读取中断：$path", e)
+                    }
+                if (n <= 0) break
+                onBytesRead?.invoke(n)
+                done += n
+            }
+            if (done <= 0) return -1
+            active.next = position + done
+            return done
+        }
+
+        /** 从其他线程安全中断：只 cancel 底层 OkHttp Call，不关闭正在读取的流；由 IO owner 最终 [close]。 */
+        override fun cancel() {
+            val call =
+                synchronized(callLock) {
+                    released = true
+                    activeCall.also { activeCall = null }
+                }
+            runCatching { call?.cancel() }
+        }
+
+        override fun close() {
+            val call =
+                synchronized(callLock) {
+                    released = true
+                    activeCall.also { activeCall = null }
+                }
+            runCatching { call?.cancel() }
+            releaseStream()
+        }
+
+        private fun ensureStream(position: Long): Stream? {
+            stream?.let { current ->
+                if (current.next == position) return current
+                // 位置不连续（seek）：丢弃旧响应的剩余数据，从新位置重开
+                releaseStream()
+            }
+            if (released) return null
+            return openStream(position)?.also { stream = it }
+        }
+
+        private fun openStream(position: Long): Stream? {
             val request =
                 Request
                     .Builder()
                     .url(url)
-                    .header("Range", "bytes=$position-${position + length - 1}")
+                    .header("Range", rangeHeader(position))
                     .build()
-            return execute(request).use { response ->
+            val call = client.newCall(request)
+            // 发布与取消同一把锁：若 newCall 返回前已 cancel，则创建后立即 cancel并中止。
+            val alreadyReleased =
+                synchronized(callLock) {
+                    if (released) {
+                        true
+                    } else {
+                        activeCall = call
+                        false
+                    }
+                }
+            if (alreadyReleased) {
+                call.cancel()
+                throw IOException("WebDAV 播放源已关闭：$path")
+            }
+            val response =
+                try {
+                    executeCall(call)
+                } catch (e: Exception) {
+                    clearCall(call)
+                    throw e
+                }
+            try {
                 when (response.code) {
                     206 -> {
                         val start = contentRangeStart(response.header("Content-Range")) ?: position
                         if (start > position) throw IOException("WebDAV 服务器返回的数据范围不正确：$path")
-                        readBody(response.body.byteStream(), position - start, buffer, offset, length, onBytesRead)
+                        val limit = contentRangeEnd(response.header("Content-Range"))?.plus(1) ?: Long.MAX_VALUE
+                        val body = response.body.byteStream()
+                        if (!skipFully(body, position - start, onBytesRead) || released) {
+                            clearCall(call)
+                            response.close()
+                            return null
+                        }
+                        return Stream(response, body, position, limit)
                     }
 
                     // 服务器忽略 Range：跳过前 position 字节（正确但慢）
-                    200 -> readBody(response.body.byteStream(), position, buffer, offset, length, onBytesRead)
+                    200 -> {
+                        val limit = if (size > 0) size else Long.MAX_VALUE
+                        val body = response.body.byteStream()
+                        if (!skipFully(body, position, onBytesRead) || released) {
+                            clearCall(call)
+                            response.close()
+                            return null
+                        }
+                        return Stream(response, body, position, limit)
+                    }
 
-                    416 -> -1
+                    416 -> {
+                        clearCall(call)
+                        response.close()
+                        return null
+                    }
 
                     else -> throw httpError(response.code, path, directory = false)
                 }
+            } catch (e: Exception) {
+                clearCall(call)
+                response.close()
+                throw e
             }
+        }
+
+        private fun clearCall(call: Call) {
+            synchronized(callLock) { if (activeCall === call) activeCall = null }
+        }
+
+        /** 已知文件大小时显式给出结束位置；元数据短读限定上界，不把整曲拉到 EOF。 */
+        private fun rangeHeader(position: Long): String {
+            if (size > position) {
+                val end = if (requestBudget > 0) minOf(position + requestBudget - 1, size - 1) else size - 1
+                return "bytes=$position-$end"
+            }
+            return "bytes=$position-"
+        }
+
+        private fun releaseStream() {
+            synchronized(callLock) { activeCall = null }
+            val current = stream ?: return
+            stream = null
+            current.close()
+        }
+    }
+
+    /** 已打开的顺序响应；[next] 为文件中下一个待读字节位置，[limit] 为本次响应声明的结束位置（不含）。 */
+    private class Stream(
+        private val response: Response,
+        val body: InputStream,
+        var next: Long,
+        val limit: Long,
+    ) : Closeable {
+        override fun close() {
+            runCatching { body.close() }
+            response.close()
         }
     }
 
     internal companion object {
         private const val SKIP_CHUNK_BYTES = 8 * 1024
+
+        /** 元数据短读的单次 Range 上界，与 [CachedSource] 默认块大小一致。 */
+        internal const val METADATA_REQUEST_BUDGET = 64 * 1024
+
+        /** 有界响应/截断重开的最大次数，避免服务端异常时死循环。 */
+        private const val MAX_REOPENS = 4
         private val XML_TYPE = "application/xml; charset=utf-8".toMediaType()
         private val PROPFIND_BODY =
             """
@@ -199,41 +391,40 @@ class WebDavFs(
                 ?.substringBefore('-')
                 ?.toLongOrNull()
 
-        /** 消费并丢弃 [skip] 字节后尽量读满 [length] 字节，真实消费字节全部计入 [onBytesRead]；跳过阶段即达末尾或未读到数据时返回 -1。 */
-        fun readBody(
+        /** 解析 `bytes a-b/c` 的终点（b）；缺失或格式不符返回 null。 */
+        private fun contentRangeEnd(header: String?): Long? =
+            header
+                ?.trim()
+                ?.removePrefix("bytes")
+                ?.trim()
+                ?.substringAfter('-')
+                ?.substringBefore('/')
+                ?.toLongOrNull()
+
+        /** 消费并丢弃 [skip] 字节，真实消费字节全部计入 [onBytesRead]；跳过阶段即达末尾返回 false。 */
+        fun skipFully(
             input: InputStream,
             skip: Long,
-            buffer: ByteArray,
-            offset: Int,
-            length: Int,
             onBytesRead: ((Int) -> Unit)? = null,
-        ): Int {
+        ): Boolean {
             var remaining = skip
-            if (remaining > 0) {
-                val discard = ByteArray(minOf(remaining, SKIP_CHUNK_BYTES.toLong()).toInt())
-                while (remaining > 0) {
-                    val toRead = minOf(remaining, discard.size.toLong()).toInt()
-                    val n = input.read(discard, 0, toRead)
-                    if (n == -1) return -1
-                    if (n > 0) {
-                        onBytesRead?.invoke(n)
-                        remaining -= n
-                    } else {
-                        // 自定义非阻塞流偶发返回 0 时退化单字节 read，防止跳过阶段忙等且不漏记消费字节
-                        if (input.read() == -1) return -1
-                        onBytesRead?.invoke(1)
-                        remaining--
-                    }
+            if (remaining <= 0) return true
+            val discard = ByteArray(minOf(remaining, SKIP_CHUNK_BYTES.toLong()).toInt())
+            while (remaining > 0) {
+                val toRead = minOf(remaining, discard.size.toLong()).toInt()
+                val n = input.read(discard, 0, toRead)
+                if (n == -1) return false
+                if (n > 0) {
+                    onBytesRead?.invoke(n)
+                    remaining -= n
+                } else {
+                    // 自定义非阻塞流偶发返回 0 时退化单字节 read，防止跳过阶段忙等且不漏记消费字节
+                    if (input.read() == -1) return false
+                    onBytesRead?.invoke(1)
+                    remaining--
                 }
             }
-            var done = 0
-            while (done < length) {
-                val n = input.read(buffer, offset + done, length - done)
-                if (n == -1) break
-                if (n > 0) onBytesRead?.invoke(n)
-                done += n
-            }
-            return if (done == 0) -1 else done
+            return true
         }
     }
 }

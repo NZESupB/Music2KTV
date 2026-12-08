@@ -5,6 +5,7 @@
 `ui-design.md` - 视觉规范、焦点与遥控器交互、手机触屏（`LocalIsTouch`）约定、各页面布局与设计稿位置，修改界面时必读
 
 ## 当前任务文档
+`workflow/261204-playback-cache-source-edit.md` - WebDAV 吞吐、可编辑数据源、主页常驻播放器、正常播放/暂停回填与 500MB 磁盘缓存管理；第八轮 F1–F9 维护所有权修复（职责归属表、锁顺序、逐项实现与门禁证据）
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
 
 ## 已归档任务
@@ -14,7 +15,15 @@
 `workflow/done/261203-phone-landscape-singing.md` - 原生手机横屏演唱体验（v0.3.0 / versionCode=4，待合入发布）：手机沉浸式全屏、WebDAV/SMB 实际播放字节单调时钟缓冲测速与展示、固定 40/60 封面歌词氛围布局、全端移除用户模板功能并非破坏迁移 Room v2→v3，含手机 API35 升级/限速/全屏与 TV API34 D-pad 实测记录
 
 ## 全局重要记忆
-- 2026-12-04 用户要求先发布可安装版本供实机测试，本次候选为 `v0.3.0-rc1`（`versionCode=4`），以功能分支创建 GitHub 预发布 Release 并更新 PR #4；最终双 Bot 复审仍待完成。后续正式版或下一测试版须使用更高 `versionCode`，支持覆盖安装此测试包。
+- WebDAV 播放吞吐：`WebDavFs.RangeSource` 顺序读取必须复用同一响应，只有 seek 才重开；标签/封面/内嵌歌词读取用 `openRandomAccess(...).use { }` 读完即关。不要再退回「每次读取新发一次 Range」，也不要靠加大 `CachedSource` 块掩盖根因。
+- 播放磁盘缓存统一走 `PlaybackCache`（Media3 `SimpleCache` + `CacheDataSource`），上限与 LRU 规则只在 `engine.io.DiskCachePolicy`：默认 500MB、单曲大于上限不缓存、当前播放曲目不参与自动淘汰、手动清理保留当前曲目。缓存 key 由 `engine.io.SongCacheKey` 从 `ktv://song/{id}?load=&v=<size>x<modifiedMs>` 派生，忽略加载令牌。
+- 缓存写入所有权（当前实现，勿沿用旧描述）：播放器侧用**只读** `PlaybackCache.CacheReadDataSource`——命中已提交跨度就读盘并刷新 LRU 访问时间，缺数据时向 `PlaybackDemand` 登记**实际字节位置**并等待唯一 owner，结构上没有网络工厂，不再使用 `CacheDataSource`/`FLAG_BLOCK_ON_CACHE`、也不在 `prepare()` 前等 writer 就绪。`SongPrefetcher` 是唯一 writer，按"读者需求（已按已提交索引过滤）→ 补洞"选目标，一次响应只读一个连续空洞，`FLAG_ALLOW_CACHE_FRAGMENTATION` + **256KiB** 分片及时 commit。`lockWriteRange` 只在拿到 hole 时返回，取得 cached span 时**绝不** `releaseHoleSpan`。取消只经 `SourceCancellation` 中断底层网络（OkHttp `Call.cancel` / [已脱敏]B socket abort），禁止跨线程 `close` Media3 数据源。
+- 维护协议（单一所有权）：`PlaybackCache.beginMaintenanceWindow/endMaintenanceWindow` 先关全局准入，再在窗口内"排空既有 writer → 隔离并等 reader 退出 → 回收 → 复核占用 → 切换数据源 → 提交偏好"，任何一步失败都不改偏好；恢复必须用 `PlaybackEngine.MediaBinding` 不可变快照（media/uri/key/size/mode/epoch）。自动 LRU 淘汰在 `SimpleCache` 回调内只**登记**候选，由 `drainPendingEvictions` 在安全点走准入协议删除，回调内不得等待。当前曲的数据源模式显式区分 Cached/Direct：直读曲不启 writer；调高上限使其可缓存时必须先退休并确认直读 reader 退出，再用同一快照重建只读缓存工厂。`clear` 在每个删除点现读 `activeKey`，不复用开始时快照。
+- 缓冲/下载速率语义：`PlaybackState.downloadBytesPerSec` 在播放与暂停回填期间持续更新；`null` = 无下载会话，`0` = 有会话但当前无传输。禁止把历史峰值冒充实时速率，UI 文案统一由 `engine.io.DownloadProgress` 决定。
+- 暂停/回填语义：回填在**正常播放与暂停期间都运行**（用户要求“暂停也可以缓冲”，不是“只有暂停才缓存”），恢复播放/切歌/换源/删源/淘汰/释放时取消；不承诺进程退出后继续下载。`SourceFs.openRandomAccess` 新增显式 `SourceReadIntent`：标签/封面/歌词用 `METADATA`（Range 限定 64KB 上界），播放用 `PLAYBACK`（复用长响应）。
+- 数据源编辑用 `SourceRepository.update`：保留 id/createdAt，`PasswordChange.Keep/Clear/Set` 表达留空保留/显式清除/替换；仅连接身份（type/location/port/share/subPath）变化才清该源歌曲并重扫，改名称/凭据保留曲库。编辑或删除前必须 `ScanManager.cancelAndJoin`，并调用 `PlaybackEngine.sourceEdited/sourceDeleted`。
+- 侧栏不再有「演唱」；全屏演唱只能由主页常驻迷你播放器（`AppShell` + `MiniPlayer`，全屏演唱页除外）进入。主页不提供显式退出按钮、点歌根层级不拦截系统返回；其他页面返回与系统返回回主页；KTV 返回浮层为「继续演唱」/「返回主页」且保持播放。
+- 2026-12-04 已发布 `v0.3.0-rc1`（`versionCode=4`）；2026-12-08 发布 `v0.3.0-rc2`（`versionCode=5`、`versionName=0.3.0-rc2`），沿用 `feat/phone-landscape-singing`（PR #4）创建 GitHub 预发布 Release。后续版本须继续提升 `versionCode` 以支持覆盖安装。
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
 - compileSdk 固定 36、AGP 8.13.x：androidx 最新版（core 1.19+、activity 1.13+、compose-bom 2026.06+）要求 compileSdk 37 + AGP 9.1，升级前必须整体评估，不要单独升某个库。
 - 纯逻辑（解析、匹配、DSP、KTV 布局度量、缓冲测速）一律放 `:engine`（纯 JVM，可直接 JUnit），不要放进 Android 模块。

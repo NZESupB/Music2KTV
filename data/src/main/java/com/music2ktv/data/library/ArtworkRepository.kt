@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.music2ktv.data.db.SongEntity
+import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.image.AmbientColors
 import com.music2ktv.engine.image.AmbientPalette
@@ -51,10 +52,12 @@ class ArtworkRepository(
             } else if (song?.coverOffset != null && song.coverLength != null && song.coverMime != null) {
                 if (song.coverLength > MAX_BYTES) throw IOException("封面超过 8MB")
                 sources.openFs(sources.config(song.sourceId)).use { fs ->
-                    TagReader.readCover(
-                        fs.openRandomAccess(song.path, song.size),
-                        CoverRef(song.coverOffset, song.coverLength, song.coverMime),
-                    )
+                    fs.openRandomAccess(song.path, song.size, SourceReadIntent.METADATA).use { source ->
+                        TagReader.readCover(
+                            source,
+                            CoverRef(song.coverOffset, song.coverLength, song.coverMime),
+                        )
+                    }
                 }
             } else {
                 null

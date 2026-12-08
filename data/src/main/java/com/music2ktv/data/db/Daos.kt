@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
 import androidx.room.Upsert
 import com.music2ktv.data.library.KnownSong
 import kotlinx.coroutines.flow.Flow
@@ -18,6 +19,9 @@ interface SourceDao {
 
     @Insert
     suspend fun insert(source: SourceEntity): Long
+
+    @Update
+    suspend fun update(source: SourceEntity)
 
     @Query("DELETE FROM source WHERE id = :id")
     suspend fun delete(id: Long)
@@ -46,6 +50,10 @@ interface SongDao {
 
     @Query("DELETE FROM song WHERE id IN (:ids)")
     suspend fun delete(ids: List<Long>)
+
+    /** 连接信息变化时旧路径全部失效，清空该源歌曲；队列项按外键级联删除。 */
+    @Query("DELETE FROM song WHERE sourceId = :sourceId")
+    suspend fun deleteBySource(sourceId: Long)
 
     @Transaction
     suspend fun apply(

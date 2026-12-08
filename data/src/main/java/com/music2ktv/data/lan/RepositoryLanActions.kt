@@ -97,7 +97,10 @@ class RepositoryLanActions(
                     put("artist", state.song?.artist)
                     put("playing", state.playing)
                     put("buffering", state.buffering)
-                    put("bufferingBytesPerSec", state.bufferingBytesPerSec)
+                    put("downloadBytesPerSec", state.downloadBytesPerSec)
+                    put("downloadError", state.downloadError)
+                    put("songBytes", state.song?.size ?: 0L)
+                    put("cachedBytes", state.cachedBytes)
                     put("positionMs", state.positionMs)
                     put("durationMs", state.durationMs)
                     put("vocalCut", state.vocalCut)
@@ -195,10 +198,11 @@ class RepositoryLanActions(
                 withContext(Dispatchers.Main.immediate) { scans.scan(id) }
                 return buildJsonObject { put("id", id) }
             }
-            method == "POST" && path.matches(Regex("/api/sources/\\d+/scan")) ->
-                withContext(Dispatchers.Main.immediate) {
-                    scans.scan(path.split('/')[3].toLong())
-                }
+            method == "POST" && path.matches(Regex("/api/sources/\\d+/scan")) -> {
+                // 编辑/扫描中的源拒绝重扫，避免 LAN 入口在编辑期间重新启动旧配置任务
+                val started = withContext(Dispatchers.Main.immediate) { scans.scan(path.split('/')[3].toLong()) }
+                if (!started) throw LanApiException(Status.CONFLICT, "数据源正在编辑或扫描中")
+            }
             else -> throw LanApiException(Status.NOT_FOUND, "接口不存在")
         }
         return buildJsonObject { put("ok", true) }

@@ -10,9 +10,12 @@ import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.library.Library
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceFs
+import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.io.CachedSource
+import com.music2ktv.engine.io.RandomAccessSource
 import com.music2ktv.engine.io.RemoteReadObserver
+import com.music2ktv.engine.io.SongCacheKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
@@ -32,6 +35,7 @@ class SourceDataSource internal constructor(
     private val loadConfig: suspend (Long) -> SourceConfig,
     private val openObservedFs: ObservedFsOpener,
     private val sessionOpener: ((Long?) -> RemoteReadSession?)? = null,
+    private val cancellation: SourceCancellation? = null,
 ) : BaseDataSource(true) {
     internal constructor(
         loadSong: suspend (Long) -> SongEntity?,
@@ -52,6 +56,7 @@ class SourceDataSource internal constructor(
         library: Library,
         sources: SourceRepository,
         monitor: PlaybackBufferingMonitor,
+        cancellation: SourceCancellation? = null,
     ) : this(
         loadSong = library::song,
         loadConfig = sources::config,
@@ -60,6 +65,7 @@ class SourceDataSource internal constructor(
                 sources.openFs(config, readObserver = observer)
             },
         sessionOpener = monitor::openRemoteSession,
+        cancellation = cancellation,
     )
 
     constructor(
@@ -91,6 +97,7 @@ class SourceDataSource internal constructor(
 
     private var fs: SourceFs? = null
     private var source: CachedSource? = null
+    private var randomSource: RandomAccessSource? = null
     private var readSession: RemoteReadSession? = null
     private val activeCallEpoch = ThreadLocal<Long>()
     private var uri: Uri? = null
@@ -121,6 +128,10 @@ class SourceDataSource internal constructor(
         try {
             val (id, loadToken) = parseSongRequest(uriString) ?: throw IOException("无效歌曲地址")
             val song = runBlocking(Dispatchers.IO) { loadSong(id) } ?: throw IOException("歌曲已被移除")
+            // 地址里的版本必须与当前数据库版本一致：文件被替换后继续用旧地址会混流
+            if (!SongCacheKey.matches(uriString, song.size, song.modifiedMs)) {
+                throw IOException("歌曲文件已更新，请重新点播该歌曲")
+            }
             val config = runBlocking(Dispatchers.IO) { loadConfig(song.sourceId) }
             val session = if (config is SourceConfig.Local) null else sessionOpener?.invoke(loadToken)
             readSession = session
@@ -148,7 +159,11 @@ class SourceDataSource internal constructor(
                 }
             val fileSystem = openObservedFs.open(config, observer)
             fs = fileSystem
-            source = CachedSource(fileSystem.openRandomAccess(song.path, song.size))
+            val opened = fileSystem.openRandomAccess(song.path, song.size, SourceReadIntent.PLAYBACK)
+            randomSource = opened
+            // 预取任务可从其他线程通过该句柄安全中断底层网络；Media3 数据源仍归本线程关闭
+            cancellation?.register(opened)
+            source = CachedSource(opened)
             if (startPosition < 0 || startPosition > song.size) throw IOException("播放位置超过文件长度")
             position = startPosition
             remaining =
@@ -215,10 +230,17 @@ class SourceDataSource internal constructor(
         } finally {
             readSession = null
             try {
-                fs?.close()
+                source?.close()
             } finally {
-                fs = null
                 source = null
+                val opened = randomSource
+                randomSource = null
+                if (opened != null) cancellation?.unregister(opened)
+                try {
+                    fs?.close()
+                } finally {
+                    fs = null
+                }
             }
         }
     }
@@ -227,7 +249,8 @@ class SourceDataSource internal constructor(
         internal fun buildSongUri(
             songId: Long,
             loadToken: Long,
-        ): String = "ktv://song/$songId?load=$loadToken"
+            cacheTag: String? = null,
+        ): String = if (cacheTag == null) "ktv://song/$songId?load=$loadToken" else "ktv://song/$songId?load=$loadToken&v=$cacheTag"
 
         internal fun parseSongRequest(uri: String): Pair<Long, Long?>? {
             val parsed = runCatching { URI(uri) }.getOrNull() ?: return null

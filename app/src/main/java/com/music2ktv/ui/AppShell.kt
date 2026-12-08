@@ -36,6 +36,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.ui.components.MiniPlayer
 import com.music2ktv.ui.components.ToastHost
 import com.music2ktv.ui.glass.BackdropSource
 import com.music2ktv.ui.glass.Blob
@@ -64,10 +65,22 @@ enum class AppScreen(
     SETTINGS("设置"),
 }
 
+/** 侧栏可见项：演唱不再作为导航项，改由主页常驻迷你播放器进入全屏演唱。 */
+private val NAV_ITEMS =
+    listOf(
+        AppScreen.PICKER,
+        AppScreen.QUEUE,
+        AppScreen.SOURCES,
+        AppScreen.PHONE,
+        AppScreen.MICROPHONE,
+        AppScreen.SETTINGS,
+    )
+
 /**
  * 应用外壳：左侧玻璃导航栏 + 右侧内容。导航项按 OK 切换页面（不随焦点切换：内容区节点被移除时
  * 系统会把焦点交给侧栏，随焦点切换会导致页面跳回）。每次切换后焦点进入新页面的主要元素。
- * 非点歌页按返回键回到点歌，点歌页按返回键退出应用。
+ * 非点歌页按返回键回到主页（点歌页）；主页不提供显式退出按钮，系统返回键保持原生退出语义。
+ * 除全屏演唱外，内容区底部常驻迷你播放器，切页与返回主页都不会停播或清空队列。
  */
 @Composable
 fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
@@ -82,6 +95,7 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
     val backToPicker: () -> Unit = { navigate(AppScreen.PICKER) }
     val toast by vm.toast.collectAsStateWithLifecycle()
     val queue by vm.queue.collectAsStateWithLifecycle()
+    val playback by vm.playback.collectAsStateWithLifecycle()
     BackHandler(enabled = screen != AppScreen.PICKER && screen != AppScreen.KTV) { backToPicker() }
 
     if (screen == AppScreen.KTV) {
@@ -101,21 +115,32 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
         Row(Modifier.fillMaxSize().then(rootPadding)) {
             NavRail(current = screen, queueSize = queue.size, onSelect = navigate)
             Spacer(Modifier.width(if (isTouch) 12.dp else 20.dp))
-            Box(Modifier.weight(1f).fillMaxHeight()) {
-                when (screen) {
-                    AppScreen.PICKER -> PickerScreen(vm, focusToken)
-                    AppScreen.QUEUE ->
-                        QueueScreen(vm, focusToken, onBack = backToPicker, onPickSongs = backToPicker, onPlay = {
-                            vm.startPlayback()
-                            navigate(AppScreen.KTV)
-                        })
-                    AppScreen.SOURCES -> SourcesScreen(vm, focusToken, onBack = backToPicker)
-                    AppScreen.KTV -> Unit
-                    AppScreen.PHONE -> PhoneScreen(vm, focusToken, onBack = backToPicker)
-                    AppScreen.MICROPHONE -> MicrophoneScreen(vm, focusToken, onBack = backToPicker)
-                    AppScreen.SETTINGS ->
-                        SettingsScreen(vm, focusToken, onBack = backToPicker, onMicrophone = { navigate(AppScreen.MICROPHONE) })
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    when (screen) {
+                        AppScreen.PICKER -> PickerScreen(vm, focusToken)
+                        AppScreen.QUEUE ->
+                            QueueScreen(vm, focusToken, onBack = backToPicker, onPickSongs = backToPicker, onPlay = {
+                                vm.startPlayback()
+                                navigate(AppScreen.KTV)
+                            })
+                        AppScreen.SOURCES -> SourcesScreen(vm, focusToken, onBack = backToPicker)
+                        AppScreen.KTV -> Unit
+                        AppScreen.PHONE -> PhoneScreen(vm, focusToken, onBack = backToPicker)
+                        AppScreen.MICROPHONE -> MicrophoneScreen(vm, focusToken, onBack = backToPicker)
+                        AppScreen.SETTINGS ->
+                            SettingsScreen(vm, focusToken, onBack = backToPicker, onMicrophone = { navigate(AppScreen.MICROPHONE) })
+                    }
                 }
+                MiniPlayer(
+                    playback = playback,
+                    queueSize = queue.size,
+                    onTogglePlay = vm.player::togglePause,
+                    onOpenKtv = { navigate(AppScreen.KTV) },
+                    onOpenQueue = { navigate(AppScreen.QUEUE) },
+                    onOpenPicker = { navigate(AppScreen.PICKER) },
+                    modifier = Modifier.padding(top = if (isTouch) 6.dp else 10.dp),
+                )
             }
         }
         ToastHost(toast, Modifier.align(Alignment.BottomCenter).padding(bottom = 36.dp))
@@ -137,7 +162,7 @@ private fun NavRail(
         Column(columnModifier, verticalArrangement = Arrangement.spacedBy(if (isTouch) 4.dp else 6.dp)) {
             Text("Music2KTV", style = MaterialTheme.typography.titleMedium, maxLines = 1, modifier = Modifier.padding(6.dp))
             Spacer(Modifier.height(4.dp))
-            AppScreen.entries.forEach { item ->
+            NAV_ITEMS.forEach { item ->
                 val label = if (item == AppScreen.QUEUE && queueSize > 0) "${item.label} $queueSize" else item.label
                 GlassSurface(
                     onClick = { onSelect(item) },
@@ -147,8 +172,8 @@ private fun NavRail(
                             .height(if (isTouch) 44.dp else 36.dp)
                             // 侧栏首尾不向上/下越界，避免焦点按几何就近跳进内容区
                             .focusProperties {
-                                if (item == AppScreen.entries.first()) up = FocusRequester.Cancel
-                                if (item == AppScreen.entries.last()) down = FocusRequester.Cancel
+                                if (item == NAV_ITEMS.first()) up = FocusRequester.Cancel
+                                if (item == NAV_ITEMS.last()) down = FocusRequester.Cancel
                             },
                     style = GlassStyles.Capsule,
                     selected = item == current,

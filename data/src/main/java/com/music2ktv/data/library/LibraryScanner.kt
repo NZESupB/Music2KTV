@@ -3,6 +3,7 @@ package com.music2ktv.data.library
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.source.FsEntry
 import com.music2ktv.data.source.SourceFs
+import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.engine.tags.AudioFormat
 import com.music2ktv.engine.tags.TagReader
 import com.music2ktv.engine.text.Pinyin
@@ -138,7 +139,7 @@ class LibraryScanner(
         entry: FsEntry,
         old: KnownSong?,
     ): SongEntity {
-        val tags = TagReader.read(fs.openRandomAccess(entry.path, entry.size), entry.name)
+        val tags = fs.openRandomAccess(entry.path, entry.size, SourceReadIntent.METADATA).use { TagReader.read(it, entry.name) }
         val title =
             tags.title
                 ?.trim()

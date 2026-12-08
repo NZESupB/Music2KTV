@@ -307,5 +307,16 @@ class BufferingSpeedTracker(
                     String.format(Locale.US, "%.1f KB/s", maxOf(0.1, bytesPerSecond / 1024.0))
             }
         }
+
+        /**
+         * 持续显示场景用：[bytesPerSecond] 为 null 表示当前没有下载会话（不显示），
+         * 0 表示会话仍在但没有传输，显式显示 `0 KB/s` 而不是沿用历史峰值。
+         */
+        fun formatSpeedOrIdle(bytesPerSecond: Long?): String =
+            when {
+                bytesPerSecond == null -> ""
+                bytesPerSecond <= 0L -> "0 KB/s"
+                else -> formatSpeed(bytesPerSecond)
+            }
     }
 }

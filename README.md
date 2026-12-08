@@ -2,7 +2,7 @@
 
 将自己的 MP3 / FLAC 曲库带到 Android TV，用遥控器或同一局域网内的手机点歌，以 KTV 画面显示同步歌词。
 
-`v0.3.0-rc1` 为实机测试预发布版（`versionCode 4`），包含手机全屏、远程缓冲测速、固定演唱布局与歌词异常恢复修复。安装前请阅读下方模板升级说明。最终独立复审、真实手机/电视、API 24、SMB NAS、USB 和麦克风验证仍待完成。
+`v0.3.0-rc2` 为实机测试预发布版（`versionCode 5`），包含 WebDAV 顺序读复用（消除每 64KiB 一次 RTT 的缓冲瓶颈）、数据源二次编辑、主页常驻迷你播放器（侧栏已无「演唱」项）、播放与暂停回填期间的持续下载速率、可设上限（默认 500MB）的磁盘缓存与 LRU 自动清理，以及移除显式退出按钮并统一「返回主页」语义。安装前请阅读下方升级说明。真实手机/电视、API 24、SMB NAS、USB 和麦克风验证仍待完成。
 
 ## 当前功能
 
@@ -83,7 +83,7 @@ adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 
 ## 电视遥控器
 
-侧栏用方向键移动焦点，按 OK 才切换页面。点歌页可用屏幕首字母键盘，例如 `CSWF`；数据源文本框按 OK 进入编辑，输入完成或失焦后退出编辑。
+侧栏用方向键移动焦点，按 OK 才切换页面；侧栏不再有「演唱」，全屏演唱从主页底部常驻迷你播放器的「全屏演唱」进入。点歌页可用屏幕首字母键盘，例如 `CSWF`；数据源文本框按 OK 进入编辑，输入完成或失焦后退出编辑。
 
 | 演唱页按键 | 操作 |
 |---|---|
@@ -92,9 +92,9 @@ adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 | 菜单 / 长按 OK | 打开快捷设置 |
 | 媒体下一首 / 频道+ | 切歌 |
 | 上 / 下（纯文本歌词、无浮层） | 翻歌词行 |
-| 返回 | 先关闭当前浮层；再次返回显示离开确认 |
+| 返回 | 先关闭当前浮层；再次返回显示「返回主页？」确认 |
 
-离开确认中的“返回点歌”保留音乐播放；“暂停并返回”暂停并回到点歌页。队列为空时请先点歌。
+确认弹窗中的“继续演唱”关闭浮层继续全屏演唱，“返回主页”回到应用内主页并保持音乐播放。队列为空时请先点歌。
 
 ## 歌词与演唱显示
 
@@ -124,7 +124,7 @@ adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 
 ## 验证范围
 
-- Kotlin 格式（`ktlintCheck`）、Android Lint、95 项 `:engine` + 83 项 `:data` + 8 项 `:app` 单元测试以及 Debug / Release（`assembleRelease` 未签名包，`versionCode=4`、`versionName=0.3.0`，`arm64-v8a` / `armeabi-v7a`）构建与 R8/badging 校验通过。
+- Kotlin 格式（`ktlintCheck`）、Android Lint、117 项 `:engine` + 162 项 `:data` + 8 项 `:app` 单元测试（共 287 项）以及 Debug / Release（`assembleRelease` 未签名包，`versionCode=5`、`versionName=0.3.0-rc2`，`arm64-v8a` / `armeabi-v7a`）构建与 R8/badging 校验通过。
 - Android 手机 API 35 模拟器（`ktdbg`）：验证冷启动/后台返回/输入法收起/系统弹窗后沉浸式全屏恢复与边缘手势呼出、刘海安全区与搜索输入、从 `v0.2.0`（含自定义模板表及偏好）升级至 `v0.3.0` 保留曲库/队列/歌词/非模板设置、横屏 40/60 封面歌词/长句翻译/无封面占位/二维码与浮层避让、设置重启持久化、本地无缓冲速率展示、限速 12 KB/s WebDAV 实时缓冲速率及就绪/seek/暂停重置，以及 LAN 网页无模板页签。
 - Android TV API 34 ARM64 只读模拟器（`phonetics_tv4k`）：验证 D-pad 添加本地数据源扫描、点歌入队、队列置顶焦点保持、固定 40/60 演唱页、快捷设置/控制条/退出弹窗单次返回键关闭与退出流程，以及历史版本中的 WebDAV/SMB/FLAC 流程。
 - 尚未验收真机手机/电视与低端 GPU 性能、API 24 真机、真实 SMB 服务器、物理 U 盘热插拔、麦克风延迟与真实外部浏览器手机触控。模拟器帧耗时不能代表实体设备性能；`v0.3.0` 尚未发布 GitHub Release。

@@ -9,6 +9,7 @@ import com.music2ktv.data.playback.PlaybackEngine
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.settings.SettingsState
 import com.music2ktv.data.source.SourceFs
+import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.lyrics.LrcParser
 import com.music2ktv.engine.lyrics.LyricCandidate
@@ -375,7 +376,10 @@ class LyricsRepository internal constructor(
             try {
                 if (song.hasLyrics) {
                     openTagFs(song).use { fs ->
-                        val tags = TagReader.read(fs.openRandomAccess(song.path, song.size), song.path.substringAfterLast('/'))
+                        val tags =
+                            fs.openRandomAccess(song.path, song.size, SourceReadIntent.METADATA).use {
+                                TagReader.read(it, song.path.substringAfterLast('/'))
+                            }
                         val parsed = tags.syncedLyrics ?: tags.lyricsText?.let(LrcParser::parse)
                         if (parsed != null && parsed.lines.isNotEmpty()) {
                             val document =

@@ -27,8 +27,14 @@ internal interface RemoteReadSession : Closeable {
 }
 
 /**
- * 协调播放缓冲状态与远程速率采样：仅在活跃媒体及其绑定读取请求有效时按固定发布间隔采样，
- * 并在 seek、换歌、暂停/就绪、失败时立即重置或清空，丢弃过期会话与跨曲迟到回调。
+ * 协调当前媒体的远程载荷速率采样。
+ *
+ * 计量在整首歌曲绑定期间保持开启（不再只在缓冲时开启）：正在播放、暂停后继续缓存当前歌曲、
+ * 以及缓存回填都由同一套观测器上报真实网络字节。暂停与 seek 只做窗口失效（readEpoch 推进）
+ * 与清零，避免旧请求污染新窗口。
+ *
+ * 发布语义：没有打开会话（本地曲目、尚未打开、播放器已关闭数据源）返回 null；
+ * 有会话但当前无传输返回 0，由 UI 显示明确的「0 KB/s」而不是历史峰值。
  */
 internal class PlaybackBufferingMonitor(
     private val clockNs: () -> Long = System::nanoTime,
@@ -39,10 +45,8 @@ internal class PlaybackBufferingMonitor(
     private var nextMediaToken = 0L
     private var nextOpenToken = 0L
     private var activeMediaToken = NO_TOKEN
-    private var activeOpenToken = NO_TOKEN
-    private var hasRemoteSession = false
+    private val openTokens = mutableSetOf<Long>()
     private var readEpoch = 0L
-    private var meteringAllowed = false
     private var lastPublishedNs = NO_TIME
     private var currentSpeedBps: Long? = null
 
@@ -59,10 +63,8 @@ internal class PlaybackBufferingMonitor(
         if (mediaToken <= NO_TOKEN) return
         synchronized(lock) {
             activeMediaToken = mediaToken
-            activeOpenToken = NO_TOKEN
-            hasRemoteSession = false
+            openTokens.clear()
             readEpoch += 1L
-            meteringAllowed = true
             tracker.reset()
             lastPublishedNs = NO_TIME
             currentSpeedBps = null
@@ -72,42 +74,30 @@ internal class PlaybackBufferingMonitor(
     /** 为匹配当前活跃媒体的 [SourceDataSource.open] 建立读取会话；过期或未绑定媒体返回 null。 */
     fun openRemoteSession(mediaToken: Long?): RemoteReadSession? =
         synchronized(lock) {
-            if (mediaToken == null || mediaToken <= NO_TOKEN || mediaToken != activeMediaToken) {
-                return@synchronized null
-            }
+            if (activeMediaToken == NO_TOKEN || mediaToken != activeMediaToken) return@synchronized null
             nextOpenToken += 1L
             val openToken = nextOpenToken
-            activeOpenToken = openToken
-            hasRemoteSession = true
-            if (meteringAllowed) {
-                tracker.setBuffering(true)
-            }
+            openTokens += openToken
+            tracker.setBuffering(true)
             Session(mediaToken, openToken)
         }
 
-    fun onSeek(activateIfPlaying: Boolean? = null) {
+    fun onSeek() {
         synchronized(lock) {
             readEpoch += 1L
-            meteringAllowed = (activateIfPlaying ?: meteringAllowed) && activeMediaToken != NO_TOKEN
-            if (meteringAllowed) {
-                tracker.resetForSeek()
-                if (hasRemoteSession) {
-                    tracker.setBuffering(true)
-                }
-            } else {
-                tracker.reset()
-            }
+            tracker.resetForSeek()
+            if (openTokens.isNotEmpty()) tracker.setBuffering(true)
             lastPublishedNs = NO_TIME
             currentSpeedBps = null
         }
     }
 
-    /** 暂停仅使在途读取过期并清空窗口，保留当前打开会话，以便同曲恢复播放无需重开流即可继续测速。 */
+    /** 暂停只使在途读取过期并清空窗口；计量保持可用，便于暂停期间继续缓存当前歌曲。 */
     fun onPauseOrStop() {
         synchronized(lock) {
             readEpoch += 1L
-            meteringAllowed = false
-            tracker.reset()
+            // 保留 tracker 的激活态：暂停回填的新字节仍要计入，否则只能显示 0
+            tracker.resetForSeek()
             lastPublishedNs = NO_TIME
             currentSpeedBps = null
         }
@@ -126,43 +116,26 @@ internal class PlaybackBufferingMonitor(
         }
     }
 
-    fun syncState(isBuffering: Boolean): Long? =
+    /** 采样当前下载速率（按发布间隔节流）；null = 无会话，0 = 有会话但当前无传输。 */
+    fun sample(): Long? =
         synchronized(lock) {
-            if (!isBuffering || activeMediaToken == NO_TOKEN) {
-                if (meteringAllowed) {
-                    readEpoch += 1L
-                    meteringAllowed = false
-                }
-                tracker.setBuffering(false)
+            if (activeMediaToken == NO_TOKEN || openTokens.isEmpty()) {
                 lastPublishedNs = NO_TIME
                 currentSpeedBps = null
                 return@synchronized null
             }
-            if (!meteringAllowed) {
-                readEpoch += 1L
-                meteringAllowed = true
-            }
-            if (!hasRemoteSession) {
-                tracker.setBuffering(false)
-                lastPublishedNs = NO_TIME
-                currentSpeedBps = null
-                return@synchronized null
-            }
-            tracker.setBuffering(true)
             val now = clockNs()
             if (lastPublishedNs == NO_TIME || now - lastPublishedNs >= publishIntervalNs) {
                 lastPublishedNs = now
-                currentSpeedBps = tracker.sampleBytesPerSecond()
+                currentSpeedBps = tracker.sampleBytesPerSecond() ?: 0L
             }
             currentSpeedBps
         }
 
     private fun invalidateMediaLocked() {
         activeMediaToken = NO_TOKEN
-        activeOpenToken = NO_TOKEN
-        hasRemoteSession = false
+        openTokens.clear()
         readEpoch += 1L
-        meteringAllowed = false
         tracker.reset()
         lastPublishedNs = NO_TIME
         currentSpeedBps = null
@@ -177,18 +150,13 @@ internal class PlaybackBufferingMonitor(
 
         override fun beginReadCall(): Long =
             synchronized(lock) {
-                if (closed || !meteringAllowed || mediaToken != activeMediaToken || openToken != activeOpenToken) {
-                    INVALID_EPOCH
-                } else {
-                    readEpoch
-                }
+                if (isCallValidLocked(readEpoch)) readEpoch else INVALID_EPOCH
             }
 
         private fun isCallValidLocked(callEpoch: Long): Boolean =
             !closed &&
-                meteringAllowed &&
                 mediaToken == activeMediaToken &&
-                openToken == activeOpenToken &&
+                openToken in openTokens &&
                 callEpoch != INVALID_EPOCH &&
                 callEpoch == readEpoch
 
@@ -229,9 +197,11 @@ internal class PlaybackBufferingMonitor(
             synchronized(lock) {
                 if (closed) return@synchronized
                 closed = true
-                if (activeOpenToken == openToken) {
-                    activeOpenToken = NO_TOKEN
-                    hasRemoteSession = false
+                openTokens -= openToken
+                if (openTokens.isEmpty() && mediaToken == activeMediaToken) {
+                    tracker.setBuffering(false)
+                    lastPublishedNs = NO_TIME
+                    currentSpeedBps = null
                 }
             }
         }

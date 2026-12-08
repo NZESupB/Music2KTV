@@ -4,7 +4,7 @@
 - AI 概念图：`design/concepts/`（01 首页、02 点歌、05 模板编辑器、06 手机点歌页）——早期霓虹扁平方向，**已被玻璃质感方向取代**，仅作布局参考。
 - 交互式高保真线框图（含遥控器焦点流模拟）：会话可视化 `music2ktv-tv-wireframes.html`，已改为玻璃质感（CSS `backdrop-filter` 预览，参数与 `GlassStyle` 对应）。
 - 玻璃样式板与正式页面截图：`design/glass/`（仅本机留存，不入库）；phase2-* 为扫描/撤权保护，final-folder.png 为目录筛选，final-template-confirm.png 为未保存确认，final-ktv-controls.png 为演唱控制，final-phone.jpg 为 390px 手机网页。
-- 状态：已移除独立首页与用户模板功能，应用启动直达点歌页；点歌/队列/数据源、固定横屏演唱页、手机点歌、麦克风与设置已接入统一玻璃组件，并完成 API34 TV 模拟器 D-pad 与 API35 手机横屏沉浸式联调。
+- 状态：已移除独立首页、用户模板功能与侧栏「演唱」导航项，应用启动直达点歌页（主页），主页底部常驻迷你播放器作为全屏演唱入口；点歌/队列/数据源、固定横屏演唱页、手机点歌、麦克风与设置已接入统一玻璃组件，并完成 API34 TV 模拟器 D-pad 与 API35 手机横屏沉浸式联调。
 
 ## 视觉语言：玻璃质感
 - 背景：深色渐变 `#1C1046`→`#0B0820`→`#12324A` + 品红/青/紫大光晕；KTV 页由封面提取的 `AmbientPalette` 氛围渐变决定，无封面时回落稳定深色渐变与黑胶占位。
@@ -43,7 +43,7 @@
 - 焦点视觉（1.06 放大、描边、辉光）只在 `!isTouch` 时启用；触摸下按钮 44dp 高、导航项 44dp，文本输入框 44dp。
 - 根容器触摸时 `WindowInsets.safeDrawing` + `imePadding()`，外边距横向 12dp、纵向 8dp；Manifest 锁定横屏并配置 `android:windowSoftInputMode="adjustResize"`，不做竖屏布局。
 - 手机沉浸式全屏：`MainActivity` 对触屏设备启用 `enableEdgeToEdge(SystemBarStyle.dark(TRANSPARENT), ...)` 并在冷启动、`onResume`、`onWindowFocusChanged(true)` 以及 `WindowInsets.ime` 关闭过渡结束后重施 `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE` + `hide(systemBars)`（兼容 minSdk 24），允许边缘手势临时呼出系统栏且不遮挡刘海安全区与搜索输入；TV（`!isTouch`）完全跳过全屏隐藏逻辑。
-- 导航与返回：全设备已移除首页，启动直接进入点歌页（`PICKER`）；非点歌且非 KTV 页在触摸端标题行左端提供 `TouchBackButton`（44dp `GlassStyles.Capsule`，与系统 `BackHandler` 共用同一回退 lambda）。点歌页子浏览态（已选歌手/文件夹）通过 `TouchBackButton` 与 `BackHandler(inSubBrowse)` 共用 `handleBack` 返回分类；位于点歌页根层级时，触屏「← 退出」显式调用 `Activity.finish()`，遥控器则不拦截系统返回键（交由系统默认分发退出 Activity）。KTV 轻触控制浮层补充「离开」入口复用 `EXIT` 浮层（「返回点歌」）。
+- 导航与返回：全设备已移除首页，启动直接进入点歌页（`PICKER`）；非点歌且非 KTV 页在触摸端标题行左端提供 `TouchBackButton`（44dp `GlassStyles.Capsule`，与系统 `BackHandler` 共用同一回退 lambda）。点歌页子浏览态（已选歌手/文件夹）通过 `TouchBackButton` 与 `BackHandler(inSubBrowse)` 共用 `handleBack` 返回分类；位于点歌页根层级时，触屏「← 退出」显式调用 `Activity.finish()`，遥控器则不拦截系统返回键（交由系统默认分发退出 Activity）。KTV 轻触控制浮层补充「返回主页」入口，复用 `HOME` 浮层（「继续演唱」/「返回主页」，均保持播放，不再提供「暂停并返回」）。侧栏已无「演唱」项：全屏演唱只能由主页迷你播放器的「全屏演唱」或「继续演唱」进入；点歌主页不提供显式退出按钮（不再出现「← 退出」），点歌根层级不拦截系统返回，保留系统原生退出语义；其余页面的 `TouchBackButton` 与系统 `BackHandler` 一律回到主页（`PICKER`）。迷你播放器固定在内容区底部（`AppShell`，除全屏演唱外所有页面可见），显示当前歌曲、播放/暂停、进度、下载速率/已缓存状态与全屏演唱入口，无歌曲时显示占位与「已点 N 首」「去点歌」入口；切页与返回主页不停播、不清空队列。
 - 歌词区翻行与进度条 seek 用独立 `pointerInput` 放在背景层，避免吞掉底栏/浮层事件；触摸文案统一用「点按 / 轻触」而非「按 OK」。
 
 ## 播放页遥控器与 `KtvScene`
@@ -53,7 +53,7 @@
 | ←/→ | 快退/快进 5 秒（无浮层时） |
 | 菜单 / 长按 OK | 右侧快捷面板：人声模式、歌词翻译开关、字号 `−/+`、字体切换、换一个歌词、偏移 ±100ms、重新查找歌词、手机点歌 |
 | 媒体下一首 / 频道+ | 切歌 |
-| 返回 | 逐层关闭浮层，最终退出至点歌页（已移除首页；`KtvScene` 的 `root.focusable` 仅在 `overlay == NONE` 时启用，避免嵌套焦点截获首次返回键） |
+| 返回 | 逐层关闭浮层；`NONE` 时弹出「返回主页？」浮层（可「继续演唱」或「返回主页」，音乐保持播放；`KtvScene` 的 `root.focusable` 仅在 `overlay == NONE` 时启用，避免嵌套焦点截获首次返回键） |
 
 - `KtvScene` 采用固定横屏 40/60 布局：左侧约 40% 大圆专辑封面（无封面展示稳定黑胶占位），伴随封面色生成全屏氛围背景，底部随 `levels` 跳动音符（暂停或关闭动画时静止）；右侧约 60% 顶部左对齐歌名与歌手（避让右上角配对二维码），下方左对齐较小字号的当前歌词（支持换行卡拉 OK 染色）、渐淡上下文歌词与有界换行翻译。
 - 演唱页顶部浮层（触屏右上配对二维码等）与底栏 HUD 实测高度通过 `KtvScene(topEndQrWidthDp/HeightDp, bottomHudReserveDp)` → `LyricLayoutMetrics.verticalInsets` 纳入标题区与歌词留白，`safeTop` 只加一次；浮层不可见或非触屏时传 0，保持 TV 与无二维码布局紧凑。
