@@ -5,6 +5,7 @@ package com.music2ktv.data.playback
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.CacheSpan
 import com.music2ktv.data.source.RangeSupportAware
 import com.music2ktv.data.source.WebDavHttpException
 import com.music2ktv.engine.io.ByteRange
@@ -451,6 +452,7 @@ internal class SongPrefetcher(
                         roundCancellation = roundCancellation,
                         rangeIndex = rangeIndex,
                         range = primary,
+                        holeEndExclusive = allRanges.last().endExclusive,
                         streamInFlight = streamInFlight,
                         streamPositions = streamPositions,
                         phase2Gate = phase2Gate,
@@ -481,6 +483,7 @@ internal class SongPrefetcher(
         roundCancellation: SourceCancellation,
         rangeIndex: ByteRangeIndex,
         range: ByteRange,
+        holeEndExclusive: Long,
         streamInFlight: AtomicLongArray,
         streamPositions: AtomicLongArray,
         phase2Gate: CompletableDeferred<Boolean>,
@@ -499,6 +502,8 @@ internal class SongPrefetcher(
                 },
             )
         var position = range.start
+        var writeEnd = range.endExclusive
+        var continuationHole: CacheSpan? = null
         try {
             val spec =
                 DataSpec
@@ -506,14 +511,16 @@ internal class SongPrefetcher(
                     .setUri(android.net.Uri.parse(request.uri))
                     .setKey(request.key)
                     .setPosition(range.start)
-                    .setLength(range.length)
+                    // 可读长度保留到空洞末尾以便复用 200；发给服务器的 Range 只覆盖主段。
+                    .setLength(holeEndExclusive - range.start)
+                    .setCustomData(range)
                     .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
                     .build()
             dataSource.open(spec)
             onOpen()
             val buffer = ByteArray(READ_CHUNK_BYTES)
-            while (!request.cancelled && !roundPreempted.get() && position < range.endExclusive) {
-                val want = minOf(buffer.size.toLong(), range.endExclusive - position).toInt()
+            while (!request.cancelled && !roundPreempted.get() && position < writeEnd) {
+                val want = minOf(buffer.size.toLong(), writeEnd - position).toInt()
                 val localUncommitted = uncommittedFor(dataSource, position - range.start)
                 streamInFlight.set(0, localUncommitted)
                 val totalInFlight = totalInFlightBytes(streamInFlight, want.toLong())
@@ -529,10 +536,13 @@ internal class SongPrefetcher(
                 }
                 val rangeSupport = (dataSource as? RangeSupportAware)?.supportsRange
                 if (rangeSupport == false) {
-                    // 服务端忽略 Range（返回 200），禁用本曲并发防止重复从头下载
                     parallelDegraded.set(true)
-                    phase2Gate.complete(false)
-                } else if (!phase2Gate.isCompleted && (position - range.start) >= phase2ThresholdBytes) {
+                    if (phase2Gate.complete(false)) {
+                        // 尚未放行辅助流。拿到余下空洞的锁后，主流可沿同一 200 响应越过首段。
+                        continuationHole = cache.lockWriteRange(request.key, range.endExclusive, holeEndExclusive - range.endExclusive)
+                        continuationHole?.let { writeEnd = it.position + it.length }
+                    }
+                } else if (rangeSupport == true && !phase2Gate.isCompleted && (position - range.start) >= phase2ThresholdBytes) {
                     phase2Gate.complete(true)
                 }
                 if (request.demand.preemptionOutside(range.start, position, rangeIndex) != null) {
@@ -546,7 +556,11 @@ internal class SongPrefetcher(
             if (!e.cancelled || !roundPreempted.get()) throw e.upstreamFailure
         } finally {
             // 只吸收上游 open/read 的预期取消；close 中的缓存尾片提交异常仍是致命错误。
-            dataSource.close()
+            try {
+                dataSource.close()
+            } finally {
+                continuationHole?.let(cache::unlockWriteRange)
+            }
         }
     }
 

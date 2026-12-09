@@ -133,6 +133,20 @@ class WebDavFs internal constructor(
         size: Long,
         intent: SourceReadIntent,
         metadataMaxBytes: Int,
+    ): RandomAccessSource = openSource(path, size, intent, metadataMaxBytes, size)
+
+    override fun openPlayback(
+        path: String,
+        size: Long,
+        requestEndExclusive: Long,
+    ): RandomAccessSource = openSource(path, size, SourceReadIntent.PLAYBACK, 0, requestEndExclusive)
+
+    private fun openSource(
+        path: String,
+        size: Long,
+        intent: SourceReadIntent,
+        metadataMaxBytes: Int,
+        requestEndExclusive: Long,
     ): RandomAccessSource {
         val checked = checkedPath(path)
         val httpClient = if (intent == SourceReadIntent.PLAYBACK) mediaClient else controlClient
@@ -143,6 +157,7 @@ class WebDavFs internal constructor(
             size = size,
             intent = intent,
             metadataMaxBytes = metadataMaxBytes,
+            requestEndExclusive = requestEndExclusive,
         )
     }
 
@@ -189,7 +204,8 @@ class WebDavFs internal constructor(
         private val path: String,
         private val size: Long,
         intent: SourceReadIntent,
-        metadataMaxBytes: Int = 0,
+        metadataMaxBytes: Int,
+        private val requestEndExclusive: Long,
     ) : RandomAccessSource,
         RangeSupportAware {
         /**
@@ -239,8 +255,16 @@ class WebDavFs internal constructor(
             var reopens = 0
             while (true) {
                 val reused = stream?.let { it.next == position } == true
+                // 只有现成的整曲 200 响应可越过首段继续读；不能因此重开越界的 Range。
+                if (requestEndExclusive in 0..position && !(reused && supportsRange == false)) return -1
                 val active = ensureStream(position) ?: return -1
-                val n = readFrom(active, position, buffer, offset, length)
+                val want =
+                    if (supportsRange == true && requestEndExclusive >= 0) {
+                        minOf(length.toLong(), requestEndExclusive - position).toInt()
+                    } else {
+                        length
+                    }
+                val n = readFrom(active, position, buffer, offset, want)
                 if (n > 0) return n
                 releaseStream()
                 if (released) throw IOException("WebDAV 播放源已关闭：$path")
@@ -401,11 +425,12 @@ class WebDavFs internal constructor(
             synchronized(callLock) { if (activeCall === call) activeCall = null }
         }
 
-        /** 已知文件大小时显式给出结束位置；元数据短读限定上界，不把整曲拉到 EOF。 */
+        /** 分段与连续空洞均使用调用方的排他终点；元数据短读另受每次请求的预算约束。 */
         private fun rangeHeader(position: Long): String {
-            if (size > position) {
-                val end = if (requestBudget > 0) minOf(position + requestBudget - 1, size - 1) else size - 1
-                return "bytes=$position-$end"
+            if (requestEndExclusive > position) {
+                val length = requestEndExclusive - position
+                val count = if (requestBudget > 0) minOf(length, requestBudget.toLong()) else length
+                return "bytes=$position-${position + count - 1}"
             }
             return "bytes=$position-"
         }

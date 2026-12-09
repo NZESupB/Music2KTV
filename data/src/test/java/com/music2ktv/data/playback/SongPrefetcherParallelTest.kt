@@ -8,14 +8,17 @@ import androidx.media3.common.C
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.source.RangeSupportAware
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.WebDavFs
 import com.music2ktv.data.source.WebDavHttpException
+import com.music2ktv.engine.io.SongCacheKey
 import com.music2ktv.engine.tags.CoverRef
 import com.music2ktv.engine.tags.TagReader
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +29,9 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -38,9 +44,14 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.IOException
+import java.util.Random
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+private const val MIB = 1024 * 1024
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -180,50 +191,21 @@ class SongPrefetcherParallelTest {
         }
 
     @Test
-    fun `server ignoring Range (200 OK) suppresses auxiliary streams`() =
-        runBlocking {
-            val size = 6 * 1024 * 1024
-            val payload = ByteArray(size) { (it and 0xFF).toByte() }
-            val openedCount = AtomicInteger(0)
-            val key = "song:no-range-200"
-            val demand = PlaybackDemand(size.toLong())
-            cache.setActive(key, size.toLong())
+    fun `WebDAV 206 fetches each segment in a single disjoint GET`() {
+        val step = 5 * MIB / 2
+        verifyWebDavTransfer(8 * MIB, listOf(0 until step, step until 2 * step, 2 * step until 8 * MIB))
+    }
 
-            val prefetcher =
-                SongPrefetcher(
-                    cache = cache,
-                    upstreamFor = { _ ->
-                        DataSource.Factory {
-                            MemoryRangeDataSource(payload, supportsRange = false) { _, _ ->
-                                openedCount.incrementAndGet()
-                            }
-                        }
-                    },
-                    auxStaggerDelayMs = 5L,
-                    phase2ThresholdBytes = 256L * 1024L,
-                )
+    @Test
+    fun `WebDAV 200 keeps the first response and consumes the full body only once`() {
+        verifyWebDavTransfer(6 * MIB, listOf(0 until 2 * MIB), ignoresRange = true)
+    }
 
-            val finished = AtomicBoolean(false)
-            prefetcher
-                .start(
-                    scope = scope,
-                    uri = "ktv://song/3?load=1&v=${size}x1",
-                    key = key,
-                    contentBytes = size.toLong(),
-                    demand = demand,
-                    allowParallel = true,
-                    onFinished = { finished.set(true) },
-                ).await()
-
-            withTimeout(15_000L) {
-                while (!finished.get()) {
-                    Thread.sleep(20)
-                }
-            }
-            assertTrue(cache.isFullyCached(key, size.toLong()))
-            // Primary finished [0..2MiB) (detecting 200 -> degrading), then 1 single-stream pass for remaining 4 MiB = 2 opens total (no aux streams!)
-            assertEquals(2, openedCount.get())
-        }
+    @Test
+    fun `WebDAV 206 bounds both GETs around a previously committed cache span`() {
+        val island = (MIB + 17) until (2 * MIB + 31)
+        verifyWebDavTransfer(3 * MIB, listOf(0 until island.first, (island.last + 1) until 3 * MIB), cachedIsland = island)
+    }
 
     @Test
     fun `cancelAllAndWait cleanly drains parallel streams and releases hole locks`() =
@@ -316,6 +298,139 @@ class SongPrefetcherParallelTest {
             }
         } finally {
             server.close()
+        }
+    }
+
+    private fun verifyWebDavTransfer(
+        size: Int,
+        expectedRanges: List<IntRange>,
+        ignoresRange: Boolean = false,
+        cachedIsland: IntRange? = null,
+    ) = runBlocking {
+        val payload = ByteArray(size).also { Random(42).nextBytes(it) }
+        val song =
+            SongEntity(
+                id = 1,
+                sourceId = 1,
+                path = "range.flac",
+                size = size.toLong(),
+                modifiedMs = 1,
+                title = "Range",
+                artist = null,
+                album = null,
+                durationMs = null,
+                format = "FLAC",
+                titleInitials = "R",
+                artistInitials = "",
+                hasLyrics = false,
+                coverOffset = null,
+                coverLength = null,
+                coverMime = null,
+                addedAt = 0,
+            )
+        val uri = SourceDataSource.buildSongUri(song.id, 1, SongCacheKey.version(song.size, song.modifiedMs))
+        val key = SongCacheKey.keyFor(song.id, song.size, song.modifiedMs)
+        cache.setActive(key, song.size)
+        cachedIsland?.let { island ->
+            val length = island.last + 1 - island.first
+            val position = island.first.toLong()
+            val hole = requireNotNull(cache.lockWriteRange(key, position, length.toLong()))
+            try {
+                val disk = cache.simpleCache()
+                val file = disk.startFile(key, position, length.toLong())
+                file.outputStream().use { it.write(payload, island.first, length) }
+                disk.commitFile(file, length.toLong())
+            } finally {
+                cache.unlockWriteRange(hole)
+            }
+        }
+
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.method != "GET" || request.url.encodedPath != "/dav/${song.path}") return MockResponse(code = 404)
+                        if (ignoresRange) {
+                            return MockResponse
+                                .Builder()
+                                .body(Buffer().write(payload))
+                                .build()
+                        }
+                        val range = request.headers["Range"] ?: return MockResponse(code = 400)
+                        val bounds = Regex("bytes=(\\d+)-(\\d+)").matchEntire(range)?.groupValues ?: return MockResponse(code = 416)
+                        val start = bounds[1].toIntOrNull() ?: return MockResponse(code = 416)
+                        val end = bounds[2].toIntOrNull() ?: return MockResponse(code = 416)
+                        if (end !in start until size) return MockResponse(code = 416)
+                        return MockResponse
+                            .Builder()
+                            .code(206)
+                            .addHeader("Content-Range", "bytes $start-$end/$size")
+                            .body(Buffer().write(payload, start, end - start + 1))
+                            .build()
+                    }
+                }
+            server.start()
+            val config = SourceConfig.WebDav(server.url("/dav/").toString(), null, null)
+            // 在 OkHttp 层统计正文的实际读取字节，能观测到 200 降级时被跳过的前缀。
+            val bodyBytes = AtomicLong()
+            val client =
+                OkHttpClient
+                    .Builder()
+                    .eventListener(
+                        object : EventListener() {
+                            override fun responseBodyEnd(
+                                call: Call,
+                                byteCount: Long,
+                            ) {
+                                bodyBytes.addAndGet(byteCount)
+                            }
+                        },
+                    ).build()
+            val prefetcher =
+                SongPrefetcher(
+                    cache = cache,
+                    upstreamFor = { cancellation ->
+                        DataSource.Factory {
+                            SourceDataSource(
+                                loadSong = { id -> song.takeIf { it.id == id } },
+                                loadConfig = { config },
+                                openObservedFs = ObservedFsOpener { source, _ -> WebDavFs(source as SourceConfig.WebDav, client) },
+                                cancellation = cancellation,
+                            )
+                        }
+                    },
+                    auxStaggerDelayMs = 0L,
+                    phase2ThresholdBytes = 256L * 1024L,
+                )
+            try {
+                val finished = CompletableDeferred<Unit>()
+                withTimeout(15_000L) {
+                    prefetcher
+                        .start(
+                            scope = scope,
+                            uri = uri,
+                            key = key,
+                            contentBytes = song.size,
+                            demand = PlaybackDemand(song.size),
+                            allowParallel = true,
+                            onFinished = { finished.complete(Unit) },
+                            onError = { _, message -> finished.completeExceptionally(IOException(message)) },
+                        ).await()
+                    finished.await()
+                }
+                val requests = List(server.requestCount) { requireNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
+                assertEquals(expectedRanges.size, requests.size)
+                assertTrue(requests.all { it.method == "GET" })
+                val expectedHeaders = expectedRanges.map { "bytes=${it.first}-${it.last}" }.sorted()
+                assertEquals(expectedHeaders, requests.map { it.headers["Range"].orEmpty() }.sorted())
+                val islandBytes = cachedIsland?.let { it.last.toLong() + 1 - it.first } ?: 0L
+                assertEquals("实际消费的 HTTP 正文应当恰好覆盖缓存空洞", size - islandBytes, bodyBytes.get())
+                assertArrayEquals(payload, cache.readCachedRange(key, 0L, size))
+            } finally {
+                prefetcher.cancelAllAndWait()
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
         }
     }
 
