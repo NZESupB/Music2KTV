@@ -2,13 +2,14 @@ package com.music2ktv.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
@@ -18,20 +19,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
+import com.music2ktv.ui.components.ButtonSize
+import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.EmptyHint
-import com.music2ktv.ui.components.TouchBackButton
+import com.music2ktv.ui.components.GlassPageHeader
 import com.music2ktv.ui.components.formatDuration
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
+import com.music2ktv.ui.motion.LocalMotionEnabled
+import com.music2ktv.ui.motion.MotionTokens
 import com.music2ktv.ui.theme.Palette
+import com.music2ktv.ui.theme.UiTokens
+import com.music2ktv.ui.theme.tabularNumbers
 
 /** 已点队列：首行为下一首；每行可置顶、移除。 */
 @Composable
@@ -43,15 +52,21 @@ fun QueueScreen(
     onPlay: () -> Unit,
 ) {
     val isTouch = LocalIsTouch.current
+    val motionEnabled = LocalMotionEnabled.current
     val primary = rememberFocusOn(focusToken)
     val focusManager = LocalFocusManager.current
     val queue by vm.queue.collectAsStateWithLifecycle()
     val playback by vm.playback.collectAsStateWithLifecycle()
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TouchBackButton(onBack)
-            Text("已点 ${queue.size} 首", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            if (queue.isNotEmpty()) CapsuleButton("开始演唱", onPlay)
+    val pinButtonWidth = if (isTouch) 68.dp else 60.dp
+
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch))) {
+        GlassPageHeader(
+            title = "已点 ${queue.size} 首",
+            onBack = onBack,
+        ) {
+            if (queue.isNotEmpty()) {
+                CapsuleButton("开始演唱", onPlay, tone = ButtonTone.Accent)
+            }
             CapsuleButton("+ 继续点歌", onClick = onPickSongs, modifier = Modifier.focusRequester(primary))
         }
         if (queue.isEmpty()) {
@@ -62,50 +77,94 @@ fun QueueScreen(
             )
         } else {
             LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+                contentPadding = UiTokens.ListContentPadding,
             ) {
                 itemsIndexed(queue, key = { _, item -> item.queueId }) { index, item ->
-                    GlassPanel(Modifier.fillMaxWidth().height(if (isTouch) 56.dp else 48.dp), style = GlassStyles.Card) {
+                    val isPlayingItem = item.queueId == playback.queueId
+                    val isNextItem = !isPlayingItem && queue.firstOrNull { it.queueId != playback.queueId }?.queueId == item.queueId
+                    GlassPanel(
+                        modifier =
+                            Modifier
+                                .animateItem(
+                                    fadeInSpec = if (motionEnabled) MotionTokens.tweenSpec(160, MotionTokens.Decelerate, true) else null,
+                                    placementSpec =
+                                        if (motionEnabled) {
+                                            MotionTokens.tweenSpec(220, MotionTokens.Emphasized, true)
+                                        } else {
+                                            null
+                                        },
+                                    fadeOutSpec = if (motionEnabled) MotionTokens.tweenSpec(140, MotionTokens.Accelerate, true) else null,
+                                ).fillMaxWidth()
+                                .height(UiTokens.listRowDoubleHeight(isTouch)),
+                        style = GlassStyles.Card,
+                    ) {
                         Row(
-                            Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                            Modifier.fillMaxSize().padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
                         ) {
                             Text(
-                                if (item.queueId ==
-                                    playback.queueId
-                                ) {
-                                    "当前"
-                                } else if (queue.firstOrNull { it.queueId != playback.queueId }?.queueId ==
-                                    item.queueId
-                                ) {
-                                    "下一首"
-                                } else {
-                                    "${index + 1}"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (index == 0) Palette.Cyan else Palette.InkDim,
-                                modifier = Modifier.width(40.dp),
+                                text =
+                                    when {
+                                        isPlayingItem -> "当前"
+                                        isNextItem -> "下一首"
+                                        else -> "${index + 1}"
+                                    },
+                                style = MaterialTheme.typography.labelMedium.tabularNumbers(),
+                                color = if (isPlayingItem) Palette.Cyan else Palette.InkDim,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.width(48.dp),
                             )
-                            Column(Modifier.weight(1f)) {
-                                Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                                 val by = item.singer?.let { " · $it 点" }.orEmpty()
-                                Text("${item.artist ?: "未知歌手"}$by", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                Text(
+                                    text = "${item.artist ?: "未知歌手"}$by",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
-                            Text(formatDuration(item.durationMs), style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = formatDuration(item.durationMs),
+                                style = MaterialTheme.typography.labelMedium.tabularNumbers(),
+                                color = Palette.InkDim,
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.widthIn(min = 44.dp),
+                            )
+                            // 首行无「置顶」时保留同宽占位，使所有行的时长与移除列严格纵向对齐
                             if (index > 0) {
-                                CapsuleButton("置顶", onClick = {
-                                    // 首行没有「置顶」：先把焦点移到本行「移除」，随该行一起移到顶部
-                                    if (!isTouch) focusManager.moveFocus(FocusDirection.Right)
-                                    vm.moveToTop(item)
-                                })
+                                CapsuleButton(
+                                    label = "置顶",
+                                    onClick = {
+                                        // 首行没有「置顶」：先把焦点移到本行「移除」，随该行一起移到顶部
+                                        if (!isTouch) focusManager.moveFocus(FocusDirection.Right)
+                                        vm.moveToTop(item)
+                                    },
+                                    modifier = Modifier.width(pinButtonWidth),
+                                    size = ButtonSize.Compact,
+                                )
+                            } else {
+                                Spacer(Modifier.width(pinButtonWidth))
                             }
-                            CapsuleButton("移除", onClick = {
-                                // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
-                                if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
-                                vm.removeFromQueue(item)
-                            })
+                            CapsuleButton(
+                                label = "移除",
+                                onClick = {
+                                    // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
+                                    if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
+                                    vm.removeFromQueue(item)
+                                },
+                                size = ButtonSize.Compact,
+                            )
                         }
                     }
                 }

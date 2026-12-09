@@ -13,6 +13,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
@@ -184,6 +185,7 @@ class PlaybackEngine(
         val cacheKey: String?,
         val contentBytes: Long,
         val mode: DataSourceMode,
+        val parallelEligible: Boolean,
         val epoch: Long,
     )
 
@@ -198,6 +200,9 @@ class PlaybackEngine(
 
     @Volatile
     private var currentMode = DataSourceMode.Cached
+
+    @Volatile
+    private var currentParallelEligible = false
 
     private val prefetcher =
         SongPrefetcher(cache) { cancellation ->
@@ -706,8 +711,10 @@ class PlaybackEngine(
                     return@launch
                 }
                 _state.update { it.copy(song = song, durationMs = song.durationMs ?: 0) }
-                // 本地曲目无需磁盘缓存，只有远程源带版本标签并参与缓存与暂停回填
-                val remote = sources.config(song.sourceId) !is SourceConfig.Local
+                // 本地曲目无需磁盘缓存，只有远程源带版本标签并参与缓存与暂停回填；仅 WebDAV 启用两阶段并发多流
+                val config = sources.config(song.sourceId)
+                val remote = config !is SourceConfig.Local
+                val parallelEligible = config is SourceConfig.WebDav
                 val cacheTag = if (remote) SongCacheKey.version(song.size, song.modifiedMs) else null
                 val uri = SourceDataSource.buildSongUri(song.id, loadToken, cacheTag)
                 val key = SongCacheKey.describe(uri)?.key
@@ -715,6 +722,7 @@ class PlaybackEngine(
                 currentUri = uri
                 currentCacheKey = key
                 currentCacheBytes = song.size
+                currentParallelEligible = parallelEligible
                 val media =
                     MediaItem
                         .Builder()
@@ -800,6 +808,7 @@ class PlaybackEngine(
             key = descriptor.key,
             contentBytes = descriptor.contentBytes,
             demand = demand,
+            allowParallel = currentParallelEligible,
             onFinished = { key ->
                 _state.update { if (currentCacheKey == key && currentDemand === ownerDemand) it.copy(downloadError = null) else it }
             },
@@ -828,6 +837,7 @@ class PlaybackEngine(
         currentCacheKey = null
         currentCacheBytes = 0L
         currentMode = DataSourceMode.Direct
+        currentParallelEligible = false
         cache.setActive(null, 0L)
     }
 
@@ -855,6 +865,7 @@ class PlaybackEngine(
             cacheKey = currentCacheKey,
             contentBytes = currentCacheBytes,
             mode = currentMode,
+            parallelEligible = currentParallelEligible,
             epoch = epoch,
         )
     }
@@ -977,6 +988,7 @@ class PlaybackEngine(
         currentCacheKey = binding.cacheKey
         currentCacheBytes = binding.contentBytes
         currentMode = binding.mode
+        currentParallelEligible = binding.parallelEligible
         cache.setActive(binding.cacheKey, binding.contentBytes)
         // 该媒体的字节需求协调器也要重建：旧 demand 已随 retireSession 关闭，
         // 沿用会让恢复后的读者/owner 立刻看到"已取消"。
@@ -1014,8 +1026,24 @@ class PlaybackEngine(
                         .setEnableFloatOutput(false)
                         .build()
             }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        // 音频专用缓冲门槛：起播 1.0s / 重缓冲 1.5s，配合首段 64KiB 即时提交与多流并发压低起播与 Seek 延迟
+        val loadControl =
+            DefaultLoadControl
+                .Builder()
+                .setBufferDurationsMs(
+                    // minBufferMs =
+                    30_000,
+                    // maxBufferMs =
+                    50_000,
+                    // bufferForPlaybackMs =
+                    1_000,
+                    // bufferForPlaybackAfterRebufferMs =
+                    1_500,
+                ).setPrioritizeTimeOverSizeThresholds(true)
+                .build()
         return ExoPlayer
             .Builder(context, renderers)
+            .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes
                     .Builder()

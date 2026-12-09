@@ -23,6 +23,7 @@ import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageMonitor
 import com.music2ktv.data.source.StorageVolumeInfo
 import com.music2ktv.data.source.StorageVolumes
+import com.music2ktv.data.update.UpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,8 +78,9 @@ class AppContainer(
                 },
         )
     }
-    val lyrics by lazy { LyricsRepository(appScope, playback, sources, db.lyricsDao(), preferences) }
-    val artwork by lazy { ArtworkRepository(context, sources) }
+    val lyrics by lazy { LyricsRepository(appScope, playback, sources, db.lyricsDao(), preferences, playbackCache = playbackCache) }
+    val artwork by lazy { ArtworkRepository(context, sources, playbackCache = playbackCache) }
+    val updates by lazy { UpdateManager(context, appScope, preferences) }
     val microphone by lazy { MicrophoneMonitor(context, appScope) }
     val lan by lazy {
         LanController(
@@ -95,6 +97,8 @@ class AppContainer(
     init {
         // SimpleCache 首次创建要读盘重建索引，预热到 IO 线程，避免首次播放阻塞主线程
         appScope.launch(Dispatchers.IO) { runCatching { playbackCache.simpleCache() } }
+        // 冷启动自动清理 cacheDir/updates/ 内的已安装旧版 APK 与超期 .part 残留
+        updates.cleanupUpdatesDirAsync()
     }
 }
 

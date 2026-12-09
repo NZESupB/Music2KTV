@@ -28,31 +28,70 @@ import javax.net.ssl.SSLException
 import javax.xml.parsers.ParserConfigurationException
 import javax.xml.parsers.SAXParserFactory
 
+/** 标注流式数据源是否确认服务端支持 HTTP 206 Range（供并发回填决定是否启动多流）。 */
+internal interface RangeSupportAware {
+    /** true=已确认 206 支持 Range，false=服务端忽略 Range 返回 200，null=尚未收到响应。 */
+    val supportsRange: Boolean?
+}
+
+/** 携带 HTTP 状态码的 WebDAV 异常，便于并发回填识别 429/503 并静默降级为单流。 */
+internal class WebDavHttpException(
+    val statusCode: Int,
+    message: String,
+) : IOException(message)
+
 /**
  * WebDAV 文件系统：PROPFIND（Depth: 1）逐级列目录，GET + Range 随机读。
  *
- * [config] 的 baseUrl 视为目录；传入 [client] 时复用其连接池，不在 [close] 中关闭它。
+ * [config] 的 baseUrl 视为目录；传入 [controlClient]/[mediaClient] 时复用连接池，不在 [close] 中关闭它们。
  */
-class WebDavFs(
+class WebDavFs internal constructor(
     private val config: SourceConfig.WebDav,
-    client: OkHttpClient? = null,
-    private val onBytesRead: ((Int) -> Unit)? = null,
+    controlClient: OkHttpClient?,
+    mediaClient: OkHttpClient?,
+    authenticator: WebDavAuthenticator?,
+    private val onBytesRead: ((Int) -> Unit)?,
 ) : SourceFs {
-    private val ownsClient = client == null
+    constructor(
+        config: SourceConfig.WebDav,
+        client: OkHttpClient? = null,
+        onBytesRead: ((Int) -> Unit)? = null,
+    ) : this(
+        config = config,
+        controlClient = client,
+        mediaClient = client,
+        authenticator = null,
+        onBytesRead = onBytesRead,
+    )
+
+    private val ownsClient = controlClient == null && mediaClient == null
     private val baseUrl: HttpUrl = parseBaseUrl(config.baseUrl)
-    private val client: OkHttpClient =
-        (client ?: OkHttpClient()).let { base ->
-            val username = config.username
-            if (username.isNullOrEmpty()) {
-                base
-            } else {
-                val auth = WebDavAuthenticator(username, config.password.orEmpty())
-                base
-                    .newBuilder()
-                    .authenticator(auth)
-                    .addInterceptor(auth)
-                    .build()
-            }
+    private val auth: WebDavAuthenticator? =
+        config.username?.takeIf { it.isNotEmpty() }?.let { user ->
+            authenticator ?: WebDavAuthenticator(user, config.password.orEmpty())
+        }
+    private val controlClient: OkHttpClient
+    private val mediaClient: OkHttpClient
+
+    init {
+        val rawControl = controlClient ?: OkHttpClient()
+        val rawMedia = mediaClient ?: rawControl
+        this.controlClient = attachAuth(rawControl, auth)
+        this.mediaClient = if (rawMedia === rawControl) this.controlClient else attachAuth(rawMedia, auth)
+    }
+
+    private fun attachAuth(
+        base: OkHttpClient,
+        auth: WebDavAuthenticator?,
+    ): OkHttpClient =
+        if (auth == null) {
+            base
+        } else {
+            base
+                .newBuilder()
+                .authenticator(auth)
+                .addInterceptor(auth)
+                .build()
         }
 
     override fun list(path: String): List<FsEntry> {
@@ -81,18 +120,40 @@ class WebDavFs(
     override fun openRandomAccess(
         path: String,
         size: Long,
-    ): RandomAccessSource = RangeSource(resolve(checkedPath(path), directory = false), checkedPath(path), size, SourceReadIntent.PLAYBACK)
+    ): RandomAccessSource = openRandomAccess(path, size, SourceReadIntent.PLAYBACK, metadataMaxBytes = 0)
 
     override fun openRandomAccess(
         path: String,
         size: Long,
         intent: SourceReadIntent,
-    ): RandomAccessSource = RangeSource(resolve(checkedPath(path), directory = false), checkedPath(path), size, intent)
+    ): RandomAccessSource = openRandomAccess(path, size, intent, metadataMaxBytes = 0)
+
+    override fun openRandomAccess(
+        path: String,
+        size: Long,
+        intent: SourceReadIntent,
+        metadataMaxBytes: Int,
+    ): RandomAccessSource {
+        val checked = checkedPath(path)
+        val httpClient = if (intent == SourceReadIntent.PLAYBACK) mediaClient else controlClient
+        return RangeSource(
+            httpClient = httpClient,
+            url = resolve(checked, directory = false),
+            path = checked,
+            size = size,
+            intent = intent,
+            metadataMaxBytes = metadataMaxBytes,
+        )
+    }
 
     override fun close() {
         if (!ownsClient) return
-        client.dispatcher.executorService.shutdown()
-        client.connectionPool.evictAll()
+        controlClient.dispatcher.executorService.shutdown()
+        controlClient.connectionPool.evictAll()
+        if (mediaClient !== controlClient) {
+            mediaClient.dispatcher.executorService.shutdown()
+            mediaClient.connectionPool.evictAll()
+        }
     }
 
     private fun resolve(
@@ -106,7 +167,7 @@ class WebDavFs(
         return builder.build()
     }
 
-    private fun execute(request: Request): Response = executeCall(client.newCall(request))
+    private fun execute(request: Request): Response = executeCall(controlClient.newCall(request))
 
     private fun executeCall(call: Call): Response =
         try {
@@ -123,11 +184,14 @@ class WebDavFs(
         }
 
     private inner class RangeSource(
+        private val httpClient: OkHttpClient,
         private val url: HttpUrl,
         private val path: String,
         private val size: Long,
         intent: SourceReadIntent,
-    ) : RandomAccessSource {
+        metadataMaxBytes: Int = 0,
+    ) : RandomAccessSource,
+        RangeSupportAware {
         /**
          * 顺序播放复用同一个响应。远程 WebDAV 上每个请求都要付一次 RTT，逐块新发 Range 会把吞吐
          * 压到由 RTT 决定的低速；只有读取位置不连续（seek）时才重开响应。
@@ -137,6 +201,10 @@ class WebDavFs(
         @Volatile
         private var released = false
 
+        @Volatile
+        override var supportsRange: Boolean? = null
+            private set
+
         /** 当前在途 OkHttp 调用；仅 [cancel]/[close] 从其他线程安全地 cancel，不在此关闭流。 */
         @Volatile
         private var activeCall: Call? = null
@@ -145,7 +213,16 @@ class WebDavFs(
         private val callLock = Any()
 
         /** 元数据短读的单次 Range 上界；0 表示播放的长响应。 */
-        private val requestBudget: Int = if (intent == SourceReadIntent.METADATA) METADATA_REQUEST_BUDGET else 0
+        private val requestBudget: Int =
+            if (intent == SourceReadIntent.METADATA) {
+                if (metadataMaxBytes > 0) {
+                    minOf(metadataMaxBytes, MAX_METADATA_REQUEST_BUDGET)
+                } else {
+                    METADATA_REQUEST_BUDGET
+                }
+            } else {
+                0
+            }
 
         override val length: Long get() = size
 
@@ -184,23 +261,37 @@ class WebDavFs(
             offset: Int,
             length: Int,
         ): Int {
-            var done = 0
-            while (done < length) {
+            // 非贪婪流式交付：底层到达任意字节立即向上交付给写盘/解码链路，不等凑满整块 length
+            while (true) {
                 val n =
                     try {
-                        active.body.read(buffer, offset + done, length - done)
+                        active.body.read(buffer, offset, length)
                     } catch (e: IOException) {
                         releaseStream()
                         if (released) throw IOException("WebDAV 播放源已关闭：$path", e)
                         throw IOException("WebDAV 读取中断：$path", e)
                     }
-                if (n <= 0) break
-                onBytesRead?.invoke(n)
-                done += n
+                if (n < 0) return -1
+                if (n > 0) {
+                    onBytesRead?.invoke(n)
+                    active.next = position + n
+                    return n
+                }
+                // 极少数非阻塞底层流返回 0 时退化单字节 read，防止忙等
+                val single =
+                    try {
+                        active.body.read()
+                    } catch (e: IOException) {
+                        releaseStream()
+                        if (released) throw IOException("WebDAV 播放源已关闭：$path", e)
+                        throw IOException("WebDAV 读取中断：$path", e)
+                    }
+                if (single == -1) return -1
+                buffer[offset] = single.toByte()
+                onBytesRead?.invoke(1)
+                active.next = position + 1
+                return 1
             }
-            if (done <= 0) return -1
-            active.next = position + done
-            return done
         }
 
         /** 从其他线程安全中断：只 cancel 底层 OkHttp Call，不关闭正在读取的流；由 IO owner 最终 [close]。 */
@@ -240,7 +331,7 @@ class WebDavFs(
                     .url(url)
                     .header("Range", rangeHeader(position))
                     .build()
-            val call = client.newCall(request)
+            val call = httpClient.newCall(request)
             // 发布与取消同一把锁：若 newCall 返回前已 cancel，则创建后立即 cancel并中止。
             val alreadyReleased =
                 synchronized(callLock) {
@@ -265,6 +356,7 @@ class WebDavFs(
             try {
                 when (response.code) {
                     206 -> {
+                        supportsRange = true
                         val start = contentRangeStart(response.header("Content-Range")) ?: position
                         if (start > position) throw IOException("WebDAV 服务器返回的数据范围不正确：$path")
                         val limit = contentRangeEnd(response.header("Content-Range"))?.plus(1) ?: Long.MAX_VALUE
@@ -277,8 +369,9 @@ class WebDavFs(
                         return Stream(response, body, position, limit)
                     }
 
-                    // 服务器忽略 Range：跳过前 position 字节（正确但慢）
+                    // 服务器忽略 Range：跳过前 position 字节（正确但慢），同时标记不支持 206 以阻止并发多流
                     200 -> {
+                        supportsRange = false
                         val limit = if (size > 0) size else Long.MAX_VALUE
                         val body = response.body.byteStream()
                         if (!skipFully(body, position, onBytesRead) || released) {
@@ -341,8 +434,11 @@ class WebDavFs(
     internal companion object {
         private const val SKIP_CHUNK_BYTES = 8 * 1024
 
-        /** 元数据短读的单次 Range 上界，与 [CachedSource] 默认块大小一致。 */
+        /** 元数据短读的默认单次 Range 上界，与 [CachedSource] 默认块大小一致。 */
         internal const val METADATA_REQUEST_BUDGET = 64 * 1024
+
+        /** 允许调用方传入的元数据 Range 上界最大值（匹配封面 8MiB 限制）。 */
+        internal const val MAX_METADATA_REQUEST_BUDGET = 8 * 1024 * 1024
 
         /** 有界响应/截断重开的最大次数，避免服务端异常时死循环。 */
         private const val MAX_REOPENS = 4
@@ -373,12 +469,13 @@ class WebDavFs(
             val what = if (directory) "目录" else "文件"
             val shown = path.ifEmpty { "/" }
             return when (code) {
-                401 -> IOException("WebDAV 认证失败（401），请检查用户名和密码")
-                403 -> IOException("WebDAV 无访问权限（403）：$shown")
+                401 -> WebDavHttpException(code, "WebDAV 认证失败（401），请检查用户名和密码")
+                403 -> WebDavHttpException(code, "WebDAV 无访问权限（403）：$shown")
                 404 -> FileNotFoundException("WebDAV ${what}不存在（404）：$shown")
-                405 -> IOException("服务器不支持该 WebDAV 操作（405），请检查地址是否为 WebDAV 目录")
-                in 500..599 -> IOException("WebDAV 服务器错误（$code）")
-                else -> IOException("WebDAV 请求失败（$code）：$shown")
+                405 -> WebDavHttpException(code, "服务器不支持该 WebDAV 操作（405），请检查地址是否为 WebDAV 目录")
+                429 -> WebDavHttpException(code, "WebDAV 服务器请求过于频繁（429）")
+                in 500..599 -> WebDavHttpException(code, "WebDAV 服务器错误（$code）")
+                else -> WebDavHttpException(code, "WebDAV 请求失败（$code）：$shown")
             }
         }
 

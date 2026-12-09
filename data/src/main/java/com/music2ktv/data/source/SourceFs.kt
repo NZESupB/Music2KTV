@@ -48,6 +48,17 @@ interface SourceFs : Closeable {
         size: Long,
         intent: SourceReadIntent,
     ): RandomAccessSource = openRandomAccess(path, size)
+
+    /**
+     * 带精确元数据字节预算的随机读：例如读取已知长度的内嵌封面时传入 [metadataMaxBytes]，
+     * 远程 WebDAV 单次 Range 即可拉完，避免被默认 64KiB 拆成多次串行请求。
+     */
+    fun openRandomAccess(
+        path: String,
+        size: Long,
+        intent: SourceReadIntent,
+        metadataMaxBytes: Int,
+    ): RandomAccessSource = openRandomAccess(path, size, intent)
 }
 
 /** 数据源连接参数。密码只在内存中以明文存在，落库前经 [com.music2ktv.data.security.CredentialCipher] 加密。 */

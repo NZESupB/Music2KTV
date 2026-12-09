@@ -16,7 +16,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /** 数据源列表展示信息。 */
 data class SourceInfo(
@@ -46,6 +54,44 @@ class SourceRepository(
     private val clock: () -> Long = System::currentTimeMillis,
     private val context: Context,
 ) {
+    /** WebDAV 控制面与元数据共享连接池（支持 H2/H1.1，供 PROPFIND 与封面/标签短读复用）。 */
+    private val webDavControlClient: OkHttpClient by lazy {
+        OkHttpClient
+            .Builder()
+            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * WebDAV 播放长流共享连接池：显式使用 HTTP/1.1 使并发 Range 请求分布到多条独立 TCP 连接，
+     * 突破部分反代/网盘链路单 TCP 吞吐受限（实测 H2 多路复用会全部挤在单条 TCP 上）。
+     */
+    private val webDavMediaClient: OkHttpClient by lazy {
+        val dispatcher =
+            Dispatcher().apply {
+                maxRequests = 16
+                maxRequestsPerHost = 6
+            }
+        OkHttpClient
+            .Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .dispatcher(dispatcher)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private data class WebDavAuthKey(
+        val origin: String,
+        val username: String,
+        val passwordDigest: String,
+    )
+
+    private val webDavAuthCache = ConcurrentHashMap<WebDavAuthKey, WebDavAuthenticator>()
+
     fun observe(): Flow<List<SourceInfo>> =
         combine(db.sourceDao().observeAll(), db.sourceDao().observeSongCounts()) { sources, counts ->
             val byId = counts.associate { it.sourceId to it.count }
@@ -128,6 +174,8 @@ class SourceRepository(
                     // 队列项与歌词缓存均对 song 设了 ON DELETE CASCADE
                     db.songDao().deleteBySource(id)
                 }
+                if (existing.type == SourceType.WEBDAV) invalidateWebDavAuth(existing.location)
+                if (candidate.type == SourceType.WEBDAV) invalidateWebDavAuth(candidate.location)
                 EditCommit(identityChanged = identityChanged, staleCacheKeys = staleKeys)
             }
         }
@@ -179,7 +227,13 @@ class SourceRepository(
         ) : PasswordChange
     }
 
-    suspend fun delete(id: Long) = db.sourceDao().delete(id)
+    suspend fun delete(id: Long) {
+        val existing = db.sourceDao().get(id)
+        db.sourceDao().delete(id)
+        if (existing?.type == SourceType.WEBDAV) {
+            invalidateWebDavAuth(existing.location)
+        }
+    }
 
     /** 数据源是否仍存在（维护启动扫描前确认目标未在等待期间被删除）。 */
     suspend fun exists(id: Long): Boolean = db.sourceDao().get(id) != null
@@ -294,7 +348,38 @@ class SourceRepository(
                 if (!StorageVolumes.hasAccess(context)) throw IOException("缺少存储权限，请在「添加数据源 → U 盘 / 本地」中重新授权")
                 LocalFs(java.io.File(config.rootPath))
             }
-            is SourceConfig.WebDav -> WebDavFs(config, onBytesRead = readObserver?.let { obs -> obs::onBytesRead })
+            is SourceConfig.WebDav ->
+                WebDavFs(
+                    config = config,
+                    controlClient = webDavControlClient,
+                    mediaClient = webDavMediaClient,
+                    authenticator = cachedWebDavAuth(config),
+                    onBytesRead = readObserver?.let { obs -> obs::onBytesRead },
+                )
             is SourceConfig.Smb -> SmbFs(config, readObserver = readObserver, clockNs = clockNs)
         }
+
+    private fun cachedWebDavAuth(config: SourceConfig.WebDav): WebDavAuthenticator? {
+        val username = config.username?.takeIf { it.isNotEmpty() } ?: return null
+        val origin = normalizedOrigin(config.baseUrl) ?: return null
+        val key = WebDavAuthKey(origin, username, sha256Hex(config.password.orEmpty()))
+        return webDavAuthCache.computeIfAbsent(key) { WebDavAuthenticator(username, config.password.orEmpty()) }
+    }
+
+    private fun invalidateWebDavAuth(baseUrl: String) {
+        val origin = normalizedOrigin(baseUrl) ?: return
+        webDavAuthCache.keys.removeIf { it.origin == origin }
+    }
+
+    private fun normalizedOrigin(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        val url = (if (trimmed.endsWith("/")) trimmed else "$trimmed/").toHttpUrlOrNull() ?: return null
+        return "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
+    }
+
+    private fun sha256Hex(text: String): String =
+        MessageDigest
+            .getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 }

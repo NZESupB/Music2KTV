@@ -38,8 +38,5 @@ Thumbs.db
 .agentdocs/
 .workflow/recovery/
 
-# 工作区测试源码（不入库）
-**/src/test/
-
 # 本机 UI 验证截图（仅本机留存，不入库，见 .agentdocs/ui-design.md）
 design/glass/

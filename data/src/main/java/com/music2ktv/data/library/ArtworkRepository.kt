@@ -5,10 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.music2ktv.data.db.SongEntity
+import com.music2ktv.data.playback.PlaybackCache
 import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.image.AmbientColors
 import com.music2ktv.engine.image.AmbientPalette
+import com.music2ktv.engine.io.SongCacheKey
 import com.music2ktv.engine.tags.CoverRef
 import com.music2ktv.engine.tags.TagReader
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +28,7 @@ import java.util.concurrent.TimeUnit
 class ArtworkRepository(
     private val context: Context,
     private val sources: SourceRepository,
+    private val playbackCache: PlaybackCache? = null,
 ) {
     private val client = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
 
@@ -51,13 +54,32 @@ class ArtworkRepository(
                 }
             } else if (song?.coverOffset != null && song.coverLength != null && song.coverMime != null) {
                 if (song.coverLength > MAX_BYTES) throw IOException("封面超过 8MB")
-                sources.openFs(sources.config(song.sourceId)).use { fs ->
-                    fs.openRandomAccess(song.path, song.size, SourceReadIntent.METADATA).use { source ->
-                        TagReader.readCover(
-                            source,
-                            CoverRef(song.coverOffset, song.coverLength, song.coverMime),
-                        )
+                val cacheKey = SongCacheKey.keyFor(song.id, song.size, song.modifiedMs)
+                val cache = playbackCache
+                if (cache != null) {
+                    // 优先直接复用已提交的播放磁盘缓存（0 额外网络请求）
+                    cache.readCachedRange(cacheKey, song.coverOffset, song.coverLength)?.let { return@withContext it }
+                    // 若正播放该曲且封面在文件前 1.5MiB 内，短时复用主回填正在下载的前导字节，避免切歌瞬间重复拉取与争抢带宽
+                    if (cache.isActiveKey(cacheKey) && song.coverOffset + song.coverLength <= COVER_REUSE_MAX_END_BYTES) {
+                        cache
+                            .awaitCachedRange(cacheKey, song.coverOffset, song.coverLength, COVER_REUSE_WAIT_MS)
+                            ?.let { return@withContext it }
                     }
+                }
+                sources.openFs(sources.config(song.sourceId)).use { fs ->
+                    // 传入精确封面长度作为 METADATA Range 上界，单次 Range 拉完大封面（消除 64KiB 碎裂请求）
+                    fs
+                        .openRandomAccess(
+                            path = song.path,
+                            size = song.size,
+                            intent = SourceReadIntent.METADATA,
+                            metadataMaxBytes = song.coverLength,
+                        ).use { source ->
+                            TagReader.readCover(
+                                source,
+                                CoverRef(song.coverOffset, song.coverLength, song.coverMime),
+                            )
+                        }
                 }
             } else {
                 null
@@ -118,5 +140,11 @@ class ArtworkRepository(
 
     companion object {
         private const val MAX_BYTES = 8 * 1024 * 1024
+
+        /** 仅当活动曲封面结束位置在文件前 1.5MiB 内才等待复用首播缓冲，避免尾部封面长时间等待。 */
+        private const val COVER_REUSE_MAX_END_BYTES = 1536L * 1024L
+
+        /** 等待活动曲首播缓冲提交封面字节的上限，超时自动降级为单次精确 Range 请求。 */
+        private const val COVER_REUSE_WAIT_MS = 4_000L
     }
 }

@@ -5,14 +5,24 @@ package com.music2ktv.data.playback
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import com.music2ktv.data.source.RangeSupportAware
+import com.music2ktv.data.source.WebDavHttpException
+import com.music2ktv.engine.io.ByteRange
+import com.music2ktv.engine.io.ParallelRangePlan
+import com.music2ktv.engine.io.ParallelRangePlanner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 缓存回填：单一**网络读取 owner**，按 [PlaybackDemand] 的字节需求把歌曲写入 Media3 磁盘缓存。
@@ -20,20 +30,17 @@ import java.io.InterruptedIOException
  * **所有权**：任一未缓存字节范围只由本任务取一次。播放器侧没有网络路径（见 `PlaybackCache`
  * 的只读 `CacheReadDataSource`），它读到未提交字节时只登记需求并等待。
  *
- * **取数策略**（[PlaybackDemand.nextTarget]）：
- * 1. 有读者在等待的位置 → 先取该位置（seek 到未缓存尾部时立刻从真实字节位置开始）；
- * 2. 没有读者需求 → 从游标起补第一个空洞，直到整曲完整；
- * 3. 读的过程中若别的读者在窗口外等待，让出当前响应（关闭并重新选目标），
- *    因此 seek 回来不会排在整段顺序下载之后。
- *
- * **响应复用**：每个目标位置只 open 一次并连续读到 EOF/让出点，不按块新建请求；
- * 每 256KiB 的 sink 分片提交后调用 [PlaybackDemand.signalProgress] 唤醒读者。
- *
- * **终态**：成功（整曲无缺失）、失败（[PlaybackDemand.fail] 唤醒所有等待者并给可读原因）、
- * 取消（[PlaybackDemand.close] 让等待者立即结束）。所有路径都完成 ready 与回调，不悬挂。
+ * **两阶段并发长流（WebDAV）**：
+ * - 阶段 1（起播冲刺）：Stream 0 从需求位置独占启动，前 1MiB 采用 64KiB 即时 commit 压低首播延迟；
+ * - 阶段 2（并发加速）：Stream 0 确认服务端支持 206 且达到起播门限（768KiB）后，错峰 120ms 启动
+ *   其余互不重叠的辅助长流，各自通过 `SimpleCache` 独立 hole 锁直接落盘；
+ * - 全部子流归属同一 owner、同一 `keyGates` 与结构化 `coroutineScope`，遇 429/503/网络波动自动
+ *   静默降级为单流，绝不破坏单一所有权与安全取消契约。
  */
 internal class SongPrefetcher(
     private val cache: PlaybackCache,
+    private val auxStaggerDelayMs: Long = AUX_STAGGER_DELAY_MS,
+    private val phase2ThresholdBytes: Long = PHASE2_STARTUP_THRESHOLD_BYTES,
     private val upstreamFor: (SourceCancellation) -> DataSource.Factory,
 ) {
     private class Request(
@@ -41,12 +48,19 @@ internal class SongPrefetcher(
         val key: String,
         val contentBytes: Long,
         val demand: PlaybackDemand,
+        val allowParallel: Boolean,
         val onFinished: (String) -> Unit,
         val onError: (String, String) -> Unit,
         val ready: CompletableDeferred<Unit>,
     ) {
         @Volatile
         var cancelled = false
+    }
+
+    private enum class RoundOutcome {
+        COMPLETED,
+        LOCK_MISS,
+        PREEMPTED,
     }
 
     private val lock = Any()
@@ -107,10 +121,11 @@ internal class SongPrefetcher(
         key: String,
         contentBytes: Long,
         demand: PlaybackDemand,
+        allowParallel: Boolean = false,
         onFinished: (key: String) -> Unit = {},
         onError: (key: String, message: String) -> Unit = { _, _ -> },
     ): CompletableDeferred<Unit> {
-        val request = Request(uri, key, contentBytes, demand, onFinished, onError, CompletableDeferred())
+        val request = Request(uri, key, contentBytes, demand, allowParallel, onFinished, onError, CompletableDeferred())
         var cancelToTrigger: SourceCancellation? = null
         var supersededPending: Request? = null
         synchronized(lock) {
@@ -185,8 +200,6 @@ internal class SongPrefetcher(
         }
         val cancelledNow = { request.cancelled || synchronized(lock) { stopAll } }
         if (!cache.keyGates.enter(request.key, KEY_ENTRY_TIMEOUT_MS, cancelledNow)) {
-            // 等待准入期间被取消（例如维护方正在排空 writer）：这不是失败，也不是成功，
-            // 唤醒 ready 后静默结束，不把"正在维护"报成用户的下载错误。
             if (cancelledNow()) {
                 request.ready.completeExceptionally(CancellationException("prefetch cancelled"))
                 return
@@ -197,14 +210,13 @@ internal class SongPrefetcher(
                 return
             }
             request.demand.fail(message)
-            request.ready.completeExceptionally(java.io.IOException(message))
+            request.ready.completeExceptionally(IOException(message))
             request.onError(request.key, message)
             return
         }
         try {
             pump(request, cancellation)
         } catch (e: InterruptedException) {
-            // 中断来自本任务自身的取消；异常不能逃出根 launch
             if (!request.ready.isCompleted) request.ready.completeExceptionally(CancellationException("prefetch interrupted"))
         } catch (e: Exception) {
             if (!request.ready.isCompleted) request.ready.completeExceptionally(e)
@@ -219,14 +231,10 @@ internal class SongPrefetcher(
     }
 
     /**
-     * 主循环：反复"选目标 → 锁住该段未缓存范围 → 一次有界响应读到 EOF/让出点 → 关闭提交并解锁"，
+     * 主循环：反复"选目标 → 规划单流或两阶段并发长流 → 各自锁住互不重叠的空洞并落盘 → 关闭提交并解锁"，
      * 直到整曲完整或被取消。
-     *
-     * 为什么要显式锁范围：Media3 的 `CacheDataSink` 只允许写"已被完整锁定"的范围，
-     * 锁本身也是"同一未缓存范围只有一个写入者"的底层保证。锁的终点取**下一个已提交跨度的起点**，
-     * 所以一段响应只覆盖一个连续空洞，不会跨过已缓存区重复下载。
      */
-    private fun pump(
+    private suspend fun pump(
         request: Request,
         cancellation: SourceCancellation,
     ) {
@@ -234,6 +242,7 @@ internal class SongPrefetcher(
         var opened = false
         var failure: String? = null
         var lockMisses = 0
+        val parallelDegraded = AtomicBoolean(false)
         try {
             while (!request.cancelled) {
                 // 安全点回收（不持 SimpleCache 回调锁）：按最新占用与访问次序重算，而不是回调时刻的快照。
@@ -243,31 +252,48 @@ internal class SongPrefetcher(
                 val nextCached = cache.nextCachedSpanStart(request.key, target)
                 val stopAt = minOf(nextCached ?: request.contentBytes, request.contentBytes)
                 if (stopAt <= target) break
-                val hole = cache.lockWriteRange(request.key, target, stopAt - target)
-                if (hole == null) {
-                    // 两种“拿不到写锁”：① 该范围已经被提交（cached span，未取得写锁）；
-                    // ② 同一个 hole 已被别的写入者锁定。
-                    // ①是前进信号：`nextTarget` 会把它过滤掉，不计数、不睡，也不当失败；
-                    // ②才需要计数 + 短等，避免与另一个写入者忙等。
+                val plan =
+                    ParallelRangePlanner.plan(
+                        start = target,
+                        endExclusive = stopAt,
+                        allowParallel = request.allowParallel && !parallelDegraded.get(),
+                    )
+                val outcome =
+                    if (plan.isParallel) {
+                        runParallelRound(
+                            request = request,
+                            cancellation = cancellation,
+                            rangeIndex = rangeIndex,
+                            plan = plan,
+                            parallelDegraded = parallelDegraded,
+                            onOpen = {
+                                opened = true
+                                request.ready.complete(Unit)
+                            },
+                        )
+                    } else {
+                        runSingleRound(
+                            request = request,
+                            cancellation = cancellation,
+                            rangeIndex = rangeIndex,
+                            target = target,
+                            stopAt = stopAt,
+                            onOpen = {
+                                opened = true
+                                request.ready.complete(Unit)
+                            },
+                        )
+                    }
+                if (outcome == RoundOutcome.LOCK_MISS) {
                     if (cache.firstMissing(request.key, target, request.contentBytes) != target) continue
                     if (++lockMisses >= MAX_LOCK_ATTEMPTS) {
                         failure = "缓存写入窗口被占用（位置 $target）"
                         break
                     }
-                    Thread.sleep(LOCK_RETRY_MS)
+                    delay(LOCK_RETRY_MS)
                     continue
                 }
                 lockMisses = 0
-                runningTarget = target
-                try {
-                    readRange(request, cancellation, rangeIndex, target, stopAt) {
-                        opened = true
-                        request.ready.complete(Unit)
-                    }
-                } finally {
-                    // 必须先 close（CacheDataSink 提交最后一个分片）再解锁
-                    cache.unlockWriteRange(hole)
-                }
                 if (request.cancelled) break
                 // 每轮响应关闭（含最后一个分片 commit）后唤醒等待者：reader 可能正等在这片数据上。
                 request.demand.signalProgress()
@@ -276,6 +302,8 @@ internal class SongPrefetcher(
                     failure = "缓存空间不足：已占用超过上限，无法继续写入"
                     break
                 }
+                // Seek 可在主流尚未提交新字节时中断本轮；所有子流已排空并释放 hole，直接重新选需求。
+                if (outcome == RoundOutcome.PREEMPTED) continue
                 // 防死循环：本次响应既没让目标位置变成可读、也没推进任何空洞，说明上游没有数据
                 val progressed = cache.firstMissing(request.key, target, request.contentBytes) != target
                 if (!progressed) {
@@ -285,25 +313,23 @@ internal class SongPrefetcher(
             }
         } catch (e: InterruptedException) {
             failure = if (request.cancelled) null else "下载被中断"
+        } catch (e: CancellationException) {
+            if (!request.cancelled) throw e
+            failure = null
         } catch (e: Exception) {
             failure = describeFailure(e)
         }
         if (!opened) {
-            // 一次 open 都没发生：要么整曲已在缓存，要么在选择目标/开流前就失败了
             if (failure != null) {
-                request.ready.completeExceptionally(java.io.IOException(failure))
+                request.ready.completeExceptionally(IOException(failure))
             } else {
                 request.ready.complete(Unit)
             }
         }
         if (request.cancelled || synchronized(lock) { stopAll }) {
-            // 即使取消结束，若不在全局维护窗口内也要确保 close() 提交的尾片不超预算
             if (!cache.keyGates.isMaintenanceWindow()) {
                 cache.drainPendingEvictions(excludeKey = null)
             }
-            // 不是失败，也不是成功。**不关闭 demand**：取消 writer 不等于取消媒体
-            // （维护/重启后同一媒体还会继续用同一个协调器服务在等待的读者）。
-            // 媒体切换/释放由 PlaybackEngine.retireSession() 显式取消 demand 结束等待者。
             return
         }
         val error = failure
@@ -322,7 +348,6 @@ internal class SongPrefetcher(
             return
         }
         if (cache.isFullyCached(request.key, request.contentBytes)) {
-            // 成功终态：先让等待者按"数据已可用"通过，再标记完成（顺序在 awaitAvailable 内保证）
             request.demand.signalProgress()
             request.onFinished(request.key)
             request.demand.finish()
@@ -333,9 +358,378 @@ internal class SongPrefetcher(
         }
     }
 
+    private fun runSingleRound(
+        request: Request,
+        cancellation: SourceCancellation,
+        rangeIndex: ByteRangeIndex,
+        target: Long,
+        stopAt: Long,
+        onOpen: () -> Unit,
+    ): RoundOutcome {
+        val hole = cache.lockWriteRange(request.key, target, stopAt - target) ?: return RoundOutcome.LOCK_MISS
+        runningTarget = target
+        try {
+            readRange(
+                request = request,
+                cancellation = cancellation,
+                rangeIndex = rangeIndex,
+                target = target,
+                end = stopAt,
+                fastStartLimitBytes = FAST_START_WINDOW_BYTES,
+                onOpen = onOpen,
+            )
+        } finally {
+            cache.unlockWriteRange(hole)
+        }
+        return RoundOutcome.COMPLETED
+    }
+
     /**
-     * 从 [target] 读到 [end]（不含）：一次网络响应覆盖一个连续空洞，读满或别的读者在窗口外等待时
-     * 提前关闭让出。关闭由本 IO owner 执行，`CacheDataSink` 在此提交最后一个分片。
+     * 两阶段互不重叠多流并发：
+     * 1. 主流 [ParallelRangePlan.primary] 立即独占起播（前 1MiB 用 64KiB 即时 commit），
+     *    确认 206 且提交满 [phase2ThresholdBytes] 后打开 `phase2Gate`；
+     * 2. 辅助流按 [auxStaggerDelayMs] 错峰建连，各自锁住互不重叠空洞直接落盘；
+     * 3. 所有子流在结构化 `coroutineScope` 内全部关闭并释放 hole 锁后才返回，确保排空/让出零泄漏。
+     */
+    private suspend fun runParallelRound(
+        request: Request,
+        cancellation: SourceCancellation,
+        rangeIndex: ByteRangeIndex,
+        plan: ParallelRangePlan,
+        parallelDegraded: AtomicBoolean,
+        onOpen: () -> Unit,
+    ): RoundOutcome {
+        val primary = plan.primary
+        val primaryHole = cache.lockWriteRange(request.key, primary.start, primary.length) ?: return RoundOutcome.LOCK_MISS
+        runningTarget = primary.start
+        val roundCancellation = cancellation.createChild()
+        val roundPreempted = AtomicBoolean(false)
+        val phase2Gate = CompletableDeferred<Boolean>()
+        val allRanges = plan.allRanges
+        val streamInFlight = AtomicLongArray(allRanges.size)
+        val streamPositions = AtomicLongArray(allRanges.size)
+        for (i in 0 until allRanges.size) {
+            streamPositions.set(i, -1L)
+        }
+        val primaryFailure = AtomicReference<Throwable?>(null)
+        try {
+            coroutineScope {
+                // 阶段 2 协调协程：等待主流过起播门限后错峰拉起辅助长流
+                launch(Dispatchers.IO) {
+                    val startAux = phase2Gate.await()
+                    if (!startAux || request.cancelled || roundPreempted.get() || parallelDegraded.get()) {
+                        return@launch
+                    }
+                    for ((auxIndex, range) in plan.auxiliaries.withIndex()) {
+                        if (auxIndex > 0 && auxStaggerDelayMs > 0L) {
+                            delay(auxStaggerDelayMs)
+                        }
+                        if (request.cancelled || roundPreempted.get() || parallelDegraded.get()) break
+                        val streamIdx = auxIndex + 1
+                        launch(Dispatchers.IO) {
+                            runAuxiliaryStream(
+                                request = request,
+                                roundCancellation = roundCancellation,
+                                rangeIndex = rangeIndex,
+                                range = range,
+                                streamIdx = streamIdx,
+                                allRanges = allRanges,
+                                streamInFlight = streamInFlight,
+                                streamPositions = streamPositions,
+                                roundPreempted = roundPreempted,
+                                parallelDegraded = parallelDegraded,
+                            )
+                        }
+                    }
+                }
+
+                // 阶段 1 主流（起播冲刺 + 前沿写入）
+                try {
+                    streamPositions.set(0, primary.start)
+                    readPrimarySegment(
+                        request = request,
+                        roundCancellation = roundCancellation,
+                        rangeIndex = rangeIndex,
+                        range = primary,
+                        streamInFlight = streamInFlight,
+                        streamPositions = streamPositions,
+                        phase2Gate = phase2Gate,
+                        roundPreempted = roundPreempted,
+                        parallelDegraded = parallelDegraded,
+                        onOpen = onOpen,
+                    )
+                } catch (t: Throwable) {
+                    primaryFailure.set(t)
+                    phase2Gate.complete(false)
+                    roundCancellation.cancel()
+                } finally {
+                    streamInFlight.set(0, 0L)
+                    streamPositions.set(0, -1L)
+                    phase2Gate.complete(false)
+                    cache.unlockWriteRange(primaryHole)
+                }
+            }
+        } finally {
+            cancellation.detachChild(roundCancellation)
+        }
+        primaryFailure.get()?.let { throw it }
+        return if (roundPreempted.get()) RoundOutcome.PREEMPTED else RoundOutcome.COMPLETED
+    }
+
+    private fun readPrimarySegment(
+        request: Request,
+        roundCancellation: SourceCancellation,
+        rangeIndex: ByteRangeIndex,
+        range: ByteRange,
+        streamInFlight: AtomicLongArray,
+        streamPositions: AtomicLongArray,
+        phase2Gate: CompletableDeferred<Boolean>,
+        roundPreempted: AtomicBoolean,
+        parallelDegraded: AtomicBoolean,
+        onOpen: () -> Unit,
+    ) {
+        var commitNotified = false
+        val dataSource: DataSource =
+            cache.createPrefetchDataSource(
+                upstream = roundUpstream(roundCancellation),
+                fastStartLimitBytes = FAST_START_WINDOW_BYTES,
+                onFragmentCommitted = {
+                    commitNotified = true
+                    request.demand.signalProgress()
+                },
+            )
+        var position = range.start
+        try {
+            val spec =
+                DataSpec
+                    .Builder()
+                    .setUri(android.net.Uri.parse(request.uri))
+                    .setKey(request.key)
+                    .setPosition(range.start)
+                    .setLength(range.length)
+                    .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
+                    .build()
+            dataSource.open(spec)
+            onOpen()
+            val buffer = ByteArray(READ_CHUNK_BYTES)
+            while (!request.cancelled && !roundPreempted.get() && position < range.endExclusive) {
+                val want = minOf(buffer.size.toLong(), range.endExclusive - position).toInt()
+                val localUncommitted = uncommittedFor(dataSource, position - range.start)
+                streamInFlight.set(0, localUncommitted)
+                val totalInFlight = totalInFlightBytes(streamInFlight, want.toLong())
+                if (!cache.enforceWriteBudget(inFlightBytes = totalInFlight, excludeKey = request.key)) {
+                    throw IOException("缓存空间不足：已占用 ${cache.usedBytes()} 字节超过上限，无法继续写入")
+                }
+                val read = dataSource.read(buffer, 0, want)
+                if (read == C.RESULT_END_OF_INPUT || read <= 0) break
+                position += read
+                streamPositions.set(0, position)
+                if (!commitNotified && dataSource !is UncommittedCacheTracker) {
+                    request.demand.signalProgress()
+                }
+                val rangeSupport = (dataSource as? RangeSupportAware)?.supportsRange
+                if (rangeSupport == false) {
+                    // 服务端忽略 Range（返回 200），禁用本曲并发防止重复从头下载
+                    parallelDegraded.set(true)
+                    phase2Gate.complete(false)
+                } else if (!phase2Gate.isCompleted && (position - range.start) >= phase2ThresholdBytes) {
+                    phase2Gate.complete(true)
+                }
+                if (request.demand.preemptionOutside(range.start, position, rangeIndex) != null) {
+                    roundPreempted.set(true)
+                    phase2Gate.complete(false)
+                    roundCancellation.cancel()
+                    break
+                }
+            }
+        } catch (e: RoundUpstreamException) {
+            if (!e.cancelled || !roundPreempted.get()) throw e.upstreamFailure
+        } finally {
+            // 只吸收上游 open/read 的预期取消；close 中的缓存尾片提交异常仍是致命错误。
+            dataSource.close()
+        }
+    }
+
+    private suspend fun runAuxiliaryStream(
+        request: Request,
+        roundCancellation: SourceCancellation,
+        rangeIndex: ByteRangeIndex,
+        range: ByteRange,
+        streamIdx: Int,
+        allRanges: List<ByteRange>,
+        streamInFlight: AtomicLongArray,
+        streamPositions: AtomicLongArray,
+        roundPreempted: AtomicBoolean,
+        parallelDegraded: AtomicBoolean,
+    ) {
+        var attempt = 0
+        var cursor = range.start
+        while (attempt <= AUX_MAX_RETRIES && cursor < range.endExclusive) {
+            if (request.cancelled || roundPreempted.get() || parallelDegraded.get()) return
+            val hole = cache.lockWriteRange(request.key, cursor, range.endExclusive - cursor) ?: return
+            var retryableError: IOException? = null
+            try {
+                streamPositions.set(streamIdx, cursor)
+                val dataSource: DataSource =
+                    cache.createPrefetchDataSource(
+                        upstream = roundUpstream(roundCancellation),
+                        fastStartLimitBytes = 0L,
+                        onFragmentCommitted = { request.demand.signalProgress() },
+                    )
+                try {
+                    val spec =
+                        DataSpec
+                            .Builder()
+                            .setUri(android.net.Uri.parse(request.uri))
+                            .setKey(request.key)
+                            .setPosition(cursor)
+                            .setLength(range.endExclusive - cursor)
+                            .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
+                            .build()
+                    dataSource.open(spec)
+                    val buffer = ByteArray(READ_CHUNK_BYTES)
+                    var position = cursor
+                    while (!request.cancelled && !roundPreempted.get() && position < range.endExclusive) {
+                        val want = minOf(buffer.size.toLong(), range.endExclusive - position).toInt()
+                        val localUncommitted = uncommittedFor(dataSource, position - cursor)
+                        streamInFlight.set(streamIdx, localUncommitted)
+                        val totalInFlight = totalInFlightBytes(streamInFlight, want.toLong())
+                        if (!cache.enforceWriteBudget(inFlightBytes = totalInFlight, excludeKey = request.key)) {
+                            // 缓存预算紧张时辅助流立即让位，由单流路径精确决策
+                            parallelDegraded.set(true)
+                            return
+                        }
+                        val read = dataSource.read(buffer, 0, want)
+                        if (read == C.RESULT_END_OF_INPUT || read <= 0) break
+                        position += read
+                        streamPositions.set(streamIdx, position)
+                        if ((dataSource as? RangeSupportAware)?.supportsRange == false) {
+                            parallelDegraded.set(true)
+                            return
+                        }
+                        if (isNeedOutsideAllActiveFrontiers(request.demand, rangeIndex, allRanges, streamPositions)) {
+                            roundPreempted.set(true)
+                            roundCancellation.cancel()
+                            return
+                        }
+                    }
+                    cursor = position
+                } catch (e: RoundUpstreamException) {
+                    if (!e.cancelled && roundPreempted.get()) throw e.upstreamFailure
+                    if (!e.cancelled || !roundPreempted.get()) retryableError = e.upstreamFailure
+                } finally {
+                    // 缓存写入/提交/关闭失败不能按辅助流网络波动降级，也不能被 Seek 掩盖。
+                    dataSource.close()
+                }
+            } catch (t: Throwable) {
+                // 真实写入/提交错误终止整轮，先中断可能阻塞的兄弟流，再由结构化作用域排空。
+                roundCancellation.cancel()
+                throw t
+            } finally {
+                streamInFlight.set(streamIdx, 0L)
+                streamPositions.set(streamIdx, -1L)
+                cache.unlockWriteRange(hole)
+            }
+            val err = retryableError
+            if (err == null) return
+            if (request.cancelled) return
+            if (roundPreempted.get()) throw err
+            // 429/503 或达到重试上限：静默降级为单流，由主循环 firstMissing 无缝接管，绝不报播放错误
+            if (isRateLimitError(err) || attempt >= AUX_MAX_RETRIES) {
+                parallelDegraded.set(true)
+                return
+            }
+            attempt++
+            cursor = cache.firstMissing(request.key, cursor, range.endExclusive) ?: return
+            delay(AUX_RETRY_BACKOFF_MS)
+        }
+    }
+
+    /** 在上游边界标记失败，避免把 CacheDataSink 的 IO/commit 错误误认成网络取消或可重试错误。 */
+    private class RoundUpstreamException(
+        val upstreamFailure: IOException,
+        val cancelled: Boolean,
+    ) : IOException(upstreamFailure.message, upstreamFailure)
+
+    private fun roundUpstream(cancellation: SourceCancellation): DataSource.Factory =
+        DataSource.Factory {
+            val upstream = upstreamFor(cancellation).createDataSource()
+            object : DataSource by upstream, RangeSupportAware {
+                override val supportsRange: Boolean?
+                    get() = (upstream as? RangeSupportAware)?.supportsRange
+
+                override fun open(dataSpec: DataSpec): Long = readUpstream { upstream.open(dataSpec) }
+
+                override fun read(
+                    buffer: ByteArray,
+                    offset: Int,
+                    length: Int,
+                ): Int = readUpstream { upstream.read(buffer, offset, length) }
+
+                private fun <T> readUpstream(block: () -> T): T =
+                    try {
+                        block()
+                    } catch (e: IOException) {
+                        throw RoundUpstreamException(
+                            upstreamFailure = e,
+                            cancelled = cancellation.isCancelled && e !is WebDavHttpException,
+                        )
+                    }
+            }
+        }
+
+    /**
+     * 检查是否存在未被任何活跃流前沿覆盖的读者需求（例如主流已读完首段，用户此时 Seek 到远端）：
+     * 若存在，触发本轮让出，主循环立刻跳至 Seek 位置。
+     */
+    private fun isNeedOutsideAllActiveFrontiers(
+        demand: PlaybackDemand,
+        rangeIndex: ByteRangeIndex,
+        allRanges: List<ByteRange>,
+        streamPositions: AtomicLongArray,
+    ): Boolean {
+        val unmet = demand.nextUnmetNeed(rangeIndex) ?: return false
+        for (i in allRanges.indices) {
+            val pos = streamPositions.get(i)
+            if (pos < 0L) continue
+            val seg = allRanges[i]
+            if (unmet in seg.start..(pos + AUX_YIELD_LOOKAHEAD_BYTES)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun isRateLimitError(e: IOException): Boolean {
+        val http = e as? WebDavHttpException ?: return false
+        return http.statusCode == 429 || http.statusCode == 503
+    }
+
+    private fun totalInFlightBytes(
+        streamInFlight: AtomicLongArray,
+        want: Long,
+    ): Long {
+        var total = want
+        for (i in 0 until streamInFlight.length()) {
+            total += streamInFlight.get(i)
+        }
+        return total
+    }
+
+    private fun uncommittedFor(
+        dataSource: DataSource,
+        written: Long,
+    ): Long =
+        (dataSource as? UncommittedCacheTracker)?.uncommittedBytes
+            ?: if (written <= 0L) {
+                0L
+            } else {
+                val rem = written % PREFETCH_FRAGMENT_BYTES
+                if (rem == 0L) PREFETCH_FRAGMENT_BYTES else rem
+            }
+
+    /**
+     * 单流读取：从 [target] 读到 [end]（不含），仅在真实分片提交（或关闭提交尾片）时唤醒等待者。
      */
     private fun readRange(
         request: Request,
@@ -343,10 +737,19 @@ internal class SongPrefetcher(
         rangeIndex: ByteRangeIndex,
         target: Long,
         end: Long,
+        fastStartLimitBytes: Long,
         onOpen: () -> Unit,
     ) {
-        // 构造失败也必须收敛成真实失败（不能逃出根 launch 而留下未完成的 ready）
-        val dataSource: DataSource = cache.createPrefetchDataSource(upstreamFor(cancellation))
+        var commitNotified = false
+        val dataSource: DataSource =
+            cache.createPrefetchDataSource(
+                upstream = upstreamFor(cancellation),
+                fastStartLimitBytes = fastStartLimitBytes,
+                onFragmentCommitted = {
+                    commitNotified = true
+                    request.demand.signalProgress()
+                },
+            )
         var position = target
         try {
             val spec =
@@ -362,19 +765,8 @@ internal class SongPrefetcher(
             onOpen()
             val buffer = ByteArray(READ_CHUNK_BYTES)
             while (!request.cancelled && position < end) {
-                // **写入安全点**（不持 SimpleCache 回调锁）：把"本分片内尚未提交的缓冲 + 即将读入的块"
-                // 计入在途预算。超出上限时先按当前占用/touch 次序真正回收；无空间时在写前失败，
-                // 不允许连同在途尾片把总占用推过上限。
                 val want = minOf(buffer.size.toLong(), end - position).toInt()
-                val written = position - target
-                val uncommitted =
-                    (dataSource as? UncommittedCacheTracker)?.uncommittedBytes
-                        ?: if (written <= 0L) {
-                            0L
-                        } else {
-                            val rem = written % PREFETCH_FRAGMENT_BYTES
-                            if (rem == 0L) PREFETCH_FRAGMENT_BYTES else rem
-                        }
+                val uncommitted = uncommittedFor(dataSource, position - target)
                 val inFlight = uncommitted + want.toLong()
                 if (!cache.enforceWriteBudget(inFlightBytes = inFlight, excludeKey = request.key)) {
                     throw IOException("缓存空间不足：已占用 ${cache.usedBytes()} 字节超过上限，无法继续写入")
@@ -383,13 +775,14 @@ internal class SongPrefetcher(
                 if (read == C.RESULT_END_OF_INPUT) break
                 if (read <= 0) break
                 position += read
-                request.demand.signalProgress()
+                // 真实 CacheWriteOnlyDataSource 仅在分片提交时经回调唤醒；兼容测试自定义 fake DataSource
+                if (!commitNotified && dataSource !is UncommittedCacheTracker) {
+                    request.demand.signalProgress()
+                }
                 // 别的读者在本次窗口外等待（例如 seek 到更早/更晚位置）：让出当前响应
                 if (request.demand.preemptionOutside(target, position, rangeIndex) != null) break
             }
         } finally {
-            // CacheDataSink 的最终 commit 发生在 close 里：close 失败必须作为真实失败向上抛，
-            // 不能吞掉并让上层误认为"缓存未完整提交"之外一切都好。
             dataSource.close()
         }
     }
@@ -399,12 +792,10 @@ internal class SongPrefetcher(
         job: Job,
     ) {
         synchronized(lock) {
-            // 仅当本 job 仍是当前 owner 才清理引用、取走 pending、启动下一代；过期回调直接返回。
             if (activeJob !== job) return
             activeJob = null
             active = null
             activeCancellation = null
-            // 排空期间不启动 pending：由 [cancelAllAndWait] 结束排空后统一交接（或按它的决定终结）。
             if (draining) {
                 if (!request.ready.isCompleted) {
                     request.ready.completeExceptionally(CancellationException("回填已结束"))
@@ -415,13 +806,11 @@ internal class SongPrefetcher(
             pending = null
             val stopped = stopAll
             if (next != null && stopped) {
-                // 全局停止期间登记过的请求：终结其 ready，绝不留悬挂等待者
                 next.ready.completeExceptionally(CancellationException("prefetch cancelled"))
             } else if (next != null) {
                 val s = scope
                 if (s != null) launch(s, next)
             } else if (!request.ready.isCompleted) {
-                // 兜底：任何路径都不得留下悬挂的 ready
                 request.ready.completeExceptionally(CancellationException("回填已结束"))
             }
         }
@@ -429,23 +818,12 @@ internal class SongPrefetcher(
 
     /**
      * **全局**排空：关闭新 owner 的启动，原子捕获并取消/等待**现存全部** writer（含旧 key 上正在
-     * 取消中的 owner），完成后才返回。
-     *
-     * 为什么不能只按“当前 owner 的 key”排空：从 A 载入到 B 后，A 的 owner 可能已进入取消但尚未退出、
-     * B 已登记为 pending；若只删除 B 的 pending 就复核额度，A 仍能把尾片提交进缓存，额度就是假 Applied。
-     *
-     * 与 [cancelKeysAndWait] 的区别：那个只影响目标 key（源级淘汰不得取消无关曲）；本方法用于额度/全局
-     * 清理这类“必须确定全库不再有写入者”的窗口。
-     *
-     * @param keepPending 为 true 时排空结束后重新交接 pending（按当前 media 恢复需要的请求），
-     *   false 时终结它们（调用方随后自行登记新请求）。
+     * 取消中的 owner 及其全部并发子流），完成后才返回。
      */
     suspend fun cancelAllAndWait(keepPending: Boolean = false): Boolean {
         var cancelledAnything = false
         synchronized(lock) { draining = true }
         try {
-            // 逐轮捕获：每轮只针对“此刻的 owner”，它退出后可能又有 pending 被交接（正常情况下
-            // 排空标记已阻止启动，但 completion 与登记的交错若已发生，把残留也一并处理）。
             var rounds = 0
             while (rounds++ < MAX_DRAIN_ROUNDS) {
                 val token = synchronized(lock) { activeTokenLocked() } ?: break
@@ -495,11 +873,6 @@ internal class SongPrefetcher(
 
     /**
      * 取消这些 key 的回填并等其真正退出（维护用）；其它 key 的 owner/pending 不受影响。
-     *
-     * 必须同时处理两种情况：正在写该 key 的 owner，以及**排队等它的该 key 请求**。
-     * 只取消在跑的 owner 会漏掉排队请求——它会在维护窗口关闭后按旧额度把超限内容写进缓存。
-     *
-     * @return true 表示确实取消了什么（在跑的 owner 或排队请求）。
      */
     suspend fun cancelKeysAndWait(keys: Collection<String>): Boolean {
         if (keys.isEmpty()) return false
@@ -518,19 +891,13 @@ internal class SongPrefetcher(
         return true
     }
 
-    /**
-     * 按身份取消并等待某个 owner。等待只针对该 job（join），不进入 mutex 等待"之后的新 owner"，
-     * 且只清除属于同一 key 的 pending —— 换曲后新登记的请求不会被旧维护吞掉。
-     */
     private suspend fun cancelAndWaitOwner(token: OwnerToken) {
         val sameKeyPending: Request?
         synchronized(lock) {
             if (activeJob !== token.job) return
             active?.let { it.cancelled = true }
-            // 只清属于该 key 的排队请求；别的 key（例如刚切到的新曲）的 pending 必须继续排队
             sameKeyPending = pending?.takeIf { it.key == token.key }
             if (sameKeyPending != null) pending = null
-            // 只有在"没有任何别的 key 在排队"时才全局停止，否则会把新曲请求也吞掉
             if (pending == null) stopAll = true
         }
         sameKeyPending?.ready?.completeExceptionally(CancellationException("prefetch cancelled"))
@@ -542,15 +909,12 @@ internal class SongPrefetcher(
                 active = null
                 activeCancellation = null
             }
-            // 若 owner 已清空而仍有别的 key 的 pending（例如切歌请求），由这里交接启动：
-            // 旧 owner 的 completion 可能因身份判断提前返回，不能让它成为孤立的排队请求。
             val next = if (activeJob == null && !stopAll && !draining) pending else null
             if (next != null) {
                 pending = null
                 val s = scope
                 if (s != null) launch(s, next)
             } else if (activeJob == null) {
-                // 全局停止只作用于被取消的那一代：清掉标记，后续新曲请求才能正常启动
                 stopAll = false
             }
         }
@@ -569,11 +933,7 @@ internal class SongPrefetcher(
         return OwnerToken(job, cancellation, key)
     }
 
-    /**
-     * 仅置取消并中断底层读取，不等待（用于不可挂起的收尾路径）。
-     *
-     * [key] 非空时只取消该 key 的 owner；别的 key（已切到的新曲）的 owner 与排队请求不受影响。
-     */
+    /** 仅置取消并中断底层读取，不等待（用于不可挂起的收尾路径）。 */
     fun requestCancel(key: String? = null) {
         var cancellation: SourceCancellation? = null
         var sameKeyPending: Request? = null
@@ -605,6 +965,19 @@ internal class SongPrefetcher(
 
     private companion object {
         const val READ_CHUNK_BYTES = 64 * 1024
+
+        /** 阶段 1 起播冲刺门限（768KiB）：超过后再启动辅助并发流，避免首秒抢占起播带宽。 */
+        const val PHASE2_STARTUP_THRESHOLD_BYTES = 768L * 1024L
+
+        /** 辅助并发流错峰建连间隔（120ms），规避同微秒冷 TLS 握手被远端中断。 */
+        const val AUX_STAGGER_DELAY_MS = 120L
+
+        /** 辅助流瞬态错误退避重试次数与间隔；失败后静默降级单流。 */
+        const val AUX_MAX_RETRIES = 1
+        const val AUX_RETRY_BACKOFF_MS = 400L
+
+        /** 辅助流让出判定窗口（与 PlaybackDemand.YIELD_LOOKAHEAD_BYTES 对齐）。 */
+        const val AUX_YIELD_LOOKAHEAD_BYTES = 256L * 1024L
 
         /** writer 等待该 key 准入的上限；维护窗口内不抢入，避免写进正被删除的缓存。 */
         const val KEY_ENTRY_TIMEOUT_MS = 5_000L

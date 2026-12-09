@@ -1,7 +1,15 @@
 package com.music2ktv.ui.screens
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -19,10 +27,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -37,7 +47,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -57,15 +66,25 @@ import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.ktv.PlainLyricPagingState
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
+import com.music2ktv.ui.components.ButtonSize
+import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
+import com.music2ktv.ui.components.GlassDialog
 import com.music2ktv.ui.components.PairingQr
+import com.music2ktv.ui.components.ProgressTrack
 import com.music2ktv.ui.components.formatDuration
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.ktv.KtvScene
 import com.music2ktv.ui.ktv.rememberArtwork
+import com.music2ktv.ui.motion.LocalMotionEnabled
+import com.music2ktv.ui.motion.LocalPageActive
+import com.music2ktv.ui.motion.MotionTokens
+import com.music2ktv.ui.motion.blockFocusWhen
 import com.music2ktv.ui.theme.Palette
+import com.music2ktv.ui.theme.UiTokens
+import com.music2ktv.ui.theme.tabularNumbers
 import kotlinx.coroutines.flow.MutableStateFlow
 import android.view.KeyEvent as AndroidKeyEvent
 
@@ -97,17 +116,19 @@ fun KtvScreen(
     vm: MainViewModel,
     onExit: () -> Unit,
     onPhone: () -> Unit,
+    active: Boolean = true,
 ) {
     val playback by vm.playback.collectAsStateWithLifecycle()
     val lyric by vm.lyrics.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val motionEnabled = LocalMotionEnabled.current
     val download =
         DownloadProgress.describe(
             bytesPerSec = playback.downloadBytesPerSec,
             cachedBytes = playback.cachedBytes,
             contentBytes = playback.song?.size ?: 0L,
         )
-    val animateScene = settings.animations && playback.playing
+    val animateScene = motionEnabled && playback.playing
     val levels by remember(animateScene) {
         if (animateScene) vm.levels else StaticZeroLevels
     }.collectAsStateWithLifecycle()
@@ -129,12 +150,17 @@ fun KtvScreen(
     var displayNotice by remember(playback.song?.id, lyric.selected, lyric.lyrics) { mutableStateOf<String?>(null) }
     val root = remember { FocusRequester() }
     var longPress by remember { mutableStateOf(false) }
-    LaunchedEffect(overlay, isTouch) { if (!isTouch && overlay == PlaybackOverlay.NONE) root.requestFocus() }
-    BackHandler {
+    LaunchedEffect(active, overlay, isTouch) {
+        if (active && !isTouch && overlay == PlaybackOverlay.NONE) {
+            runCatching { root.requestFocus() }
+        }
+    }
+    BackHandler(enabled = active) {
         overlay = if (overlay == PlaybackOverlay.NONE) PlaybackOverlay.HOME else PlaybackOverlay.NONE
     }
     val keys =
         Modifier.onPreviewKeyEvent { event ->
+            if (!active) return@onPreviewKeyEvent false
             val code = event.nativeKeyEvent.keyCode
             val down = event.type == KeyEventType.KeyDown
             when {
@@ -188,6 +214,8 @@ fun KtvScreen(
         }
     val pairingUrl = lan.urls.firstOrNull()
     val qrUrl = if (overlay == PlaybackOverlay.NONE) pairingUrl else null
+    var lastQrUrl by remember { mutableStateOf<String?>(null) }
+    if (qrUrl != null) lastQrUrl = qrUrl
     val songTitle = playback.song?.title ?: "队列已唱完"
     val songArtist = "${playback.song?.artist ?: "请选择歌曲"}${playback.singer?.let { " · $it 点" }.orEmpty()}"
 
@@ -205,7 +233,8 @@ fun KtvScreen(
                 .fillMaxSize()
                 .then(keys)
                 .focusRequester(root)
-                .focusable(enabled = overlay == PlaybackOverlay.NONE),
+                // 仅在无浮层且处于激活态时允许根节点聚焦，避免嵌套焦点在浮层开启时消费首次返回键
+                .focusable(enabled = active && overlay == PlaybackOverlay.NONE),
         cover = artwork.cover,
         ambient = artwork.ambient,
         animate = animateScene,
@@ -275,21 +304,41 @@ fun KtvScreen(
         val horizontalEdgePad = if (isTouch) 20.dp else 48.dp
         val verticalEdgePad = if (isTouch) 12.dp else 27.dp
         Box(Modifier.fillMaxSize().then(hudInsets)) {
-            if (qrUrl != null) {
-                Column(
+            AnimatedVisibility(
+                visible = qrUrl != null,
+                modifier =
                     Modifier
                         .align(Alignment.TopEnd)
-                        .padding(top = verticalEdgePad, end = horizontalEdgePad)
-                        .onSizeChanged {
+                        .padding(top = verticalEdgePad, end = horizontalEdgePad),
+                enter =
+                    if (motionEnabled) {
+                        fadeIn(MotionTokens.tweenSpec(MotionTokens.FAST_MS, MotionTokens.Decelerate, true))
+                    } else {
+                        EnterTransition.None
+                    },
+                exit =
+                    if (motionEnabled) {
+                        fadeOut(MotionTokens.tweenSpec(120, MotionTokens.Accelerate, true))
+                    } else {
+                        ExitTransition.None
+                    },
+            ) {
+                val shownUrl = qrUrl ?: lastQrUrl
+                if (shownUrl != null) {
+                    Column(
+                        Modifier.onSizeChanged {
                             qrWidthDp = with(density) { it.width.toDp().value }
                             qrHeightDp = with(density) { it.height.toDp().value }
                         },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    PairingQr(qrUrl, Modifier.size(if (isTouch) 56.dp else 68.dp))
-                    Text("扫码点歌", style = MaterialTheme.typography.labelMedium)
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        PairingQr(shownUrl, Modifier.size(if (isTouch) 56.dp else 68.dp))
+                        Text("扫码点歌", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
+
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -310,18 +359,6 @@ fun KtvScreen(
                         artworkError = artwork.error,
                         lanError = lan.error,
                     )
-                if (banner != null) {
-                    Text(
-                        banner.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color =
-                            when (banner.tone) {
-                                KtvStatusTone.DANGER -> Palette.Danger
-                                KtvStatusTone.WARNING -> Palette.Amber
-                                KtvStatusTone.MUTED -> Palette.InkDim
-                            },
-                    )
-                }
                 // 缓冲速度持续显示：播放中与暂停回填期间都展示真实载荷速率，无传输时明确显示 0 / 已缓存
                 val downloadLabel =
                     when (download) {
@@ -330,9 +367,29 @@ fun KtvScreen(
                             "下载 " + BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)
                         DownloadProgress.Idle -> ""
                     }
-                if (downloadLabel.isNotEmpty() && !playback.buffering && playback.error == null) {
-                    Text(downloadLabel, style = MaterialTheme.typography.labelMedium, color = Palette.InkDim, maxLines = 1)
+                // 合并单行状态槽位，避免状态横幅与下载速率交替出现造成底部 HUD 高度频繁抖动
+                if (banner != null) {
+                    Text(
+                        text = banner.text,
+                        style = MaterialTheme.typography.bodyMedium.tabularNumbers(),
+                        color =
+                            when (banner.tone) {
+                                KtvStatusTone.DANGER -> Palette.Danger
+                                KtvStatusTone.WARNING -> Palette.Amber
+                                KtvStatusTone.MUTED -> Palette.InkDim
+                            },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (downloadLabel.isNotEmpty() && !playback.buffering && playback.error == null) {
+                    Text(
+                        text = downloadLabel,
+                        style = MaterialTheme.typography.labelMedium.tabularNumbers(),
+                        color = Palette.InkDim,
+                        maxLines = 1,
+                    )
                 }
+
                 var dragFraction by remember(playback.queueId) { mutableStateOf<Float?>(null) }
                 val latestDurationMs by rememberUpdatedState(playback.durationMs)
                 val shownPositionMs = dragFraction?.let { (it * playback.durationMs).toLong() } ?: playback.positionMs
@@ -349,25 +406,27 @@ fun KtvScreen(
                             ""
                         }
                     Text(
-                        "${formatDuration(shownPositionMs)} / ${formatDuration(playback.durationMs)} · $vocalLabel$nextLabel",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "${formatDuration(shownPositionMs)} / ${formatDuration(playback.durationMs)} · $vocalLabel$nextLabel",
+                        style = MaterialTheme.typography.bodyMedium.tabularNumbers(),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        if (effectivePaging.active) {
-                            val hintAction = if (isTouch) "上下滑动翻页" else "↑↓翻页"
-                            "纯文本歌词 ${effectivePaging.shownPageNumber}/${effectivePaging.pageCount} · $hintAction"
-                        } else if (isTouch) {
-                            "轻触控制 · 长按快捷设置 · 拖动进度条"
-                        } else {
-                            "OK 控制 · ←→ 5 秒 · 菜单 快捷设置"
-                        },
+                        text =
+                            if (effectivePaging.active) {
+                                val hintAction = if (isTouch) "上下滑动翻页" else "↑↓翻页"
+                                "纯文本歌词 ${effectivePaging.shownPageNumber}/${effectivePaging.pageCount} · $hintAction"
+                            } else if (isTouch) {
+                                "轻触控制 · 长按快捷设置 · 拖动进度条"
+                            } else {
+                                "OK 控制 · ←→ 5 秒 · 菜单 快捷设置"
+                            },
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 1,
                     )
                 }
+
                 if (isTouch) {
                     Box(
                         Modifier
@@ -405,52 +464,78 @@ fun KtvScreen(
                                 )
                             },
                     ) {
-                        Canvas(Modifier.fillMaxSize()) {
-                            val y = size.height / 2f
-                            drawLine(Palette.InkDim.copy(alpha = 0.3f), Offset(0f, y), Offset(size.width, y), 6f)
-                            val fraction =
-                                (dragFraction ?: (position().toFloat() / playback.durationMs.coerceAtLeast(1)))
-                                    .coerceIn(0f, 1f)
-                            val x = size.width * fraction
-                            drawLine(Palette.Cyan, Offset(0f, y), Offset(x, y), 6f)
-                            drawCircle(Palette.Cyan, radius = if (dragFraction != null) 14f else 9f, center = Offset(x, y))
-                        }
+                        ProgressTrack(
+                            fractionProvider = {
+                                (dragFraction ?: (position().toFloat() / playback.durationMs.coerceAtLeast(1))).coerceIn(0f, 1f)
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                            trackHeight = 4.dp,
+                            thumbRadius = if (dragFraction != null) 7.dp else 5.dp,
+                        )
                     }
                 } else {
-                    Canvas(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        drawLine(Palette.InkDim.copy(alpha = 0.3f), Offset.Zero, Offset(size.width, 0f), 4f)
-                        val fraction = position().toFloat() / playback.durationMs.coerceAtLeast(1)
-                        drawLine(Palette.Cyan, Offset.Zero, Offset(size.width * fraction.coerceIn(0f, 1f), 0f), 4f)
-                    }
+                    ProgressTrack(
+                        fractionProvider = { position().toFloat() / playback.durationMs.coerceAtLeast(1) },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        trackHeight = 4.dp,
+                    )
                 }
             }
-            when (overlay) {
-                PlaybackOverlay.NONE -> Unit
-                PlaybackOverlay.CONTROLS -> {
-                    val focus = rememberFocusOn(Unit)
+
+            // 1. 底部控制条浮层
+            val controlsVisible = overlay == PlaybackOverlay.CONTROLS
+            AnimatedVisibility(
+                visible = controlsVisible,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = maxOf(94f, bottomHudReserveDp + 8f).dp),
+                enter =
+                    if (motionEnabled) {
+                        fadeIn(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, true)) +
+                            slideInVertically(MotionTokens.tweenSpec(MotionTokens.MEDIUM_MS, MotionTokens.Decelerate, true)) { it / 3 }
+                    } else {
+                        EnterTransition.None
+                    },
+                exit =
+                    if (motionEnabled) {
+                        fadeOut(MotionTokens.tweenSpec(130, MotionTokens.Accelerate, true)) +
+                            slideOutVertically(MotionTokens.tweenSpec(140, MotionTokens.Accelerate, true)) { it / 4 }
+                    } else {
+                        ExitTransition.None
+                    },
+            ) {
+                val controlsActive = active && controlsVisible
+                CompositionLocalProvider(LocalPageActive provides controlsActive) {
+                    val focus = rememberFocusOn(controlsVisible)
                     GlassPanel(
-                        Modifier.align(Alignment.BottomCenter).padding(bottom = maxOf(94f, bottomHudReserveDp + 8f).dp),
+                        modifier = Modifier.blockFocusWhen(!controlsActive),
                         style = GlassStyles.Sheet,
                     ) {
                         Row(
                             Modifier
-                                .padding(16.dp)
-                                .let { if (isTouch) it.horizontalScroll(rememberScrollState()) else it },
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                .let { if (isTouch) it.horizontalScroll(rememberScrollState()) else it }
+                                .padding(horizontal = UiTokens.SheetPadding, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CapsuleButton(
-                                if (playback.playing) {
-                                    "暂停"
-                                } else if (playback.error != null) {
-                                    "重试"
-                                } else {
-                                    "播放"
-                                },
-                                vm.player::togglePause,
-                                Modifier.focusRequester(focus),
+                                label =
+                                    if (playback.playing) {
+                                        "暂停"
+                                    } else if (playback.error != null) {
+                                        "重试"
+                                    } else {
+                                        "播放"
+                                    },
+                                onClick = vm.player::togglePause,
+                                modifier = Modifier.widthIn(min = 68.dp).focusRequester(focus),
+                                tone = ButtonTone.Accent,
                             )
                             CapsuleButton("下一首", vm.player::next)
-                            CapsuleButton(if (playback.vocalCut) "恢复原唱" else "消人声", { vm.player.setVocalCut(!playback.vocalCut) })
+                            CapsuleButton(
+                                label = if (playback.vocalCut) "恢复原唱" else "消人声",
+                                onClick = { vm.player.setVocalCut(!playback.vocalCut) },
+                                modifier = Modifier.widthIn(min = 84.dp),
+                                selected = playback.vocalCut,
+                            )
                             CapsuleButton("重唱", vm.player::restart)
                             CapsuleButton("更多", { overlay = PlaybackOverlay.QUICK })
                             if (isTouch) CapsuleButton("返回主页", { overlay = PlaybackOverlay.HOME })
@@ -458,89 +543,186 @@ fun KtvScreen(
                         }
                     }
                 }
-                PlaybackOverlay.QUICK -> {
-                    val focus = rememberFocusOn(Unit)
+            }
+
+            // 2. 右侧快捷设置面板（双列整齐栅格）
+            val quickVisible = overlay == PlaybackOverlay.QUICK
+            AnimatedVisibility(
+                visible = quickVisible,
+                modifier =
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(top = verticalEdgePad, bottom = verticalEdgePad, end = horizontalEdgePad),
+                enter =
+                    if (motionEnabled) {
+                        fadeIn(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, true)) +
+                            slideInHorizontally(MotionTokens.tweenSpec(220, MotionTokens.Emphasized, true)) { it / 2 }
+                    } else {
+                        EnterTransition.None
+                    },
+                exit =
+                    if (motionEnabled) {
+                        fadeOut(MotionTokens.tweenSpec(140, MotionTokens.Accelerate, true)) +
+                            slideOutHorizontally(MotionTokens.tweenSpec(MotionTokens.FAST_MS, MotionTokens.Accelerate, true)) { it / 2 }
+                    } else {
+                        ExitTransition.None
+                    },
+            ) {
+                val quickActive = active && quickVisible
+                val stepperWidth = UiTokens.stepperButtonWidth(isTouch)
+                val offsetBtnWidth = if (isTouch) 76.dp else 68.dp
+                CompositionLocalProvider(LocalPageActive provides quickActive) {
+                    val focus = rememberFocusOn(quickVisible)
                     GlassPanel(
-                        Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(top = verticalEdgePad, bottom = verticalEdgePad, end = horizontalEdgePad)
-                            .width(332.dp),
+                        modifier = Modifier.width(332.dp).blockFocusWhen(!quickActive),
                         style = GlassStyles.Sheet,
                     ) {
                         Column(
-                            Modifier.padding(horizontal = 16.dp, vertical = 14.dp).verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            Modifier.padding(horizontal = UiTokens.SheetPadding, vertical = 14.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
                         ) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text("快捷设置", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                                CapsuleButton("关闭", { overlay = PlaybackOverlay.NONE })
+                                CapsuleButton("关闭", { overlay = PlaybackOverlay.NONE }, size = ButtonSize.Compact)
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 CapsuleButton(
-                                    if (playback.vocalCut) "消人声 · 开" else "原唱",
-                                    { vm.player.setVocalCut(!playback.vocalCut) },
-                                    Modifier.focusRequester(focus),
+                                    label = if (playback.vocalCut) "消人声 · 开" else "原唱",
+                                    onClick = { vm.player.setVocalCut(!playback.vocalCut) },
+                                    modifier = Modifier.weight(1f).focusRequester(focus),
+                                    selected = playback.vocalCut,
                                 )
                                 CapsuleButton(
-                                    "翻译 · ${if (settings.showTranslation) "开" else "关"}",
-                                    { vm.setShowTranslation(!settings.showTranslation) },
+                                    label = "翻译 · ${if (settings.showTranslation) "开" else "关"}",
+                                    onClick = { vm.setShowTranslation(!settings.showTranslation) },
+                                    modifier = Modifier.weight(1f),
                                     selected = settings.showTranslation,
                                 )
                             }
                             Row(
                                 Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    "字号 ${settings.lyricFontSizeSp}sp",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = "字号 ${settings.lyricFontSizeSp}sp",
+                                    style = MaterialTheme.typography.bodyMedium.tabularNumbers(),
                                     modifier = Modifier.weight(1f),
                                 )
-                                CapsuleButton("−", {
-                                    vm.setLyricFontSize(settings.lyricFontSizeSp - LyricLayoutMetrics.FONT_SIZE_STEP_SP)
-                                })
-                                CapsuleButton("+", {
-                                    vm.setLyricFontSize(settings.lyricFontSizeSp + LyricLayoutMetrics.FONT_SIZE_STEP_SP)
-                                })
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CapsuleButton("字体 · ${lyricFontLabel(settings.lyricFont)}", vm::cycleLyricFont)
-                                CapsuleButton("换一个歌词", vm.lyricRepository::nextCandidate)
+                                CapsuleButton(
+                                    label = "−",
+                                    onClick = { vm.setLyricFontSize(settings.lyricFontSizeSp - LyricLayoutMetrics.FONT_SIZE_STEP_SP) },
+                                    modifier = Modifier.width(stepperWidth),
+                                    size = ButtonSize.Compact,
+                                )
+                                CapsuleButton(
+                                    label = "+",
+                                    onClick = { vm.setLyricFontSize(settings.lyricFontSizeSp + LyricLayoutMetrics.FONT_SIZE_STEP_SP) },
+                                    modifier = Modifier.width(stepperWidth),
+                                    size = ButtonSize.Compact,
+                                )
                             }
                             Row(
                                 Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("偏移 ${lyric.offsetMs}ms", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                CapsuleButton("−100ms", { vm.lyricRepository.offsetBy(-100) })
-                                CapsuleButton("+100ms", { vm.lyricRepository.offsetBy(100) })
+                                CapsuleButton(
+                                    label = "字体 · ${lyricFontLabel(settings.lyricFont)}",
+                                    onClick = vm::cycleLyricFont,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                CapsuleButton(
+                                    label = "换一个歌词",
+                                    onClick = vm.lyricRepository::nextCandidate,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CapsuleButton("重新查找歌词", vm.lyricRepository::refresh)
-                                CapsuleButton("手机点歌", onPhone)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "偏移 ${formatOffsetMs(lyric.offsetMs)}",
+                                    style = MaterialTheme.typography.bodyMedium.tabularNumbers(),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                CapsuleButton(
+                                    label = "−100ms",
+                                    onClick = { vm.lyricRepository.offsetBy(-100) },
+                                    modifier = Modifier.widthIn(min = offsetBtnWidth),
+                                    size = ButtonSize.Compact,
+                                )
+                                CapsuleButton(
+                                    label = "+100ms",
+                                    onClick = { vm.lyricRepository.offsetBy(100) },
+                                    modifier = Modifier.widthIn(min = offsetBtnWidth),
+                                    size = ButtonSize.Compact,
+                                )
                             }
-                        }
-                    }
-                }
-                PlaybackOverlay.HOME -> {
-                    val focus = rememberFocusOn(Unit)
-                    GlassPanel(Modifier.align(Alignment.Center), style = GlassStyles.Sheet) {
-                        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Text("返回主页？", style = MaterialTheme.typography.titleMedium)
-                            Text("回到点歌主界面，演唱继续播放。", style = MaterialTheme.typography.bodyMedium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                CapsuleButton("继续演唱", { overlay = PlaybackOverlay.NONE }, Modifier.focusRequester(focus))
-                                CapsuleButton("返回主页", onExit)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CapsuleButton(
+                                    label = "重新查找歌词",
+                                    onClick = vm.lyricRepository::refresh,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                CapsuleButton(
+                                    label = "手机点歌",
+                                    onClick = onPhone,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }
                 }
             }
         }
+
+        // 3. 返回主页模态弹窗（复用标准 GlassDialog；返回键由 KtvScreen 顶层 BackHandler 统一管理）
+        val homeVisible = overlay == PlaybackOverlay.HOME
+        GlassDialog(
+            visible = homeVisible,
+            onDismissRequest = { overlay = PlaybackOverlay.NONE },
+            title = "返回主页？",
+            handleBack = false,
+            actions = {
+                val focus = rememberFocusOn(homeVisible)
+                CapsuleButton(
+                    label = "继续演唱",
+                    onClick = { overlay = PlaybackOverlay.NONE },
+                    modifier = Modifier.weight(1f).focusRequester(focus),
+                    tone = ButtonTone.Accent,
+                )
+                CapsuleButton(
+                    label = "返回主页",
+                    onClick = onExit,
+                    modifier = Modifier.weight(1f),
+                )
+            },
+        ) {
+            Text(
+                text = "回到点歌主界面，演唱继续播放。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.InkDim,
+            )
+        }
     }
 }
+
+private fun formatOffsetMs(offsetMs: Long): String = if (offsetMs > 0L) "+${offsetMs}ms" else "${offsetMs}ms"
 
 private fun lyricFontLabel(font: LyricFont): String =
     when (font) {

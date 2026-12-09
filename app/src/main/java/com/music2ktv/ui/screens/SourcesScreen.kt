@@ -1,20 +1,33 @@
 package com.music2ktv.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -28,8 +41,10 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
@@ -44,16 +59,23 @@ import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.SourceFormState
 import com.music2ktv.ui.components.Badge
+import com.music2ktv.ui.components.ButtonSize
+import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.EmptyHint
+import com.music2ktv.ui.components.GlassPageHeader
 import com.music2ktv.ui.components.GlassTextField
-import com.music2ktv.ui.components.TouchBackButton
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.components.rememberStoragePermission
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.glass.GlassSurface
+import com.music2ktv.ui.motion.LocalMotionEnabled
+import com.music2ktv.ui.motion.LocalPageActive
+import com.music2ktv.ui.motion.MotionTokens
+import com.music2ktv.ui.motion.blockFocusWhen
 import com.music2ktv.ui.theme.Palette
+import com.music2ktv.ui.theme.UiTokens
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -90,35 +112,85 @@ fun SourcesScreen(
     }
     val sources by vm.sources.collectAsStateWithLifecycle()
     val handleBack: () -> Unit = { if (formOpen) closeForm() else onBack() }
-    BackHandler(enabled = formOpen) { handleBack() }
+    val parentActive = LocalPageActive.current
+    BackHandler(enabled = parentActive && formOpen) { handleBack() }
     val focusKey = focusToken to localToken
+    val motionEnabled = LocalMotionEnabled.current
+    val density = LocalDensity.current
 
-    if (formOpen) {
-        SourceFormPanel(vm, focusKey, editing, onBack = handleBack, onDone = closeForm)
-        return
+    AnimatedContent(
+        targetState = formOpen,
+        modifier = Modifier.fillMaxSize(),
+        transitionSpec = {
+            if (!motionEnabled) {
+                EnterTransition.None togetherWith ExitTransition.None
+            } else {
+                val shiftPx = with(density) { 16.dp.roundToPx() }
+                val sign = if (targetState) 1 else -1
+                (
+                    fadeIn(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, enabled = true)) +
+                        slideInHorizontally(MotionTokens.tweenSpec(180, MotionTokens.Emphasized, enabled = true)) { sign * shiftPx }
+                ) togetherWith fadeOut(MotionTokens.tweenSpec(120, MotionTokens.Accelerate, enabled = true))
+            }
+        },
+        label = "sourcesListFormTransition",
+    ) { isForm ->
+        val branchActive = parentActive && transition.targetState == EnterExitState.Visible
+        CompositionLocalProvider(LocalPageActive provides branchActive) {
+            Box(Modifier.fillMaxSize().blockFocusWhen(!branchActive)) {
+                if (isForm) {
+                    SourceFormPanel(vm, focusKey, editing, onBack = handleBack, onDone = closeForm)
+                } else {
+                    SourcesListPanel(
+                        vm = vm,
+                        sources = sources,
+                        focusKey = focusKey,
+                        onBack = handleBack,
+                        onOpenForm = openForm,
+                    )
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun SourcesListPanel(
+    vm: MainViewModel,
+    sources: List<SourceInfo>,
+    focusKey: Any,
+    onBack: () -> Unit,
+    onOpenForm: (SourceInfo?) -> Unit,
+) {
     val isTouch = LocalIsTouch.current
     val addButton = rememberFocusOn(focusKey)
     val scans by vm.scans.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TouchBackButton(handleBack)
-            Text("数据源", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            CapsuleButton("+ 添加数据源", onClick = { openForm(null) }, modifier = Modifier.focusRequester(addButton))
+
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch))) {
+        GlassPageHeader(
+            title = "数据源",
+            onBack = onBack,
+        ) {
+            CapsuleButton(
+                label = "+ 添加数据源",
+                onClick = { onOpenForm(null) },
+                modifier = Modifier.focusRequester(addButton),
+                tone = ButtonTone.Accent,
+            )
         }
         if (sources.isEmpty()) {
             EmptyHint("还没有数据源", "支持 U 盘/本地存储、WebDAV（坚果云、Alist、群晖等）与 SMB 局域网共享", Modifier.fillMaxSize())
         } else {
             LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+                contentPadding = UiTokens.ListContentPadding,
             ) {
                 items(sources, key = { it.id }) { source ->
                     SourceRow(
                         source = source,
                         scan = scans[source.id],
-                        onEdit = { openForm(source) },
+                        onEdit = { onOpenForm(source) },
                         onScan = { vm.scan(source.id) },
                         onDelete = {
                             // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
@@ -141,16 +213,16 @@ private fun SourceRow(
     onDelete: () -> Unit,
 ) {
     val isTouch = LocalIsTouch.current
-    GlassPanel(Modifier.fillMaxWidth().height(if (isTouch) 72.dp else 64.dp), style = GlassStyles.Card) {
+    GlassPanel(Modifier.fillMaxWidth().height(UiTokens.listRowTripleHeight(isTouch)), style = GlassStyles.Card) {
         Row(
             Modifier.fillMaxSize().padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
         ) {
             Badge(source.type.label, accent = true)
-            Column(Modifier.weight(1f)) {
-                Text(source.name, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                Text(source.address, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(source.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(source.address, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val (status, level) = statusLine(source, scan)
                 val color =
                     when (level) {
@@ -158,16 +230,27 @@ private fun SourceRow(
                         StatusLevel.WARN -> Palette.Amber
                         StatusLevel.ERROR -> Palette.Danger
                     }
-                Text(status, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1)
+                Text(status, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            CapsuleButton("编辑", onClick = onEdit)
+            CapsuleButton("编辑", onClick = onEdit, size = ButtonSize.Compact)
             val running = scan is ScanState.Running
-            CapsuleButton(if (running) "扫描中…" else "重新扫描", onClick = { if (!running) onScan() })
+            CapsuleButton(
+                label = if (running) "扫描中…" else "重新扫描",
+                onClick = { if (!running) onScan() },
+                modifier = Modifier.widthIn(min = if (isTouch) 92.dp else 84.dp),
+                enabled = !running,
+                size = ButtonSize.Compact,
+            )
             var confirm by remember { mutableStateOf(false) }
             CapsuleButton(
-                if (confirm) "再按一次删除" else "删除",
+                label = if (confirm) "确认删除?" else "删除",
                 onClick = { if (confirm) onDelete() else confirm = true },
-                modifier = Modifier.onFocusChanged { if (!it.hasFocus) confirm = false },
+                modifier =
+                    Modifier
+                        .widthIn(min = if (isTouch) 88.dp else 80.dp)
+                        .onFocusChanged { if (!it.hasFocus) confirm = false },
+                size = ButtonSize.Compact,
+                tone = if (confirm) ButtonTone.Danger else ButtonTone.Default,
             )
         }
     }
@@ -239,19 +322,23 @@ private fun SourceFormPanel(
     LaunchedEffect(state) { if (state == SourceFormState.Saved) onDone() }
 
     Column(
-        Modifier.fillMaxSize().let { if (isTouch) it.verticalScroll(rememberScrollState()) else it },
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TouchBackButton(onBack)
-            Text(
-                if (editing == null) "添加数据源" else "编辑数据源",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.weight(1f),
-            )
+        GlassPageHeader(
+            title = if (editing == null) "添加数据源" else "编辑数据源",
+            onBack = onBack,
+        ) {
             if (!isTouch) Text("返回键取消", style = MaterialTheme.typography.labelMedium)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (editing != null) {
                 Badge(editing.type.label, accent = true)
                 Text("类型不可修改", style = MaterialTheme.typography.labelMedium)
@@ -289,12 +376,12 @@ private fun LocalForm(
     LaunchedEffect(permission.granted) { vm.storage.refresh() }
     // 本地源不能在编辑里换卷（换卷等于新数据源），否则会点出一条重复源
     if (editing != null) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard)) {
             GlassTextField(
                 name,
                 { name = it },
                 "名称",
-                if (editing != null) Modifier.fillMaxWidth().focusRequester(nameFocus) else Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().focusRequester(nameFocus),
                 placeholder = "如：U 盘音乐",
             )
             Text("存储位置：${editing.location}", style = MaterialTheme.typography.labelMedium)
@@ -313,11 +400,15 @@ private fun LocalForm(
         }
         return
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard)) {
         if (!permission.granted) {
             GlassPanel(Modifier.fillMaxWidth(), style = GlassStyles.Card) {
-                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(UiTokens.CardPadding),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("需要「所有文件访问」权限才能读取 U 盘和本地音乐", style = MaterialTheme.typography.bodyMedium)
                         if (settingsMissing) {
                             Text(
@@ -327,7 +418,7 @@ private fun LocalForm(
                             )
                         }
                     }
-                    CapsuleButton("去授权", onClick = { settingsMissing = !permission.request() })
+                    CapsuleButton("去授权", onClick = { settingsMissing = !permission.request() }, tone = ButtonTone.Accent)
                 }
             }
         }
@@ -339,20 +430,31 @@ private fun LocalForm(
             volumes.forEach { volume ->
                 GlassSurface(
                     onClick = { vm.submitNewSource(volume.label, SourceConfig.Local(volume.path)) },
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    modifier = Modifier.fillMaxWidth().height(UiTokens.listRowDoubleHeight(isTouch)),
+                    style = GlassStyles.Card,
                 ) {
-                    Row(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(volume.label, style = MaterialTheme.typography.titleMedium)
-                            Text(volume.path, style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(volume.label, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(volume.path, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Text(if (isTouch) "点按添加并扫描" else "按 OK 添加并扫描", style = MaterialTheme.typography.labelMedium, color = Palette.Cyan)
+                        Text(
+                            text = if (isTouch) "点按添加并扫描" else "按 OK 添加并扫描",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Palette.Cyan,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
         }
         val error = (state as? SourceFormState.Error)?.message
-        if (error != null) Text(error, style = MaterialTheme.typography.bodyMedium, color = Palette.Danger)
+        AnimatedErrorText(error)
     }
 }
 
@@ -366,12 +468,15 @@ private fun WebDavForm(
     var name by rememberSaveable(editing?.id) { mutableStateOf(editing?.name.orEmpty()) }
     var url by rememberSaveable(editing?.id) { mutableStateOf(editing?.location.orEmpty()) }
     var user by rememberSaveable(editing?.id) { mutableStateOf(editing?.username.orEmpty()) }
-    var domain by rememberSaveable(editing?.id) { mutableStateOf(editing?.domain.orEmpty()) }
     var password by remember(editing?.id) { mutableStateOf("") }
     var clearPassword by remember(editing?.id) { mutableStateOf(false) }
     val keepPassword = editing?.hasPassword == true
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             GlassTextField(
                 name,
                 { name = it },
@@ -381,9 +486,14 @@ private fun WebDavForm(
             )
             GlassTextField(user, { user = it }, "用户名", Modifier.weight(1f), placeholder = "可留空")
         }
-        GlassTextField(url, {
-            url = it
-        }, "地址", Modifier.fillMaxWidth(), placeholder = "https://dav.example.com/音乐/", keyboardType = KeyboardType.Uri)
+        GlassTextField(
+            url,
+            { url = it },
+            "地址",
+            Modifier.fillMaxWidth(),
+            placeholder = "https://dav.example.com/音乐/",
+            keyboardType = KeyboardType.Uri,
+        )
         GlassTextField(
             password,
             {
@@ -396,7 +506,11 @@ private fun WebDavForm(
             placeholder = if (keepPassword) "已保存，留空则保持原密码" else "坚果云需使用应用密码",
         )
         if (keepPassword) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 CapsuleButton(
                     if (clearPassword) "将清除已保存密码" else "保留已保存密码",
                     onClick = {
@@ -404,6 +518,7 @@ private fun WebDavForm(
                         if (clearPassword) password = ""
                     },
                     selected = clearPassword,
+                    size = ButtonSize.Compact,
                 )
                 Text("勾选后保存将删除密码", style = MaterialTheme.typography.labelMedium)
             }
@@ -437,8 +552,12 @@ private fun SmbForm(
     var password by remember(editing?.id) { mutableStateOf("") }
     var clearPassword by remember(editing?.id) { mutableStateOf(false) }
     val keepPassword = editing?.hasPassword == true
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             GlassTextField(
                 name,
                 { name = it },
@@ -451,15 +570,23 @@ private fun SmbForm(
                 port,
                 { port = it.filter(Char::isDigit).take(5) },
                 "端口",
-                Modifier.width(130.dp),
+                Modifier.width(140.dp),
                 keyboardType = KeyboardType.Number,
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             GlassTextField(share, { share = it }, "共享名", Modifier.weight(1f), placeholder = "music")
             GlassTextField(path, { path = it }, "子目录", Modifier.weight(1f), placeholder = "可留空，如 华语/KTV")
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             GlassTextField(user, { user = it }, "用户名", Modifier.weight(1f), placeholder = "留空为匿名")
             // 域账号必须能预填与保留，缺失时不能静默按空域保存
             GlassTextField(domain, { domain = it }, "域", Modifier.width(180.dp), placeholder = "可留空")
@@ -476,7 +603,11 @@ private fun SmbForm(
             )
         }
         if (keepPassword) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 CapsuleButton(
                     if (clearPassword) "将清除已保存密码" else "保留已保存密码",
                     onClick = {
@@ -484,6 +615,7 @@ private fun SmbForm(
                         if (clearPassword) password = ""
                     },
                     selected = clearPassword,
+                    size = ButtonSize.Compact,
                 )
                 Text("勾选后保存将删除密码", style = MaterialTheme.typography.labelMedium)
             }
@@ -526,18 +658,55 @@ private fun SubmitRow(
     state: SourceFormState,
     onSubmit: () -> Unit,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        CapsuleButton(if (state == SourceFormState.Testing) "正在连接…" else "测试连接并保存", onClick = onSubmit)
-        when (state) {
-            is SourceFormState.Error ->
-                Text(
-                    state.message,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Palette.Danger,
-                    maxLines = 3,
-                )
-            SourceFormState.Testing -> Text("正在列出目录以确认可访问", style = MaterialTheme.typography.labelMedium)
-            else -> Text("保存后自动扫描 mp3 / flac", style = MaterialTheme.typography.labelMedium)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CapsuleButton(
+                label = if (state == SourceFormState.Testing) "正在连接…" else "测试连接并保存",
+                onClick = onSubmit,
+                enabled = state != SourceFormState.Testing,
+                tone = ButtonTone.Accent,
+            )
+            when (state) {
+                SourceFormState.Testing ->
+                    Text("正在列出目录以确认可访问", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                is SourceFormState.Error -> Unit
+                else -> Text("保存后自动扫描 mp3 / flac", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+            }
         }
+        AnimatedErrorText((state as? SourceFormState.Error)?.message)
+    }
+}
+
+@Composable
+private fun AnimatedErrorText(message: String?) {
+    val motionEnabled = LocalMotionEnabled.current
+    var cached by remember { mutableStateOf("") }
+    if (message != null) cached = message
+    val enter =
+        if (motionEnabled) {
+            fadeIn(MotionTokens.tweenSpec(150, MotionTokens.Decelerate, true)) +
+                expandVertically(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, true))
+        } else {
+            EnterTransition.None
+        }
+    val exit =
+        if (motionEnabled) {
+            fadeOut(MotionTokens.tweenSpec(120, MotionTokens.Accelerate, true)) +
+                shrinkVertically(MotionTokens.tweenSpec(140, MotionTokens.Accelerate, true))
+        } else {
+            ExitTransition.None
+        }
+    AnimatedVisibility(visible = message != null, enter = enter, exit = exit) {
+        Text(
+            text = message ?: cached,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Palette.Danger,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

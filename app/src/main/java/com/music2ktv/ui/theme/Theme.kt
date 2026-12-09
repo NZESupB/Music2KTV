@@ -2,6 +2,7 @@ package com.music2ktv.ui.theme
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -26,15 +27,59 @@ object Palette {
     val Danger = Color(0xFFFF7A8A)
 }
 
+private val noFontPadding = PlatformTextStyle(includeFontPadding = false)
+
 private val typography =
     Typography(
-        displaySmall = TextStyle(fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Palette.Ink),
-        titleLarge = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Palette.Ink),
-        titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Medium, color = Palette.Ink),
-        bodyLarge = TextStyle(fontSize = 16.sp, color = Palette.Ink),
-        bodyMedium = TextStyle(fontSize = 14.sp, color = Palette.Ink),
-        labelMedium = TextStyle(fontSize = 12.sp, color = Palette.InkDim),
+        displaySmall =
+            TextStyle(
+                fontSize = 34.sp,
+                lineHeight = 40.sp,
+                fontWeight = FontWeight.Bold,
+                color = Palette.Ink,
+                platformStyle = noFontPadding,
+            ),
+        titleLarge =
+            TextStyle(
+                fontSize = 22.sp,
+                lineHeight = 28.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Palette.Ink,
+                platformStyle = noFontPadding,
+            ),
+        titleMedium =
+            TextStyle(
+                fontSize = 16.sp,
+                lineHeight = 22.sp,
+                fontWeight = FontWeight.Medium,
+                color = Palette.Ink,
+                platformStyle = noFontPadding,
+            ),
+        bodyLarge =
+            TextStyle(
+                fontSize = 16.sp,
+                lineHeight = 22.sp,
+                color = Palette.Ink,
+                platformStyle = noFontPadding,
+            ),
+        bodyMedium =
+            TextStyle(
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = Palette.Ink,
+                platformStyle = noFontPadding,
+            ),
+        labelMedium =
+            TextStyle(
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = Palette.InkDim,
+                platformStyle = noFontPadding,
+            ),
     )
+
+/** 动态数值使用等宽数字排版，防止字号、百分比、时长与速度变化时邻近按钮左右抖动。 */
+fun TextStyle.tabularNumbers(): TextStyle = copy(fontFeatureSettings = "tnum")
 
 @Composable
 fun Music2KtvTheme(content: @Composable () -> Unit) {

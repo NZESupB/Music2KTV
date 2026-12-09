@@ -30,35 +30,45 @@ import androidx.compose.ui.unit.IntOffset
 import com.music2ktv.engine.image.ImageFilters
 import kotlin.math.roundToInt
 
+private val ALWAYS_FOCUSED: () -> Float = { 1f }
+private val NEVER_FOCUSED: () -> Float = { 0f }
+
 /**
  * 在组件背后绘制玻璃：取 [LocalBackdrop] 快照中与自身位置对应的区域，再叠加压暗、乳白、光泽、颗粒和渐变描边。
- * 只影响绘制，不改变布局与焦点；可聚焦组件请用 [GlassSurface]，它会传入 [focused]。
+ * 只影响绘制，不改变布局与焦点；可聚焦组件请用 [GlassSurface]，它会传入平滑插值的 [focusedFraction]。
  */
 fun Modifier.glass(
     style: GlassStyle,
     focused: Boolean = false,
-): Modifier = this then GlassElement(style, focused)
+): Modifier = this then GlassElement(style, if (focused) ALWAYS_FOCUSED else NEVER_FOCUSED)
+
+/**
+ * 支持绘制阶段按 [focusedFraction]（0f..1f）插值乳白填充，焦点切换时按钮子树零重组。
+ */
+fun Modifier.glass(
+    style: GlassStyle,
+    focusedFraction: () -> Float,
+): Modifier = this then GlassElement(style, focusedFraction)
 
 private data class GlassElement(
     val style: GlassStyle,
-    val focused: Boolean,
+    val focusedFraction: () -> Float,
 ) : ModifierNodeElement<GlassNode>() {
-    override fun create() = GlassNode(style, focused)
+    override fun create() = GlassNode(style, focusedFraction)
 
     override fun update(node: GlassNode) {
-        node.update(style, focused)
+        node.update(style, focusedFraction)
     }
 
     override fun InspectorInfo.inspectableProperties() {
         name = "glass"
         properties["style"] = style
-        properties["focused"] = focused
     }
 }
 
 private class GlassNode(
     private var style: GlassStyle,
-    private var focused: Boolean,
+    private var focusedFraction: () -> Float,
 ) : Modifier.Node(),
     DrawModifierNode,
     GlobalPositionAwareModifierNode,
@@ -71,12 +81,16 @@ private class GlassNode(
 
     fun update(
         style: GlassStyle,
-        focused: Boolean,
+        focusedFraction: () -> Float,
     ) {
-        if (style != this.style) cachedSize = Size.Unspecified
+        val styleChanged = style != this.style
+        val providerChanged = focusedFraction !== this.focusedFraction
+        if (styleChanged) cachedSize = Size.Unspecified
         this.style = style
-        this.focused = focused
-        invalidateDraw()
+        this.focusedFraction = focusedFraction
+        if (styleChanged || providerChanged) {
+            invalidateDraw()
+        }
     }
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
@@ -103,6 +117,8 @@ private class GlassNode(
                 )
         }
         val backdrop = currentValueOf(LocalBackdrop)
+        val fraction = focusedFraction().coerceIn(0f, 1f)
+        val fillAlpha = style.fillAlpha + (style.focusedFillAlpha - style.fillAlpha) * fraction
         clipPath(path) {
             val image = backdrop?.blurred
             if (backdrop != null && image != null) {
@@ -115,7 +131,7 @@ private class GlassNode(
                 )
             }
             drawRect(Color.Black.copy(alpha = style.scrimAlpha))
-            drawRect(style.tint.copy(alpha = if (focused) style.focusedFillAlpha else style.fillAlpha))
+            drawRect(style.tint.copy(alpha = fillAlpha))
             drawRect(gloss)
             drawRect(GrainTexture.brush, alpha = style.grainAlpha, blendMode = BlendMode.Overlay)
             // 描边只取路径内侧一半，避免与相邻组件重叠
