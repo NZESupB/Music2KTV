@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 应用内下载官方 Release APK 后调起系统安装器（Android 8+ 需引导用户开启未知来源权限） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 本地/U 盘歌曲：Android 10 及以下用读取权限，11+ 需「所有文件访问」（侧载 TV 应用，不上架 Play） -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -62,5 +64,14 @@
             android:name="com.music2ktv.data.lan.LanService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

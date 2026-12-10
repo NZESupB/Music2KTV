@@ -2,6 +2,8 @@ package com.music2ktv.engine.tags
 
 import com.music2ktv.engine.io.CachedSource
 import com.music2ktv.engine.io.RandomAccessSource
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
 
 /** 标签读取入口：按文件魔数分派，并在标题/歌手缺失时回退到文件名解析。 */
 object TagReader {
@@ -26,11 +28,29 @@ object TagReader {
         )
     }
 
-    /** 按 [CoverRef] 读取封面字节。 */
+    /** 按 [CoverRef] 顺序直读封面字节（按实读增长不预分配大数组，避免 64KiB 向下对齐浪费）。 */
     fun readCover(
         source: RandomAccessSource,
         ref: CoverRef,
-    ): ByteArray = CachedSource(source).readFully(ref.offset, ref.length)
+    ): ByteArray {
+        require(ref.offset >= 0L && ref.length >= 0) { "非法封面范围：offset=${ref.offset} length=${ref.length}" }
+        val out = ByteArrayOutputStream(minOf(ref.length, COVER_CHUNK_BYTES))
+        val chunk = ByteArray(minOf(ref.length, COVER_CHUNK_BYTES).coerceAtLeast(1))
+        var done = 0
+        while (done < ref.length) {
+            val want = minOf(chunk.size, ref.length - done)
+            val n = source.read(ref.offset + done, chunk, 0, want)
+            if (n <= 0) break
+            out.write(chunk, 0, n)
+            done += n
+        }
+        if (done < ref.length) {
+            throw EOFException("封面读取越界：offset=${ref.offset} length=${ref.length} 实得=$done")
+        }
+        return out.toByteArray()
+    }
+
+    private const val COVER_CHUNK_BYTES = 64 * 1024
 }
 
 data class ParsedName(

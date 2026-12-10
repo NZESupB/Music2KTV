@@ -5,12 +5,15 @@ import android.util.Log
 import com.music2ktv.data.db.LyricsDao
 import com.music2ktv.data.db.LyricsEntity
 import com.music2ktv.data.db.SongEntity
+import com.music2ktv.data.playback.PlaybackCache
 import com.music2ktv.data.playback.PlaybackEngine
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.settings.SettingsState
 import com.music2ktv.data.source.SourceFs
 import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
+import com.music2ktv.engine.io.RandomAccessSource
+import com.music2ktv.engine.io.SongCacheKey
 import com.music2ktv.engine.lyrics.LrcParser
 import com.music2ktv.engine.lyrics.LyricCandidate
 import com.music2ktv.engine.lyrics.LyricDocument
@@ -64,6 +67,7 @@ class LyricsRepository internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val isBlobTooBig: (Throwable) -> Boolean = { it is SQLiteBlobTooBigException },
     private val warnLog: (String, String) -> Unit = { tag, msg -> Log.w(tag, msg) },
+    private val playbackCache: PlaybackCache? = null,
 ) {
     constructor(
         scope: CoroutineScope,
@@ -72,6 +76,7 @@ class LyricsRepository internal constructor(
         dao: LyricsDao,
         preferences: Preferences,
         online: OnlineLyrics = OnlineLyrics(),
+        playbackCache: PlaybackCache? = null,
     ) : this(
         scope = scope,
         songFlow = playback.state.map { it.song }.distinctUntilChanged(),
@@ -80,6 +85,7 @@ class LyricsRepository internal constructor(
         dao = dao,
         currentSettings = { preferences.state.value },
         online = online,
+        playbackCache = playbackCache,
     )
 
     private val _state = MutableStateFlow(LyricState())
@@ -375,20 +381,15 @@ class LyricsRepository internal constructor(
             var failure: String? = null
             try {
                 if (song.hasLyrics) {
-                    openTagFs(song).use { fs ->
-                        val tags =
-                            fs.openRandomAccess(song.path, song.size, SourceReadIntent.METADATA).use {
-                                TagReader.read(it, song.path.substringAfterLast('/'))
-                            }
-                        val parsed = tags.syncedLyrics ?: tags.lyricsText?.let(LrcParser::parse)
-                        if (parsed != null && parsed.lines.isNotEmpty()) {
-                            val document =
-                                LyricDocument(
-                                    LyricCandidate("embedded", song.id.toString(), song.title, song.artist, song.durationMs),
-                                    parsed,
-                                )
-                            if (parsed.synced) found += document else plainEmbedded = document
-                        }
+                    val tags = readEmbeddedTags(song)
+                    val parsed = tags.syncedLyrics ?: tags.lyricsText?.let(LrcParser::parse)
+                    if (parsed != null && parsed.lines.isNotEmpty()) {
+                        val document =
+                            LyricDocument(
+                                LyricCandidate("embedded", song.id.toString(), song.title, song.artist, song.durationMs),
+                                parsed,
+                            )
+                        if (parsed.synced) found += document else plainEmbedded = document
                     }
                 }
             } catch (e: IOException) {
@@ -519,6 +520,50 @@ class LyricsRepository internal constructor(
                 if (activeGeneration == generation && activeSongId == song.id && _state.value.loading) {
                     _state.value = _state.value.copy(loading = false)
                 }
+            }
+        }
+    }
+
+    private class CacheMissException : RuntimeException()
+
+    /**
+     * 读取内嵌标签：若播放磁盘缓存已有目标字节范围，优先直接读盘复用（0 额外网络请求）；
+     * 未命中时才按需打开远程源，减少切歌瞬间与首播流的带宽争抢，且不使用 runBlocking。
+     */
+    private suspend fun readEmbeddedTags(song: SongEntity): com.music2ktv.engine.tags.AudioTags {
+        val fileName = song.path.substringAfterLast('/')
+        val cache = playbackCache
+        if (cache != null && song.size > 0L) {
+            val cacheKey = SongCacheKey.keyFor(song.id, song.size, song.modifiedMs)
+            val cacheOnly =
+                object : RandomAccessSource {
+                    override val length: Long get() = song.size
+
+                    override fun read(
+                        position: Long,
+                        buffer: ByteArray,
+                        offset: Int,
+                        length: Int,
+                    ): Int {
+                        if (length == 0) return 0
+                        if (position >= song.size) return -1
+                        val want = minOf(length.toLong(), song.size - position).toInt()
+                        val bytes = cache.readCachedRange(cacheKey, position, want) ?: throw CacheMissException()
+                        bytes.copyInto(buffer, offset)
+                        return bytes.size
+                    }
+                }
+            val cachedTags =
+                try {
+                    cacheOnly.use { TagReader.read(it, fileName) }
+                } catch (_: CacheMissException) {
+                    null
+                }
+            if (cachedTags != null) return cachedTags
+        }
+        return openTagFs(song).use { fs ->
+            fs.openRandomAccess(song.path, song.size, SourceReadIntent.METADATA).use {
+                TagReader.read(it, fileName)
             }
         }
     }

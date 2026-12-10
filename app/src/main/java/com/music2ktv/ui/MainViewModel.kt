@@ -17,8 +17,11 @@ import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceInfo
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageVolumeInfo
+import com.music2ktv.data.update.UpdateState
 import com.music2ktv.engine.io.DiskCachePolicy
 import com.music2ktv.engine.ktv.LyricFont
+import com.music2ktv.engine.update.MirrorMode
+import com.music2ktv.engine.update.MirrorUrlRewriter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -82,6 +85,9 @@ class MainViewModel(
     val preferences = app.preferences
     val settings = preferences.state
     val artwork = app.artwork
+    val updates = app.updates
+    val updateState: StateFlow<UpdateState> = updates.state
+    val updateDialogRequested: StateFlow<Boolean> = updates.dialogRequested
     val lan = app.lan
     val microphone = app.microphone
     val storage = app.storage
@@ -105,6 +111,7 @@ class MainViewModel(
 
     private var handledLanErrorId = lan.state.value.errorId
     private var pendingAutoStartFeedback = false
+    private var lastManualUpToDateAt = 0L
 
     init {
         val initialLan = lan.state.value
@@ -132,7 +139,59 @@ class MainViewModel(
                 }
             }
         }
+        viewModelScope.launch {
+            updateState.collect { state ->
+                if (state is UpdateState.UpToDate && state.manual && state.checkedAtMs != lastManualUpToDateAt) {
+                    lastManualUpToDateAt = state.checkedAtMs
+                    toast("当前已是最新版本 v${updates.currentVersionName}")
+                }
+            }
+        }
     }
+
+    fun setAutoCheckUpdate(enabled: Boolean) {
+        preferences.autoCheckUpdate(enabled)
+        toast("已自动保存")
+    }
+
+    fun setUpdateMirrorMode(mode: MirrorMode) {
+        preferences.updateMirrorMode(mode)
+        toast("已自动保存")
+    }
+
+    /** 校验并保存自定义 HTTPS 镜像前缀；返回 null 表示保存成功，非空为校验错误提示。 */
+    fun saveCustomUpdateMirror(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            preferences.updateCustomMirror("")
+            toast("已清除自定义镜像")
+            return null
+        }
+        val normalized =
+            MirrorUrlRewriter.normalizeCustomMirrorPrefix(trimmed)
+                ?: return "请输入合法的 https:// 镜像前缀（不含查询参数或账号密码）"
+        preferences.updateCustomMirror(normalized)
+        toast("自定义镜像已保存")
+        return null
+    }
+
+    fun checkForUpdates(manual: Boolean) = updates.checkForUpdates(manual)
+
+    fun startUpdateDownload(forceDirect: Boolean = false) = updates.startDownload(forceDirect)
+
+    fun cancelUpdateDownload() = updates.cancelDownload()
+
+    fun ignoreUpdateRelease() = updates.ignoreCurrentRelease()
+
+    fun openUpdateDialog() = updates.openDialog()
+
+    fun dismissUpdateDialog() = updates.dismissDialog()
+
+    fun requestInstallPermission() = updates.requestInstallPermission()
+
+    fun installReadyApk() = updates.installReadyApk()
+
+    fun onUpdateResume() = updates.onActivityResumed()
 
     fun startPlayback() = player.start()
 

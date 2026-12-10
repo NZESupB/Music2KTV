@@ -109,6 +109,17 @@ internal class PlaybackDemand(
         return null
     }
 
+    /** 返回最早的未满足读者需求位置；无等待读者或已终止时返回 null（不触发补洞扫描）。 */
+    fun nextUnmetNeed(cached: ByteRangeIndex): Long? {
+        val pending = pendingNeeds() ?: return null
+        for (position in pending) {
+            if (contentBytes > 0L && position >= contentBytes) continue
+            if (isCommittedAt(position, cached)) continue
+            return position
+        }
+        return null
+    }
+
     /** 需要满足的登记位置（升序快照）；已终止时 null。没有登记时为空列表（owner 转去补洞）。 */
     private fun pendingNeeds(): List<Long>? =
         synchronized(lock) {

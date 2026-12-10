@@ -14,6 +14,7 @@ import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.SimpleCache
 import com.music2ktv.data.settings.Preferences
+import com.music2ktv.data.source.RangeSupportAware
 import com.music2ktv.engine.io.DiskCachePolicy
 import com.music2ktv.engine.io.SongCacheKey
 import kotlinx.coroutines.CancellationException
@@ -21,8 +22,9 @@ import kotlinx.coroutines.CompletableDeferred
 import java.io.File
 import java.io.IOException
 
-// 回填分片大小：有界片段及早 commit，使播放器在整首下载完前能读到首段。
-// 256KiB 在 100–300KiB/s 限速下首片 1–2.5s，同时比 64KiB 请求少 4 倍；不作为播放器的读块。
+// 回填分片大小：首段前 1MiB 采用 64KiB 即时 commit 压低首播与 Seek 延迟；之后与辅助流用 256KiB 减少小文件碎片。
+internal const val FAST_START_FRAGMENT_BYTES = 64L * 1024L
+internal const val FAST_START_WINDOW_BYTES = 1024L * 1024L
 internal const val PREFETCH_FRAGMENT_BYTES = 256L * 1024L
 
 /** [PlaybackCache.applyLimit] 的结果：只有 [Applied] 表示偏好已经真正提交。 */
@@ -94,6 +96,12 @@ open class PlaybackCache(
      */
     private val activeLock = Any()
 
+    /** 分片提交/活动曲切换通知锁，供封面/歌词缓存复用等待唤醒，绝不嵌套持其他锁。 */
+    private val commitSignal = Object()
+
+    /** 只在 [commitSignal] 内读写，用于跨锁外检查避免漏掉提交/切歌通知。 */
+    private var commitGeneration = 0L
+
     @Volatile
     private var activeKey: String? = null
 
@@ -141,7 +149,7 @@ open class PlaybackCache(
                 activeKey = null
                 activeContentBytes = 0L
                 activeToken = null
-                return
+                return@synchronized
             }
             val token = Any()
             val slot = reservedKeys[key]
@@ -158,13 +166,14 @@ open class PlaybackCache(
                     activeToken = null
                     pendingActive = ActiveBinding(key, contentBytes, token)
                 }
-                return
+                return@synchronized
             }
             pendingActive = null
             activeKey = key
             activeContentBytes = contentBytes
             activeToken = token
         }
+        notifyCommitSignal()
     }
 
     /**
@@ -332,6 +341,95 @@ open class PlaybackCache(
         startPosition: Long,
         contentBytes: Long,
     ): Boolean = contentBytes > startPosition && simpleCache().isCached(key, startPosition, contentBytes - startPosition)
+
+    /** 通知等待已提交片段的轻量只读调用方（如封面复用）。 */
+    internal fun notifyCommitSignal() {
+        synchronized(commitSignal) {
+            commitGeneration++
+            commitSignal.notifyAll()
+        }
+    }
+
+    /**
+     * 若 `[offset, offset + length)` 已全部提交在磁盘缓存中，直接读取并返回字节；
+     * 否则返回 null（绝不阻塞等待网络，也不触发下载）。
+     */
+    fun readCachedRange(
+        key: String,
+        offset: Long,
+        length: Int,
+    ): ByteArray? {
+        if (offset < 0L || length <= 0) return null
+        val cache = synchronized(lock) { instance } ?: return null
+        if (!cache.isCached(key, offset, length.toLong())) return null
+        if (!keyGates.enter(key, METADATA_KEY_ENTRY_TIMEOUT_MS)) return null
+        try {
+            if (!cache.isCached(key, offset, length.toLong())) return null
+            val out = ByteArray(length)
+            var done = 0
+            while (done < length) {
+                val pos = offset + done
+                val covering = spanCovering(key, pos) ?: return null
+                val file = covering.file ?: return null
+                val inSpan = pos - covering.position
+                val avail = minOf((covering.length - inSpan).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), length - done)
+                if (avail <= 0) return null
+                val read =
+                    try {
+                        java.io.RandomAccessFile(file, "r").use { raf ->
+                            raf.seek(inSpan)
+                            var localDone = 0
+                            while (localDone < avail) {
+                                val n = raf.read(out, done + localDone, avail - localDone)
+                                if (n <= 0) break
+                                localDone += n
+                            }
+                            localDone
+                        }
+                    } catch (_: IOException) {
+                        return null
+                    }
+                if (read <= 0) return null
+                done += read
+            }
+            return out
+        } finally {
+            keyGates.exit(key)
+        }
+    }
+
+    /**
+     * 仅在 [key] 正是当前活动缓存曲时，短时等待主回填提交 `[offset, offset + length)` 后直接读盘复用，
+     * 消除切歌瞬间封面与首播流对同一段前导字节的重复下载；非活动曲或超时立即返回 null 由调用方兜底。
+     */
+    fun awaitCachedRange(
+        key: String,
+        offset: Long,
+        length: Int,
+        timeoutMs: Long,
+    ): ByteArray? {
+        if (offset < 0L || length <= 0) return null
+        readCachedRange(key, offset, length)?.let { return it }
+        if (!isActiveKey(key) || timeoutMs <= 0L) return null
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (true) {
+            val observedGeneration = synchronized(commitSignal) { commitGeneration }
+            if (!isActiveKey(key)) return null
+            readCachedRange(key, offset, length)?.let { return it }
+            val leftMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (leftMs <= 0L) return null
+            synchronized(commitSignal) {
+                // 活动身份和缓存检查都在锁外；期间发生通知时直接重查，不能在这里反取 activeLock。
+                if (commitGeneration != observedGeneration) return@synchronized
+                try {
+                    commitSignal.wait(minOf(leftMs, METADATA_WAIT_POLL_MS))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            }
+        }
+    }
 
     /**
      * 该位置是否已有**已提交**（非 hole）缓存数据。播放器只用它判断能否读盘，
@@ -922,7 +1020,17 @@ open class PlaybackCache(
             var spanFailures = 0
             try {
                 while (true) {
-                    val covering = spanCovering(entryKey, position)
+                    val cachedSpan = span
+                    val covering =
+                        if (cachedSpan != null &&
+                            spanFile != null &&
+                            position >= cachedSpan.position &&
+                            position < cachedSpan.position + cachedSpan.length
+                        ) {
+                            cachedSpan
+                        } else {
+                            spanCovering(entryKey, position)
+                        }
                     if (covering == null) {
                         // 该位置未提交：登记真实字节需求并等待唯一 owner（有界）
                         if (registeredAt != position) {
@@ -939,20 +1047,24 @@ open class PlaybackCache(
                         }
                         continue
                     }
-                    val from = (position - covering.position).toInt()
+                    val targetInSpan = position - covering.position
                     // 按"位置 + 长度"而不是对象身份判断是否需要重开：刷新访问时间会替换跨度对象，
                     // 甚至重命名文件（同一段已提交内容的 file 名变化），已打开的句柄仍然有效。
                     if (spanFile == null || span?.position != covering.position || span?.length != covering.length) {
                         spanFile?.let { runCatching { it.close() } }
                         span = covering
                         spanFile = java.io.RandomAccessFile(covering.file, "r")
-                        spanOffset = from.toLong()
+                        spanOffset = -1L
                     }
                     touchAccess(entryKey, covering)
+                    val maxInSpan = (covering.length - targetInSpan).coerceAtMost(want.toLong()).toInt()
                     val n =
                         try {
-                            spanFile!!.seek((position - covering.position))
-                            spanFile!!.read(buffer, offset, want)
+                            if (spanOffset != targetInSpan) {
+                                spanFile!!.seek(targetInSpan)
+                                spanOffset = targetInSpan
+                            }
+                            spanFile!!.read(buffer, offset, maxInSpan)
                         } catch (e: java.io.IOException) {
                             // 跨度文件被并发清理：回到“未命中”重新判断，而不是自建网络。
                             // 但只允许有限次重试：同一位置持续读失败（损坏/被反复删除的跨度）必须
@@ -973,7 +1085,7 @@ open class PlaybackCache(
                         continue
                     }
                     position += n
-                    if (spanOffset >= 0) spanOffset += n
+                    spanOffset += n
                     return n
                 }
             } finally {
@@ -1033,11 +1145,34 @@ open class PlaybackCache(
      *
      * 启用 256KiB 有界分片以便尽早 commit，让首播能在几百 KB 后就出声。
      */
-    fun writeDataSourceFactory(upstream: DataSource.Factory): DataSource.Factory =
-        DataSource.Factory { CacheWriteOnlyDataSource(upstream.createDataSource(), simpleCache(), PREFETCH_FRAGMENT_BYTES) }
+    fun writeDataSourceFactory(
+        upstream: DataSource.Factory,
+        fastStartLimitBytes: Long = FAST_START_WINDOW_BYTES,
+        onFragmentCommitted: (() -> Unit)? = null,
+    ): DataSource.Factory =
+        DataSource.Factory {
+            CacheWriteOnlyDataSource(
+                upstream = upstream.createDataSource(),
+                cache = simpleCache(),
+                normalFragmentBytes = PREFETCH_FRAGMENT_BYTES,
+                fastStartFragmentBytes = FAST_START_FRAGMENT_BYTES,
+                fastStartLimitBytes = fastStartLimitBytes,
+                onFragmentCommitted = {
+                    notifyCommitSignal()
+                    onFragmentCommitted?.invoke()
+                },
+            )
+        }
 
     /** 回填数据源：调用方（IO owner）负责 open/read/close 与提交。 */
-    open fun createPrefetchDataSource(upstream: DataSource.Factory): DataSource = writeDataSourceFactory(upstream).createDataSource()
+    open fun createPrefetchDataSource(upstream: DataSource.Factory): DataSource =
+        createPrefetchDataSource(upstream, fastStartLimitBytes = FAST_START_WINDOW_BYTES, onFragmentCommitted = null)
+
+    internal open fun createPrefetchDataSource(
+        upstream: DataSource.Factory,
+        fastStartLimitBytes: Long,
+        onFragmentCommitted: (() -> Unit)?,
+    ): DataSource = writeDataSourceFactory(upstream, fastStartLimitBytes, onFragmentCommitted).createDataSource()
 
     fun simpleCache(): SimpleCache =
         synchronized(lock) {
@@ -1126,6 +1261,12 @@ open class PlaybackCache(
         /** 读者等待 owner 提交的最长时间；超时抛可读错误（不自建网络、不无限等）。 */
         const val READER_WAIT_TIMEOUT_MS = 20_000L
 
+        /** 封面/歌词复用缓存读取的准入超时。 */
+        const val METADATA_KEY_ENTRY_TIMEOUT_MS = 500L
+
+        /** 封面复用等待主回填提交的轮询步长。 */
+        const val METADATA_WAIT_POLL_MS = 100L
+
         fun cacheKeyOf(dataSpec: DataSpec): String =
             dataSpec.key ?: SongCacheKey.describe(dataSpec.uri.toString())?.key ?: dataSpec.uri.toString()
 
@@ -1143,31 +1284,38 @@ internal interface UncommittedCacheTracker {
 }
 
 /**
- * 只写回填数据源：字节原样来自上游网络，同时按 [fragmentBytes] 分片写入 [cache]。
+ * 只写回填数据源：字节原样来自上游网络，同时按动态分片立即提交写入 [cache]。
  *
- * 与 `TeeDataSource` 的唯一区别是：交给 [CacheDataSink] 的是**原始 DataSpec**（含 cache key），
- * 而不是 `subrange` 副本——后者实测会丢掉 key，`SimpleCache.startFile` 会抛 NullPointerException。
+ * - 前 [fastStartLimitBytes] 内使用 [fastStartFragmentBytes]（64KiB），写满即刻 `sink.close()` 提交，
+ *   消除 Media3 `CacheDataSink` 需等到下一块进入 `write()` 开头才提交上一片的额外延迟；
+ * - 超过 [fastStartLimitBytes] 后切换为 [normalFragmentBytes]（256KiB），减少磁盘小文件数量；
+ * - 仅在真实提交分片或关闭提交尾片时回调 [onFragmentCommitted]，消除未提交前的无效空唤醒。
  */
 private class CacheWriteOnlyDataSource(
     private val upstream: DataSource,
     private val cache: Cache,
-    private val fragmentBytes: Long,
+    private val normalFragmentBytes: Long,
+    private val fastStartFragmentBytes: Long,
+    private val fastStartLimitBytes: Long,
+    private val onFragmentCommitted: (() -> Unit)? = null,
 ) : DataSource,
-    UncommittedCacheTracker {
+    UncommittedCacheTracker,
+    RangeSupportAware {
+    private var baseSpec: DataSpec? = null
     private var sink: CacheDataSink? = null
+    private var currentFragmentLimit = normalFragmentBytes
+    private var fragmentWritten = 0L
+    private var currentPosition = 0L
     private var bytesRemaining = 0L
-    private var bytesWritten = 0L
+    private var totalWritten = 0L
     private var uri: Uri? = null
     private var opened = false
 
     override val uncommittedBytes: Long
-        get() {
-            if (!opened || fragmentBytes <= 0L || bytesWritten <= 0L) return 0L
-            // Media3 CacheDataSink 在下一次 write() 开头或 close() 时才提交写满的 fragmentBytes，
-            // 因此整除分片边界时仍有完整一个分片尚未进入 SimpleCache.getCacheSpace()。
-            val rem = bytesWritten % fragmentBytes
-            return if (rem == 0L) fragmentBytes else rem
-        }
+        get() = if (opened && sink != null) fragmentWritten else 0L
+
+    override val supportsRange: Boolean?
+        get() = (upstream as? RangeSupportAware)?.supportsRange
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -1175,14 +1323,12 @@ private class CacheWriteOnlyDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         uri = dataSpec.uri
-        bytesWritten = 0L
+        baseSpec = dataSpec
+        currentPosition = dataSpec.position
+        totalWritten = 0L
+        fragmentWritten = 0L
+        sink = null
         bytesRemaining = upstream.open(dataSpec)
-        val created = CacheDataSink(cache, fragmentBytes)
-        // 分片写入必须显式允许，否则 CacheDataSink 直接拒绝。
-        created.open(
-            dataSpec.buildUpon().setFlags(dataSpec.flags or DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION).build(),
-        )
-        sink = created
         opened = true
         return bytesRemaining
     }
@@ -1215,19 +1361,78 @@ private class CacheWriteOnlyDataSource(
             ) {
                 bytesRemaining -= read
             }
-            // 写入失败（含最终 commit）必须向上抛：缓存没落地就等于没下载。
-            sink?.write(buffer, offset, read)
-            bytesWritten += read
+            writeToFragments(buffer, offset, read)
         }
         return read
+    }
+
+    private fun writeToFragments(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ) {
+        val spec = baseSpec ?: throw IOException("回填数据源未打开")
+        var pos = 0
+        while (pos < length) {
+            if (sink == null) {
+                val fragLimit =
+                    if (totalWritten < fastStartLimitBytes) fastStartFragmentBytes else normalFragmentBytes
+                val specLen =
+                    if (bytesRemaining ==
+                        androidx.media3.common.C.LENGTH_UNSET
+                            .toLong()
+                    ) {
+                        fragLimit
+                    } else {
+                        minOf(fragLimit, bytesRemaining + (length - pos).toLong())
+                    }
+                val created = CacheDataSink(cache, fragLimit)
+                created.open(
+                    spec
+                        .buildUpon()
+                        .setPosition(currentPosition)
+                        .setLength(specLen)
+                        .setFlags(spec.flags or DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
+                        .build(),
+                )
+                sink = created
+                currentFragmentLimit = fragLimit
+                fragmentWritten = 0L
+            }
+            val spaceInFrag = (currentFragmentLimit - fragmentWritten).coerceAtLeast(1L)
+            val chunk = minOf((length - pos).toLong(), spaceInFrag).toInt()
+            // 写入失败（含最终 commit）必须向上抛：缓存没落地就等于没下载。
+            sink!!.write(buffer, offset + pos, chunk)
+            pos += chunk
+            fragmentWritten += chunk
+            currentPosition += chunk
+            totalWritten += chunk
+            if (fragmentWritten >= currentFragmentLimit) {
+                val toCommit = sink
+                sink = null
+                fragmentWritten = 0L
+                toCommit?.close()
+                onFragmentCommitted?.invoke()
+            }
+        }
     }
 
     override fun getUri(): Uri? = uri
 
     override fun close() {
         var failure: Throwable? = null
+        var committedTail = false
         try {
-            if (opened) sink?.close()
+            if (opened) {
+                val pending = sink
+                sink = null
+                if (pending != null) {
+                    val hadBytes = fragmentWritten > 0L
+                    fragmentWritten = 0L
+                    pending.close()
+                    committedTail = hadBytes
+                }
+            }
         } catch (t: Throwable) {
             failure = t
         }
@@ -1236,10 +1441,12 @@ private class CacheWriteOnlyDataSource(
         } catch (t: Throwable) {
             if (failure == null) failure = t
         }
-        sink = null
+        baseSpec = null
         opened = false
-        bytesWritten = 0L
+        totalWritten = 0L
+        fragmentWritten = 0L
         uri = null
+        if (committedTail) onFragmentCommitted?.invoke()
         failure?.let { throw it }
     }
 }

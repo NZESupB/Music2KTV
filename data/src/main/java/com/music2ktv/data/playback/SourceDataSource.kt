@@ -8,10 +8,11 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.library.Library
+import com.music2ktv.data.source.RangeSupportAware
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceFs
-import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
+import com.music2ktv.engine.io.ByteRange
 import com.music2ktv.engine.io.CachedSource
 import com.music2ktv.engine.io.RandomAccessSource
 import com.music2ktv.engine.io.RemoteReadObserver
@@ -36,7 +37,8 @@ class SourceDataSource internal constructor(
     private val openObservedFs: ObservedFsOpener,
     private val sessionOpener: ((Long?) -> RemoteReadSession?)? = null,
     private val cancellation: SourceCancellation? = null,
-) : BaseDataSource(true) {
+) : BaseDataSource(true),
+    RangeSupportAware {
     internal constructor(
         loadSong: suspend (Long) -> SongEntity?,
         loadConfig: suspend (Long) -> SourceConfig,
@@ -96,7 +98,7 @@ class SourceDataSource internal constructor(
     )
 
     private var fs: SourceFs? = null
-    private var source: CachedSource? = null
+    private var cachedSource: CachedSource? = null
     private var randomSource: RandomAccessSource? = null
     private var readSession: RemoteReadSession? = null
     private val activeCallEpoch = ThreadLocal<Long>()
@@ -105,6 +107,9 @@ class SourceDataSource internal constructor(
     private var remaining = 0L
     private var opened = false
 
+    override val supportsRange: Boolean?
+        get() = (randomSource as? RangeSupportAware)?.supportsRange
+
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         val result =
@@ -112,6 +117,7 @@ class SourceDataSource internal constructor(
                 uriString = dataSpec.uri.toString(),
                 startPosition = dataSpec.position,
                 requestedLength = dataSpec.length,
+                segment = dataSpec.customData as? ByteRange,
             )
         uri = dataSpec.uri
         opened = true
@@ -123,6 +129,7 @@ class SourceDataSource internal constructor(
         uriString: String,
         startPosition: Long = 0L,
         requestedLength: Long = C.LENGTH_UNSET.toLong(),
+        segment: ByteRange? = null,
     ): Long {
         closeInternal()
         try {
@@ -132,6 +139,17 @@ class SourceDataSource internal constructor(
             if (!SongCacheKey.matches(uriString, song.size, song.modifiedMs)) {
                 throw IOException("歌曲文件已更新，请重新点播该歌曲")
             }
+            if (startPosition !in 0..song.size) throw IOException("播放位置超过文件长度")
+            position = startPosition
+            remaining =
+                if (requestedLength == C.LENGTH_UNSET.toLong()) {
+                    song.size - position
+                } else {
+                    require(requestedLength >= 0L)
+                    minOf(requestedLength, song.size - position)
+                }
+            val endExclusive = position + remaining
+            require(segment == null || (segment.start == position && segment.endExclusive <= endExclusive))
             val config = runBlocking(Dispatchers.IO) { loadConfig(song.sourceId) }
             val session = if (config is SourceConfig.Local) null else sessionOpener?.invoke(loadToken)
             readSession = session
@@ -159,19 +177,13 @@ class SourceDataSource internal constructor(
                 }
             val fileSystem = openObservedFs.open(config, observer)
             fs = fileSystem
-            val opened = fileSystem.openRandomAccess(song.path, song.size, SourceReadIntent.PLAYBACK)
+            val opened = fileSystem.openPlayback(song.path, song.size, segment?.endExclusive ?: endExclusive)
             randomSource = opened
             // 预取任务可从其他线程通过该句柄安全中断底层网络；Media3 数据源仍归本线程关闭
             cancellation?.register(opened)
-            source = CachedSource(opened)
-            if (startPosition < 0 || startPosition > song.size) throw IOException("播放位置超过文件长度")
-            position = startPosition
-            remaining =
-                if (requestedLength == C.LENGTH_UNSET.toLong()) {
-                    song.size - position
-                } else {
-                    minOf(requestedLength, song.size - position)
-                }
+            // WebDAV 与本地源顺序直读，消除 CachedSource 的 64KiB 非对齐 Seek 浪费与三次堆拷贝；
+            // SMB 每次 read 都会开关句柄，仅对其保留块缓存以防直读小块风暴。
+            cachedSource = if (config is SourceConfig.Smb) CachedSource(opened) else null
             return remaining
         } catch (e: Exception) {
             closeInternal()
@@ -187,7 +199,9 @@ class SourceDataSource internal constructor(
     ): Int {
         if (length == 0) return 0
         if (remaining <= 0) return C.RESULT_END_OF_INPUT
-        val currentSource = source ?: throw IOException("播放源未打开")
+        val direct = randomSource ?: throw IOException("播放源未打开")
+        val blockCache = cachedSource
+        val toRead = minOf(length.toLong(), remaining).toInt()
         val session = readSession
         val epoch = session?.beginReadCall()
         if (epoch != null && epoch != PlaybackBufferingMonitor.INVALID_EPOCH) {
@@ -195,18 +209,27 @@ class SourceDataSource internal constructor(
         } else {
             activeCallEpoch.remove()
         }
-        val data =
+        val n =
             try {
-                currentSource.readUpTo(position, minOf(length.toLong(), remaining).toInt())
+                if (blockCache != null) {
+                    val data = blockCache.readUpTo(position, toRead)
+                    if (data.isEmpty()) {
+                        -1
+                    } else {
+                        data.copyInto(buffer, offset)
+                        data.size
+                    }
+                } else {
+                    direct.read(position, buffer, offset, toRead)
+                }
             } finally {
                 activeCallEpoch.remove()
             }
-        if (data.isEmpty()) return C.RESULT_END_OF_INPUT
-        data.copyInto(buffer, offset)
-        position += data.size
-        remaining -= data.size
-        if (opened) bytesTransferred(data.size)
-        return data.size
+        if (n <= 0) return C.RESULT_END_OF_INPUT
+        position += n
+        remaining -= n
+        if (opened) bytesTransferred(n)
+        return n
     }
 
     override fun getUri(): Uri? = uri
@@ -230,9 +253,14 @@ class SourceDataSource internal constructor(
         } finally {
             readSession = null
             try {
-                source?.close()
+                val blockCache = cachedSource
+                if (blockCache != null) {
+                    blockCache.close()
+                } else {
+                    randomSource?.close()
+                }
             } finally {
-                source = null
+                cachedSource = null
                 val opened = randomSource
                 randomSource = null
                 if (opened != null) cancellation?.unregister(opened)

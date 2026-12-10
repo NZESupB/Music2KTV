@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.music2ktv.engine.io.DiskCachePolicy
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
+import com.music2ktv.engine.update.MirrorMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -20,6 +21,16 @@ data class SettingsState(
     val showTranslation: Boolean = true,
     /** 播放磁盘缓存总大小上限（字节），默认 500MB。 */
     val playbackCacheMaxBytes: Long = DiskCachePolicy.DEFAULT_MAX_BYTES,
+    /** 启动时自动静默检查更新（12h 节流，演唱页不打扰）。 */
+    val autoCheckUpdate: Boolean = true,
+    /** 更新加速线路模式：自动加速 / 仅直连 / 自定义 HTTPS 镜像。 */
+    val updateMirrorMode: MirrorMode = MirrorMode.AUTO,
+    /** 用户自定义的 HTTPS 镜像前缀（如 `https://mirror.example.com/`）。 */
+    val updateCustomMirror: String = "",
+    /** 用户点击「忽略此版本」记录的 Release tagName。 */
+    val ignoredUpdateTag: String = "",
+    /** 最近一次成功完成更新检查的时间戳（毫秒）。 */
+    val lastUpdateCheckAtMs: Long = 0L,
 )
 
 /** 轻量设置；歌词偏移属于领域数据，另存 Room。返听开关不持久化。 */
@@ -41,6 +52,16 @@ class Preferences(
     fun showTranslation(enabled: Boolean) = update { putBoolean(KEY_SHOW_TRANSLATION, enabled) }
 
     fun playbackCacheMaxBytes(bytes: Long) = update { putLong(KEY_PLAYBACK_CACHE_MAX_BYTES, DiskCachePolicy.normalizeMaxBytes(bytes)) }
+
+    fun autoCheckUpdate(enabled: Boolean) = update { putBoolean(KEY_AUTO_CHECK_UPDATE, enabled) }
+
+    fun updateMirrorMode(mode: MirrorMode) = update { putString(KEY_UPDATE_MIRROR_MODE, mode.name) }
+
+    fun updateCustomMirror(prefix: String) = update { putString(KEY_UPDATE_CUSTOM_MIRROR, prefix.trim()) }
+
+    fun ignoredUpdateTag(tag: String) = update { putString(KEY_IGNORED_UPDATE_TAG, tag.trim()) }
+
+    fun lastUpdateCheckAt(timestampMs: Long) = update { putLong(KEY_LAST_UPDATE_CHECK_AT, timestampMs.coerceAtLeast(0L)) }
 
     fun providerEnabled(
         id: String,
@@ -67,6 +88,11 @@ class Preferences(
         internal const val KEY_LYRIC_FONT = "lyric_font"
         internal const val KEY_SHOW_TRANSLATION = "show_translation"
         internal const val KEY_PLAYBACK_CACHE_MAX_BYTES = "playback_cache_max_bytes"
+        internal const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
+        internal const val KEY_UPDATE_MIRROR_MODE = "update_mirror_mode"
+        internal const val KEY_UPDATE_CUSTOM_MIRROR = "update_custom_mirror"
+        internal const val KEY_IGNORED_UPDATE_TAG = "ignored_update_tag"
+        internal const val KEY_LAST_UPDATE_CHECK_AT = "last_update_check_at"
 
         internal fun reorderProviderFirst(
             order: List<String>,
@@ -88,6 +114,11 @@ class Preferences(
             lyricFontRaw: String?,
             showTranslation: Boolean,
             playbackCacheMaxBytes: Long = DiskCachePolicy.DEFAULT_MAX_BYTES,
+            autoCheckUpdate: Boolean = true,
+            updateMirrorModeRaw: String? = MirrorMode.AUTO.name,
+            updateCustomMirror: String? = "",
+            ignoredUpdateTag: String? = "",
+            lastUpdateCheckAtMs: Long = 0L,
         ): SettingsState {
             val order =
                 orderRaw
@@ -104,6 +135,11 @@ class Preferences(
                 lyricFont = parseLyricFont(lyricFontRaw),
                 showTranslation = showTranslation,
                 playbackCacheMaxBytes = DiskCachePolicy.normalizeMaxBytes(playbackCacheMaxBytes),
+                autoCheckUpdate = autoCheckUpdate,
+                updateMirrorMode = MirrorMode.parse(updateMirrorModeRaw),
+                updateCustomMirror = updateCustomMirror.orEmpty().trim(),
+                ignoredUpdateTag = ignoredUpdateTag.orEmpty().trim(),
+                lastUpdateCheckAtMs = lastUpdateCheckAtMs.coerceAtLeast(0L),
             )
         }
     }
@@ -123,5 +159,10 @@ class Preferences(
             lyricFontRaw = prefs.getString(KEY_LYRIC_FONT, LyricFont.SANS.name),
             showTranslation = prefs.getBoolean(KEY_SHOW_TRANSLATION, true),
             playbackCacheMaxBytes = prefs.getLong(KEY_PLAYBACK_CACHE_MAX_BYTES, DiskCachePolicy.DEFAULT_MAX_BYTES),
+            autoCheckUpdate = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true),
+            updateMirrorModeRaw = prefs.getString(KEY_UPDATE_MIRROR_MODE, MirrorMode.AUTO.name),
+            updateCustomMirror = prefs.getString(KEY_UPDATE_CUSTOM_MIRROR, ""),
+            ignoredUpdateTag = prefs.getString(KEY_IGNORED_UPDATE_TAG, ""),
+            lastUpdateCheckAtMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L),
         )
 }
