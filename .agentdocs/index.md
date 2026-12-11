@@ -5,6 +5,7 @@
 `ui-design.md` - 视觉规范、焦点与遥控器交互、手机触屏（`LocalIsTouch`）约定、各页面布局与设计稿位置，修改界面时必读
 
 ## 当前任务文档
+`workflow/261211-vocal-cut-critique.md` - 消人声现状与调研评判标准：现有 `VocalCutDsp` 的算法原理/链路位置、相位梳状抵消实测（人声相对伴奏仅降约 4 dB）、"基本无感觉"的六条根因、后续 DSP/AI 两条路线的 KPI 门槛与打分口径、样例音频获取方式；改消人声相关代码必读
 `workflow/261208-buffer-update-review-fixes.md` - R1–R5、U1–U3 修复；真实播放器与 APK 安装证据、手机长说明验收交接
 `workflow/261204-playback-cache-source-edit.md` - WebDAV 吞吐、可编辑数据源、主页常驻播放器、正常播放/暂停回填与 500MB 磁盘缓存管理；第八轮 F1–F9 维护所有权修复（职责归属表、锁顺序、逐项实现与门禁证据）
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
@@ -16,6 +17,7 @@
 `workflow/done/261203-phone-landscape-singing.md` - 原生手机横屏演唱体验（v0.3.0 / versionCode=4，待合入发布）：手机沉浸式全屏、WebDAV/SMB 实际播放字节单调时钟缓冲测速与展示、固定 40/60 封面歌词氛围布局、全端移除用户模板功能并非破坏迁移 Room v2→v3，含手机 API35 升级/限速/全屏与 TV API34 D-pad 实测记录
 
 ## 全局重要记忆
+- 消人声当前实现是 `engine.dsp.VocalCutDsp`（`L/R -= BP150–6000Hz((L+R)/2)`），不是有效的消声手段：抵消深度取决于带通级联的**相位响应**（完全居中单频实测 200 Hz +0.1 dB、400 Hz −6.8 dB、1 kHz −38 dB、6 kHz 以上 +2 dB），且 `channels<2` 直接透传。合成混音实测人声相对伴奏仅下降约 4 dB，同时居中军鼓 −11.9 dB、宽立体声键盘 −10 dB。评估任何消人声改动必须用同一分轨/分带度量口径（见 `workflow/261211-vocal-cut-critique.md`），不要只凭"打开开关听起来有变化"判定有效。
 - WebDAV 播放吞吐：`WebDavFs.RangeSource` 顺序读取必须复用同一响应，只有 seek 才重开；标签/封面/内嵌歌词读取用 `openRandomAccess(...).use { }` 读完即关。不要再退回「每次读取新发一次 Range」，也不要靠加大 `CachedSource` 块掩盖根因。
 - 播放磁盘缓存统一走 `PlaybackCache`（Media3 `SimpleCache` + `CacheDataSource`），上限与 LRU 规则只在 `engine.io.DiskCachePolicy`：默认 500MB、单曲大于上限不缓存、当前播放曲目不参与自动淘汰、手动清理保留当前曲目。缓存 key 由 `engine.io.SongCacheKey` 从 `ktv://song/{id}?load=&v=<size>x<modifiedMs>` 派生，忽略加载令牌。
 - 缓存写入所有权（当前实现，勿沿用旧描述）：播放器侧用**只读** `PlaybackCache.CacheReadDataSource`——命中已提交跨度就读盘并刷新 LRU 访问时间，缺数据时向 `PlaybackDemand` 登记**实际字节位置**并等待唯一 owner，结构上没有网络工厂，不再使用 `CacheDataSource`/`FLAG_BLOCK_ON_CACHE`、也不在 `prepare()` 前等 writer 就绪。`SongPrefetcher` 是唯一 writer，按"读者需求（已按已提交索引过滤）→ 补洞"选目标，一次响应只读一个连续空洞，`FLAG_ALLOW_CACHE_FRAGMENTATION` + **256KiB** 分片及时 commit。`lockWriteRange` 只在拿到 hole 时返回，取得 cached span 时**绝不** `releaseHoleSpan`。取消只经 `SourceCancellation` 中断底层网络（OkHttp `Call.cancel` / [已脱敏]B socket abort），禁止跨线程 `close` Media3 数据源。
