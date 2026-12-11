@@ -7,6 +7,7 @@
 ## 当前任务文档
 `workflow/261211-vocal-cut-critique.md` - 消人声现状与调研评判标准：现有 `VocalCutDsp` 的算法原理/链路位置、相位梳状抵消实测（人声相对伴奏仅降约 4 dB）、"基本无感觉"的六条根因、后续 DSP/AI 两条路线的 KPI 门槛与打分口径、样例音频获取方式；改消人声相关代码必读
 `workflow/261211-vocal-cut-research-ml.md` - AI 人声分离路线调研：Spleeter/UVR/Demucs/Open-Unmix 代码与权重许可结论、sherpa-onnx（Android AAR 无 Kotlin 源分离封装）、MUSDB18 50 段掩膜分解实测（Spleeter/UVR9482 人声 −9.2 dB、伴奏 −0.2 dB）、RTF 与"提前分离写分轨缓存"集成改动面；评估或集成 AI 消人声时必读
+`workflow/261211-vocal-cut-compare.md` - 消人声方案对比与推荐：DSP（STFT 软掩码、两级 HPSS）与 AI（Spleeter/UVR）在 MUSDB18 50 段同口径对比、加权打分、推荐 Spleeter 提前分离写分轨缓存、待用户拍板项、分阶段实施计划（第 0 阶段盒子 RTF 门禁）与验收标准；集成 AI 消人声时必读
 `workflow/261208-buffer-update-review-fixes.md` - R1–R5、U1–U3 修复；真实播放器与 APK 安装证据、手机长说明验收交接
 `workflow/261204-playback-cache-source-edit.md` - WebDAV 吞吐、可编辑数据源、主页常驻播放器、正常播放/暂停回填与 500MB 磁盘缓存管理；第八轮 F1–F9 维护所有权修复（职责归属表、锁顺序、逐项实现与门禁证据）
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
