@@ -19,6 +19,9 @@ data class SettingsState(
     val lyricFontSizeSp: Int = LyricLayoutMetrics.DEFAULT_FONT_SIZE_SP,
     val lyricFont: LyricFont = LyricFont.SANS,
     val showTranslation: Boolean = true,
+    val vocalCut: Boolean = false,
+    /** AI 分离伴奏的混合强度：轻度 75%、标准 100%。 */
+    val vocalCutStrength: Float = 1f,
     /** 播放磁盘缓存总大小上限（字节），默认 500MB。 */
     val playbackCacheMaxBytes: Long = DiskCachePolicy.DEFAULT_MAX_BYTES,
     /** 启动时自动静默检查更新（12h 节流，演唱页不打扰）。 */
@@ -50,6 +53,13 @@ class Preferences(
     fun lyricFont(font: LyricFont) = update { putString(KEY_LYRIC_FONT, font.name) }
 
     fun showTranslation(enabled: Boolean) = update { putBoolean(KEY_SHOW_TRANSLATION, enabled) }
+
+    fun vocalCut(enabled: Boolean) = update { putBoolean(KEY_VOCAL_CUT, enabled) }
+
+    fun vocalCutStrength(strength: Float) {
+        require(strength == 0.75f || strength == 1f) { "消人声强度仅支持 0.75 或 1" }
+        update { putFloat(KEY_VOCAL_CUT_STRENGTH, strength) }
+    }
 
     fun playbackCacheMaxBytes(bytes: Long) = update { putLong(KEY_PLAYBACK_CACHE_MAX_BYTES, DiskCachePolicy.normalizeMaxBytes(bytes)) }
 
@@ -87,6 +97,8 @@ class Preferences(
         internal const val KEY_LYRIC_FONT_SIZE = "lyric_font_size"
         internal const val KEY_LYRIC_FONT = "lyric_font"
         internal const val KEY_SHOW_TRANSLATION = "show_translation"
+        internal const val KEY_VOCAL_CUT = "vocal_cut"
+        internal const val KEY_VOCAL_CUT_STRENGTH = "vocal_cut_strength"
         internal const val KEY_PLAYBACK_CACHE_MAX_BYTES = "playback_cache_max_bytes"
         internal const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         internal const val KEY_UPDATE_MIRROR_MODE = "update_mirror_mode"
@@ -119,6 +131,8 @@ class Preferences(
             updateCustomMirror: String? = "",
             ignoredUpdateTag: String? = "",
             lastUpdateCheckAtMs: Long = 0L,
+            vocalCut: Boolean = false,
+            vocalCutStrength: Float = 1f,
         ): SettingsState {
             val order =
                 orderRaw
@@ -134,6 +148,8 @@ class Preferences(
                 lyricFontSizeSp = LyricLayoutMetrics.clampFontSizeSp(lyricFontSizeSp),
                 lyricFont = parseLyricFont(lyricFontRaw),
                 showTranslation = showTranslation,
+                vocalCut = vocalCut,
+                vocalCutStrength = if (vocalCutStrength == 0.75f) 0.75f else 1f,
                 playbackCacheMaxBytes = DiskCachePolicy.normalizeMaxBytes(playbackCacheMaxBytes),
                 autoCheckUpdate = autoCheckUpdate,
                 updateMirrorMode = MirrorMode.parse(updateMirrorModeRaw),
@@ -164,5 +180,7 @@ class Preferences(
             updateCustomMirror = prefs.getString(KEY_UPDATE_CUSTOM_MIRROR, ""),
             ignoredUpdateTag = prefs.getString(KEY_IGNORED_UPDATE_TAG, ""),
             lastUpdateCheckAtMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L),
+            vocalCut = prefs.getBoolean(KEY_VOCAL_CUT, false),
+            vocalCutStrength = prefs.getFloat(KEY_VOCAL_CUT_STRENGTH, 1f),
         )
 }

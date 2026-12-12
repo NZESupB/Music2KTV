@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -104,6 +105,8 @@ class RepositoryLanActions(
                     put("positionMs", state.positionMs)
                     put("durationMs", state.durationMs)
                     put("vocalCut", state.vocalCut)
+                    put("vocalStatus", state.vocalStatus)
+                    put("vocalStrength", state.vocalStrength)
                     put("error", state.error)
                     put("lyricOffsetMs", lyrics.state.value.offsetMs)
                 }
@@ -126,6 +129,13 @@ class RepositoryLanActions(
                         "restart" -> playback.restart()
                         "seek" -> playback.seekBy(body.long("deltaMs").coerceIn(-30_000, 30_000))
                         "vocal" -> playback.setVocalCut(body["enabled"]?.jsonPrimitive?.booleanOrNull ?: !playback.state.value.vocalCut)
+                        "vocal_strength" -> {
+                            val strength =
+                                (body["strength"] as? JsonPrimitive)?.floatOrNull
+                                    ?: throw IllegalArgumentException("缺少消人声强度")
+                            require(strength == 0.75f || strength == 1f) { "消人声强度仅支持 0.75 或 1" }
+                            playback.setVocalCutStrength(strength)
+                        }
                         "lyrics-next" -> lyrics.nextCandidate()
                         "lyrics-refresh" -> lyrics.refresh()
                         "offset" -> lyrics.offsetBy(body.long("deltaMs").coerceIn(-1_000, 1_000))

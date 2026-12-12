@@ -27,6 +27,7 @@ internal class PlaybackDemand(
 
     /** 等待中的位置 → 等待者数量。 */
     private val needs = java.util.TreeMap<Long, Int>()
+    private val backgroundNeeds = java.util.TreeMap<Long, Int>()
 
     @Volatile
     private var failure: String? = null
@@ -42,18 +43,25 @@ internal class PlaybackDemand(
     fun isFinished(): Boolean = finished || failure != null || cancelled
 
     /** 消费者登记需求（同一位置多读者共享一次登记）；已终止的协调器不再接受登记。 */
-    fun request(position: Long) {
+    fun request(
+        position: Long,
+        background: Boolean = false,
+    ) {
         synchronized(lock) {
             if (cancelled || finished || failure != null) return
-            needs.merge(position, 1) { a, b -> a + b }
+            (if (background) backgroundNeeds else needs).merge(position, 1) { a, b -> a + b }
         }
     }
 
     /** 消费者已读到该位置的数据，撤销登记。 */
-    fun complete(position: Long) {
+    fun complete(
+        position: Long,
+        background: Boolean = false,
+    ) {
         synchronized(lock) {
-            val count = needs[position] ?: return
-            if (count <= 1) needs.remove(position) else needs[position] = count - 1
+            val target = if (background) backgroundNeeds else needs
+            val count = target[position] ?: return
+            if (count <= 1) target.remove(position) else target[position] = count - 1
         }
     }
 
@@ -102,7 +110,7 @@ internal class PlaybackDemand(
         for (position in pendingNeeds() ?: return null) {
             // 已提交但读者尚未撤销的需求不需要让出，也不影响后面的判断
             if (isCommittedAt(position, cached)) continue
-            // 需求升序：第一个未被满足的位置落在窗口内，说明顺序写入马上覆盖它，无需让出
+            // 需求分组有序：前台需求总在后台之前；同一组内升序，窗口内的第一个需求即说明顺序写入会覆盖它
             if (position in target..(writtenEnd + YIELD_LOOKAHEAD_BYTES)) return null
             return position
         }
@@ -120,10 +128,10 @@ internal class PlaybackDemand(
         return null
     }
 
-    /** 需要满足的登记位置（升序快照）；已终止时 null。没有登记时为空列表（owner 转去补洞）。 */
+    /** 需要满足的登记位置（前台组在前、组内升序）；已终止时 null。没有登记时为空列表（owner 转去补洞）。 */
     private fun pendingNeeds(): List<Long>? =
         synchronized(lock) {
-            if (cancelled || finished || failure != null) null else needs.keys.toList()
+            if (cancelled || finished || failure != null) null else needs.keys.toList() + backgroundNeeds.keys.toList()
         }
 
     /** 该位置是否已有已提交缓存：是则它是读者尚未撤销的“已满足需求”，不再作为网络目标。 */

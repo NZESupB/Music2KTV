@@ -5,6 +5,7 @@
 `ui-design.md` - 视觉规范、焦点与遥控器交互、手机触屏（`LocalIsTouch`）约定、各页面布局与设计稿位置，修改界面时必读
 
 ## 当前任务文档
+`workflow/261211-vocal-cut-integration.md` - Spleeter实施、所有权、后补真机决定、许可、审查第7步5项修复与验证证据；审查集成必读，尚未真机验收
 `workflow/261211-vocal-cut-critique.md` - 消人声现状与调研评判标准：现有 `VocalCutDsp` 的算法原理/链路位置、相位梳状抵消实测（人声相对伴奏仅降约 4 dB）、"基本无感觉"的六条根因、后续 DSP/AI 两条路线的 KPI 门槛与打分口径、样例音频获取方式；改消人声相关代码必读
 `workflow/261211-vocal-cut-research-ml.md` - AI 人声分离路线调研：Spleeter/UVR/Demucs/Open-Unmix 代码与权重许可结论、sherpa-onnx（Android AAR 无 Kotlin 源分离封装）、MUSDB18 50 段掩膜分解实测（Spleeter/UVR9482 人声 −9.2 dB、伴奏 −0.2 dB）、RTF 与"提前分离写分轨缓存"集成改动面；评估或集成 AI 消人声时必读
 `workflow/261211-vocal-cut-compare.md` - 消人声方案对比与推荐：DSP（STFT 软掩码、两级 HPSS）与 AI（Spleeter/UVR）在 MUSDB18 50 段同口径对比、加权打分、推荐 Spleeter 提前分离写分轨缓存、待用户拍板项、分阶段实施计划（第 0 阶段盒子 RTF 门禁）与验收标准；集成 AI 消人声时必读
@@ -19,6 +20,7 @@
 `workflow/done/261203-phone-landscape-singing.md` - 原生手机横屏演唱体验（v0.3.0 / versionCode=4，待合入发布）：手机沉浸式全屏、WebDAV/SMB 实际播放字节单调时钟缓冲测速与展示、固定 40/60 封面歌词氛围布局、全端移除用户模板功能并非破坏迁移 Room v2→v3，含手机 API35 升级/限速/全屏与 TV API34 D-pad 实测记录
 
 ## 全局重要记忆
+- AI 消人声（Spleeter 提前分离）所有权：分块/裁剪/混合等纯逻辑在 `engine.vocal`（`VocalModelBlock` 负责 1024 帧对齐补零并只按真实输出裁剪；`VocalStemWindow` 是不可变内存快照）；推理只在独立进程 `:vocal`（`VocalInferenceService`，Binder 传路径、PCM 走私有临时文件），取消靠终止该 PID 而不是等同步推理结束；`VocalSeparationWorker` 是唯一分轨 owner，`VocalStemStore` 按歌曲 key 定向回收，只有手动全清才清目录；音频线程时间轴必须是「渲染 PTS − 渲染器流偏移」（`VocalAudioSink` 转发 `setOutputStreamOffsetUs`，Media3 初始偏移 10^12 微秒，直接用 PTS 会永久播原唱），下游 AudioSink 保留原始 PTS。改动这段链路时不要绕过 `VocalAudioSink`，也不要在音频线程读盘或装箱。
 - 消人声当前实现是 `engine.dsp.VocalCutDsp`（`L/R -= BP150–6000Hz((L+R)/2)`），不是有效的消声手段：抵消深度取决于带通级联的**相位响应**（完全居中单频实测 200 Hz +0.1 dB、400 Hz −6.8 dB、1 kHz −38 dB、6 kHz 以上 +2 dB），且 `channels<2` 直接透传。合成混音实测人声相对伴奏仅下降约 4 dB，同时居中军鼓 −11.9 dB、宽立体声键盘 −10 dB。评估任何消人声改动必须用同一分轨/分带度量口径（见 `workflow/261211-vocal-cut-critique.md`），不要只凭"打开开关听起来有变化"判定有效。
 - WebDAV 播放吞吐：`WebDavFs.RangeSource` 顺序读取必须复用同一响应，只有 seek 才重开；标签/封面/内嵌歌词读取用 `openRandomAccess(...).use { }` 读完即关。不要再退回「每次读取新发一次 Range」，也不要靠加大 `CachedSource` 块掩盖根因。
 - 播放磁盘缓存统一走 `PlaybackCache`（Media3 `SimpleCache` + `CacheDataSource`），上限与 LRU 规则只在 `engine.io.DiskCachePolicy`：默认 500MB、单曲大于上限不缓存、当前播放曲目不参与自动淘汰、手动清理保留当前曲目。缓存 key 由 `engine.io.SongCacheKey` 从 `ktv://song/{id}?load=&v=<size>x<modifiedMs>` 派生，忽略加载令牌。

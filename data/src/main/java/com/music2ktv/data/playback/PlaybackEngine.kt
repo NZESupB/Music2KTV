@@ -25,6 +25,7 @@ import com.music2ktv.data.library.Library
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceRepository
+import com.music2ktv.data.vocal.VocalSeparationWorker
 import com.music2ktv.engine.io.DiskCachePolicy
 import com.music2ktv.engine.io.SongCacheKey
 import kotlinx.coroutines.CancellationException
@@ -71,6 +72,8 @@ data class PlaybackState(
     val durationMs: Long = 0,
     val sampledAtNs: Long = System.nanoTime(),
     val vocalCut: Boolean = false,
+    val vocalStatus: String = "原唱",
+    val vocalStrength: Float = 1f,
     val error: String? = null,
 )
 
@@ -116,6 +119,10 @@ class PlaybackEngine(
     private val readerCloseTimeoutMs: Long = READER_CLOSE_TIMEOUT_MS,
 ) {
     private val processor = KaraokeAudioProcessor()
+    private val separation = VocalSeparationWorker(context, scope)
+    private var separationSession: PlaybackSession? = null
+    private var separationEpoch = -1L
+    private var separationSuspended = false
     private val bufferingMonitor = PlaybackBufferingMonitor()
     val levels = processor.levels
     private val _state = MutableStateFlow(PlaybackState())
@@ -213,6 +220,10 @@ class PlaybackEngine(
         get() = instance ?: createPlayer().also { instance = it }
 
     init {
+        processor.separation = separation
+        processor.vocalCut = preferences.state.value.vocalCut
+        processor.vocalStrength = preferences.state.value.vocalCutStrength
+        _state.update { it.copy(vocalCut = processor.vocalCut, vocalStrength = processor.vocalStrength) }
         scope.launch {
             queue.collect { rows ->
                 val id = _state.value.queueId
@@ -225,7 +236,7 @@ class PlaybackEngine(
                     clearCacheBinding()
                     instance?.stop()
                     instance?.clearMediaItems()
-                    _state.update { PlaybackState(vocalCut = it.vocalCut) }
+                    _state.update { PlaybackState(vocalCut = it.vocalCut, vocalStrength = it.vocalStrength) }
                 }
                 if (started && startRequest?.isActive != true && _state.value.queueId == null) {
                     rows.firstOrNull()?.let(::load) ?: run { started = false }
@@ -235,6 +246,8 @@ class PlaybackEngine(
         scope.launch {
             while (true) {
                 instance?.let { p ->
+                    separation.positionUs = p.currentPosition.coerceAtLeast(0) * 1000L
+                    ensureSeparation()
                     val isBuffering = (loading?.isActive == true) || (p.playbackState == Player.STATE_BUFFERING && p.playWhenReady)
                     val speedBps = bufferingMonitor.sample()
                     val cached = currentCacheKey?.let { cache.cachedBytes(it, currentCacheBytes) } ?: 0L
@@ -247,6 +260,12 @@ class PlaybackEngine(
                             positionMs = p.currentPosition.coerceAtLeast(0),
                             durationMs = p.duration.takeIf { d -> d > 0 } ?: it.song?.durationMs ?: 0,
                             sampledAtNs = System.nanoTime(),
+                            vocalStatus =
+                                when {
+                                    !it.vocalCut -> "原唱"
+                                    processor.accompanimentActive -> "AI 消人声"
+                                    else -> separation.message
+                                },
                         )
                     }
                 }
@@ -299,9 +318,13 @@ class PlaybackEngine(
         val p = instance ?: return
         bufferingMonitor.onSeek()
         _state.update { it.copy(downloadBytesPerSec = null) }
+        val targetMs = positionMs.coerceIn(0, _state.value.durationMs.coerceAtLeast(0))
+        stopSeparation()
+        separation.positionUs = targetMs * 1000L
         performPlayerSeek {
-            p.seekTo(positionMs.coerceIn(0, _state.value.durationMs.coerceAtLeast(0)))
+            p.seekTo(targetMs)
         }
+        ensureSeparation()
     }
 
     fun restart() {
@@ -313,17 +336,35 @@ class PlaybackEngine(
             bufferingMonitor.onSeek()
             _state.update { it.copy(downloadBytesPerSec = null) }
             ContextCompat.startForegroundService(context, Intent(context, PlaybackService::class.java))
+            stopSeparation()
+            separation.positionUs = 0L
             performPlayerSeek {
                 player.seekTo(0)
                 player.play()
             }
             ensurePrefetch()
+            ensureSeparation()
         }
     }
 
     fun setVocalCut(enabled: Boolean) {
+        preferences.vocalCut(enabled)
         processor.vocalCut = enabled
         _state.update { it.copy(vocalCut = enabled) }
+        if (enabled) {
+            ensureSeparation()
+        } else {
+            separationSession?.retire()
+            separationSession = null
+            separation.stop(keepWindow = true)
+            separationEpoch = -1L
+        }
+    }
+
+    fun setVocalCutStrength(strength: Float) {
+        preferences.vocalCutStrength(strength)
+        processor.vocalStrength = strength
+        _state.update { it.copy(vocalStrength = strength) }
     }
 
     fun next() {
@@ -383,24 +424,37 @@ class PlaybackEngine(
         session: PlaybackSession? = null,
     ) {
         if (keys.isEmpty()) return
-        val retired = session
-        if (retired != null) {
-            retired.retire()
-            if (!retired.awaitAllClosed(readerCloseTimeoutMs)) {
-                throw IOException("旧缓存读取尚未退出，无法安全清理该数据源缓存")
-            }
+        val affectsCurrent = currentCacheKey in keys
+        if (affectsCurrent) {
+            separationSuspended = true
+            stopSeparation()
         }
-        withContext(Dispatchers.IO) {
-            // 同一维护窗口内"排空这些 key 的 writer → 隔离并等 reader 退出 → 删除"：
-            // 先关全局准入，删除期间不会有新的 reader/writer 进入，也不会有"取消 A 后 B 已进入"的漏项。
-            cache.beginMaintenanceWindow()
-            try {
-                // 按 owner 身份+key 原子选择要取消的 writer：绝不"读到旧 key 之后又取消掉刚建立的新曲 writer"。
-                prefetcher.cancelKeysAndWait(keys)
-                // 隔离这些 key 后等真实 reader/writer 退出，再删除（期间新 reader 进不来）
-                if (!cache.evictExclusive(keys)) throw IOException("旧缓存仍在使用中，未删除该数据源缓存")
-            } finally {
-                cache.endMaintenanceWindow()
+        try {
+            separation.evict(keys)
+            val retired = session
+            if (retired != null) {
+                retired.retire()
+                if (!retired.awaitAllClosed(readerCloseTimeoutMs)) {
+                    throw IOException("旧缓存读取尚未退出，无法安全清理该数据源缓存")
+                }
+            }
+            withContext(Dispatchers.IO) {
+                // 同一维护窗口内"排空这些 key 的 writer → 隔离并等 reader 退出 → 删除"：
+                // 先关全局准入，删除期间不会有新的 reader/writer 进入，也不会有"取消 A 后 B 已进入"的漏项。
+                cache.beginMaintenanceWindow()
+                try {
+                    // 按 owner 身份+key 原子选择要取消的 writer：绝不"读到旧 key 之后又取消掉刚建立的新曲 writer"。
+                    prefetcher.cancelKeysAndWait(keys)
+                    // 隔离这些 key 后等真实 reader/writer 退出，再删除（期间新 reader 进不来）
+                    if (!cache.evictExclusive(keys)) throw IOException("旧缓存仍在使用中，未删除该数据源缓存")
+                } finally {
+                    cache.endMaintenanceWindow()
+                }
+            }
+        } finally {
+            if (affectsCurrent) {
+                separationSuspended = false
+                ensureSeparation()
             }
         }
     }
@@ -440,7 +494,7 @@ class PlaybackEngine(
         instance?.release()
         instance = null
         clearCacheBinding()
-        _state.update { PlaybackState(vocalCut = it.vocalCut) }
+        _state.update { PlaybackState(vocalCut = it.vocalCut, vocalStrength = it.vocalStrength) }
     }
 
     /** 磁盘缓存占用（字节）。 */
@@ -463,6 +517,8 @@ class PlaybackEngine(
         val normalized = DiskCachePolicy.normalizeMaxBytes(bytes)
         return withContext(Dispatchers.Main) {
             maintenanceMutex.withLock {
+                separationSuspended = true
+                stopSeparation()
                 try {
                     applyCacheLimitLocked(normalized)
                 } catch (e: CancellationException) {
@@ -478,6 +534,8 @@ class PlaybackEngine(
                     // 必须回到"当前媒体可继续"的状态，否则 cache-only reader 会没有 owner 可服务。
                     // 取消继续向上传播，这里只做有限的本地收敛。
                     convergeAfterStoppedOwner()
+                    separationSuspended = false
+                    ensureSeparation()
                 }
             }
         }
@@ -669,17 +727,22 @@ class PlaybackEngine(
     suspend fun clearCache(): Long =
         withContext(Dispatchers.Main) {
             maintenanceMutex.withLock {
+                separationSuspended = true
+                stopSeparation()
                 val freed =
                     try {
                         withContext(Dispatchers.IO) {
+                            val vocalFreed = separation.clear()
                             // 排空既有 writer 必须在清理窗口内完成：否则"取消 A 之后 B 才进入"的写入会被漏掉。
-                            cache.clear(drainOwner = { prefetcher.cancelAllAndWait(keepPending = false) })
+                            vocalFreed + cache.clear(drainOwner = { prefetcher.cancelAllAndWait(keepPending = false) })
                         }
                     } finally {
                         // 清理出口（成功/失败/调用方取消）已停过 writer：必须回到“当前媒体可继续”的状态，
                         // 否则一次取消的清理会让暂停回填永久停摆（之后没人再启动 writer）。
                         // 取消本身继续向上传播，不在这里吞掉。
                         convergeAfterStoppedOwner()
+                        separationSuspended = false
+                        ensureSeparation()
                     }
                 freed
             }
@@ -700,6 +763,7 @@ class PlaybackEngine(
                 buffering = true,
                 downloadBytesPerSec = null,
                 vocalCut = it.vocalCut,
+                vocalStrength = it.vocalStrength,
             )
         }
         loading =
@@ -833,6 +897,38 @@ class PlaybackEngine(
         prefetcher.requestCancel()
     }
 
+    /** 分离器只消费同一 demand 的已提交缓存；远程直读曲不创建第二条网络连接。 */
+    private fun ensureSeparation() {
+        if (separationSuspended || !processor.vocalCut || separationEpoch == mediaEpoch || !prefetchAllowed) return
+        val uri = currentUri ?: return
+        val song = _state.value.song ?: return
+        val demand = currentDemand ?: return
+        stopSeparation()
+        separationEpoch = mediaEpoch
+        if (currentMode == DataSourceMode.Direct && currentCacheKey != null) {
+            separation.unavailable("消人声不可用：歌曲超过播放缓存上限，请提高上限后重试")
+            return
+        }
+        val session = PlaybackSession()
+        separationSession = session
+        val factory =
+            if (currentMode == DataSourceMode.Cached) {
+                cache.playbackDataSourceFactory(session, demand, currentCacheBytes, false, background = true) { cancellation ->
+                    DataSource.Factory { SourceDataSource(library, sources, bufferingMonitor, cancellation) }
+                }
+            } else {
+                directDataSourceFactoryFor(session)
+            }
+        separation.start(factory, uri, SongCacheKey.keyFor(song.id, song.size, song.modifiedMs), _state.value.durationMs * 1000L)
+    }
+
+    private fun stopSeparation() {
+        separationSession?.retire()
+        separationSession = null
+        separation.stop()
+        separationEpoch = -1L
+    }
+
     private fun clearCacheBinding() {
         currentCacheKey = null
         currentCacheBytes = 0L
@@ -843,6 +939,7 @@ class PlaybackEngine(
 
     /** 非阻塞作废当前媒体会话并立即失效身份：只中断底层网络，Media3 close 由加载线程完成。 */
     private fun retireSession() {
+        stopSeparation()
         val session = currentSession
         currentSession = null
         currentDemand?.close()
@@ -1019,12 +1116,15 @@ class PlaybackEngine(
                     context: Context,
                     enableFloatOutput: Boolean,
                     enableAudioOutputPlaybackParams: Boolean,
-                ): AudioSink =
-                    DefaultAudioSink
-                        .Builder(context)
-                        .setAudioProcessors(arrayOf(processor))
-                        .setEnableFloatOutput(false)
-                        .build()
+                ): AudioSink {
+                    val sink =
+                        DefaultAudioSink
+                            .Builder(context)
+                            .setAudioProcessors(arrayOf(processor))
+                            .setEnableFloatOutput(false)
+                            .build()
+                    return VocalAudioSink(sink, processor)
+                }
             }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         // 音频专用缓冲门槛：起播 1.0s / 重缓冲 1.5s，配合首段 64KiB 即时提交与多流并发压低起播与 Seek 延迟
         val loadControl =
@@ -1102,6 +1202,8 @@ class PlaybackEngine(
                             if (reason == Player.DISCONTINUITY_REASON_SEEK && !inEngineSeek) {
                                 bufferingMonitor.onSeek()
                                 _state.update { it.copy(downloadBytesPerSec = null) }
+                                stopSeparation()
+                                ensureSeparation()
                             }
                         }
 
