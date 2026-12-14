@@ -54,6 +54,17 @@ android {
     buildFeatures {
         compose = true
     }
+
+    if (providers.gradleProperty("tvBenchmark").isPresent) {
+        sourceSets.getByName("test").java.srcDir("src/benchmark/java")
+        testOptions.unitTests.isIncludeAndroidResources = true
+        testOptions.unitTests.all {
+            // 固定 JVM 可见核数和编译层级，减少采样中途切换到 C2 带来的漂移。
+            it.jvmArgs("-XX:ActiveProcessorCount=4", "-XX:TieredStopAtLevel=1")
+            it.maxHeapSize = "2g"
+            it.testLogging.showStandardStreams = true
+        }
+    }
 }
 
 kotlin {
@@ -73,4 +84,7 @@ dependencies {
     implementation(libs.zxing.core)
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
+    if (providers.gradleProperty("tvBenchmark").isPresent) {
+        testImplementation(libs.robolectric)
+    }
 }
