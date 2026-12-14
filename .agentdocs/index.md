@@ -5,10 +5,6 @@
 `ui-design.md` - 视觉规范、焦点与遥控器交互、手机触屏（`LocalIsTouch`）约定、各页面布局与设计稿位置，修改界面时必读
 
 ## 当前任务文档
-`workflow/261211-vocal-cut-integration.md` - Spleeter 实施、Android 7 解压兼容、精确曲尾跨会话复用、缺块过渡、静态库许可、API 34 分轨实测，实体 TV 性能和试听待验收
-`workflow/261211-vocal-cut-critique.md` - 消人声现状与调研评判标准：现有 `VocalCutDsp` 的算法原理/链路位置、相位梳状抵消实测（人声相对伴奏仅降约 4 dB）、"基本无感觉"的六条根因、后续 DSP/AI 两条路线的 KPI 门槛与打分口径、样例音频获取方式；改消人声相关代码必读
-`workflow/261211-vocal-cut-research-ml.md` - AI 人声分离路线调研：Spleeter/UVR/Demucs/Open-Unmix 代码与权重许可结论、sherpa-onnx（Android AAR 无 Kotlin 源分离封装）、MUSDB18 50 段掩膜分解实测（Spleeter/UVR9482 人声 −9.2 dB、伴奏 −0.2 dB）、RTF 与"提前分离写分轨缓存"集成改动面；评估或集成 AI 消人声时必读
-`workflow/261211-vocal-cut-compare.md` - 消人声方案对比与推荐：DSP（STFT 软掩码、两级 HPSS）与 AI（Spleeter/UVR）在 MUSDB18 50 段同口径对比、加权打分、推荐 Spleeter 提前分离写分轨缓存、待用户拍板项、分阶段实施计划（第 0 阶段盒子 RTF 门禁）与验收标准；集成 AI 消人声时必读
 `workflow/261208-buffer-update-review-fixes.md` - R1–R5、U1–U3 修复；真实播放器与 APK 安装证据、手机长说明验收交接
 `workflow/261204-playback-cache-source-edit.md` - WebDAV 吞吐、可编辑数据源、主页常驻播放器、正常播放/暂停回填与 500MB 磁盘缓存管理；第八轮 F1–F9 维护所有权修复（职责归属表、锁顺序、逐项实现与门禁证据）
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
@@ -18,6 +14,10 @@
 `workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界，v0.2.0 已发布
 `workflow/done/261202-phone-ui-playback-polish.md` - 全设备移除首页、触屏返回按钮、点歌多列自适应网格、演唱 `SIDE_COVER` 布局（旋转封面/氛围背景/跳动音符/字号适配）、设置即时自动保存反馈与手机点歌前台自动启动；含触屏右上二维码歌词避让修复、手机横屏/TV 实测与门禁验收记录，已随 v0.2.0 发布
 `workflow/done/261203-phone-landscape-singing.md` - 原生手机横屏演唱体验（v0.3.0 / versionCode=4，待合入发布）：手机沉浸式全屏、WebDAV/SMB 实际播放字节单调时钟缓冲测速与展示、固定 40/60 封面歌词氛围布局、全端移除用户模板功能并非破坏迁移 Room v2→v3，含手机 API35 升级/限速/全屏与 TV API34 D-pad 实测记录
+`workflow/done/261211-vocal-cut-critique.md` - 消人声现状与调研评判标准：原 `VocalCutDsp` 原理/链路位置、相位梳状抵消实测（人声相对伴奏仅降约 4 dB）、「基本无感觉」六条根因、DSP/AI 两条路线的 KPI 门槛与打分口径、样例音频获取方式；改消人声相关代码必读
+`workflow/done/261211-vocal-cut-research-ml.md` - AI 人声分离路线调研：Spleeter/UVR/Demucs/Open-Unmix 代码与权重许可结论、sherpa-onnx（Android AAR 无 Kotlin 源分离封装）、MUSDB18 50 段掩膜分解实测、RTF 与「提前分离写分轨缓存」集成改动面；评估或集成 AI 消人声时必读
+`workflow/done/261211-vocal-cut-compare.md` - 消人声方案对比与推荐：DSP（STFT 软掩码、两级 HPSS）与 AI（Spleeter/UVR）在 MUSDB18 50 段同口径对比、加权打分、推荐 Spleeter 提前分离、待用户拍板项、分阶段实施计划与验收标准
+`workflow/done/261211-vocal-cut-integration.md` - Spleeter 实装记录：`:vocal` 隔离推理进程、分块互补交叠与精确曲尾、分轨缓存定向回收、Android 7 解压脱糖、静态库许可、API 34 模拟器与 TV 实测数据；已随 v0.5.0 发布，实体 TV 盒子性能与真人试听仍未验收
 
 ## 全局重要记忆
 - AI 消人声（Spleeter 提前分离）所有权：分块/裁剪/混合等纯逻辑在 `engine.vocal`（`VocalModelBlock` 负责 1024 帧对齐补零并只按真实输出裁剪；`VocalStemWindow` 是不可变内存快照）；推理只在独立进程 `:vocal`（`VocalInferenceService`，Binder 传路径、PCM 走私有临时文件），取消靠终止该 PID 而不是等同步推理结束；`VocalSeparationWorker` 是唯一分轨 owner，`VocalStemStore` 按歌曲 key 定向回收，只有手动全清才清目录；音频线程时间轴必须是「渲染 PTS − 渲染器流偏移」（`VocalAudioSink` 转发 `setOutputStreamOffsetUs`，Media3 初始偏移 10^12 微秒，直接用 PTS 会永久播原唱），下游 AudioSink 保留原始 PTS。改动这段链路时不要绕过 `VocalAudioSink`，也不要在音频线程读盘或装箱。
@@ -31,7 +31,8 @@
 - 暂停/回填语义：回填在**正常播放与暂停期间都运行**（用户要求“暂停也可以缓冲”，不是“只有暂停才缓存”），恢复播放/切歌/换源/删源/淘汰/释放时取消；不承诺进程退出后继续下载。`SourceFs.openRandomAccess` 新增显式 `SourceReadIntent`：标签/封面/歌词用 `METADATA`（Range 限定 64KB 上界），播放用 `PLAYBACK`（复用长响应）。
 - 数据源编辑用 `SourceRepository.update`：保留 id/createdAt，`PasswordChange.Keep/Clear/Set` 表达留空保留/显式清除/替换；仅连接身份（type/location/port/share/subPath）变化才清该源歌曲并重扫，改名称/凭据保留曲库。编辑或删除前必须 `ScanManager.cancelAndJoin`，并调用 `PlaybackEngine.sourceEdited/sourceDeleted`。
 - 侧栏不再有「演唱」；全屏演唱只能由主页常驻迷你播放器（`AppShell` + `MiniPlayer`，全屏演唱页除外）进入。主页不提供显式退出按钮、点歌根层级不拦截系统返回；其他页面返回与系统返回回主页；KTV 返回浮层为「继续演唱」/「返回主页」且保持播放。
-- 2026-12-04 已发布 `v0.3.0-rc1`（`versionCode=4`）；2026-12-08 发布 `v0.3.0-rc2`（`versionCode=5`、`versionName=0.3.0-rc2`），沿用 `feat/phone-landscape-singing`（PR #4）创建 GitHub 预发布 Release。后续版本须继续提升 `versionCode` 以支持覆盖安装。2026-12-08 发布 `v0.3.0` 正式版（`versionCode=6`、`versionName=0.3.0`），PR #4 squash 合并至 `main`，GitHub Release 标记为 Latest。注意：`.gitignore` 中的 `**/src/test/` 导致该分支及 `main` 不包含测试源码（测试仅在本地产物保留），后续如需恢复入库，需先移除该忽略规则并重新提交测试文件。
+- 2026-12-04 已发布 `v0.3.0-rc1`（`versionCode=4`）；2026-12-08 发布 `v0.3.0-rc2`（`versionCode=5`、`versionName=0.3.0-rc2`），沿用 `feat/phone-landscape-singing`（PR #4）创建 GitHub 预发布 Release。后续版本须继续提升 `versionCode` 以支持覆盖安装。2026-12-08 发布 `v0.3.0` 正式版（`versionCode=6`、`versionName=0.3.0`），PR #4 squash 合并至 `main`，GitHub Release 标记为 Latest。当时 `.gitignore` 的 `**/src/test/` 规则使该分支不含测试源码；该规则现已移除，`main` 已入库 22 个单测文件与 1 个仪器测试。
+- 2026-12-14 已发布 `v0.5.0`（`versionCode=8`、`versionName=0.5.0`，PR #7 squash 为 `c3c7ef8`）：首次引入 AI 消人声（Spleeter 2stems fp16 + sherpa-onnx 2.0.4 + 独立 `:vocal` 推理进程），新增 `desugar_jdk_libs_nio`、NDK 27.2.12479018、CMake 3.22.1 与按 SHA-256 下载的 sherpa AAR。产物 `Music2KTV-v0.5.0-<abi>.apk` 为 36.3 MB（ARM64）/ 27.3 MB（ARMv7），下载回验 `versionCode='8'`、`versionName='0.5.0'`、v2 签名、20 份组件声明、5 个 `.so`（含 `libmusic2ktv_vocal.so`）。该版本起 APK 体积约为 v0.4.0 的 4 倍，主要来自 ONNX Runtime 与 sherpa 原生库。
 - 构建需显式 `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统无默认 JDK）。
 - compileSdk 固定 36、AGP 8.13.x：androidx 最新版（core 1.19+、activity 1.13+、compose-bom 2026.06+）要求 compileSdk 37 + AGP 9.1，升级前必须整体评估，不要单独升某个库。
 - 纯逻辑（解析、匹配、DSP、KTV 布局度量、缓冲测速）一律放 `:engine`（纯 JVM，可直接 JUnit），不要放进 Android 模块。
