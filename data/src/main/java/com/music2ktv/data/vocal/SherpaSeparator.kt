@@ -63,7 +63,7 @@ class SherpaSeparator(
     private external fun destroy(handle: Long)
 
     companion object {
-        const val SAMPLE_RATE = 44_100
+        const val SAMPLE_RATE = VocalModelBlock.SAMPLE_RATE
         const val MAX_SAMPLES = VocalModelBlock.MAX_INPUT_FRAMES
     }
 }

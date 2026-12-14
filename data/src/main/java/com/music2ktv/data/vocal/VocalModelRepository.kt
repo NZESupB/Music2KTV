@@ -48,7 +48,11 @@ class VocalModelRepository internal constructor(
                         download(archive, onProgress)
                         check(sha256(archive) == ARCHIVE_SHA256) { "AI 模型下载校验失败，请重新开启消人声" }
                         check(staging.mkdirs()) { "无法创建 AI 模型临时目录" }
-                        extract(archive, staging)
+                        try {
+                            extract(archive, staging)
+                        } catch (error: LinkageError) {
+                            throw IllegalStateException("AI 模型解压组件加载失败（${error.javaClass.simpleName}）", error)
+                        }
                         check(validModels(staging)) { "AI 模型文件校验失败" }
                         currentCoroutineContext().ensureActive()
                         check(!modelDir.exists() || modelDir.deleteRecursively()) { "无法替换损坏的 AI 模型" }

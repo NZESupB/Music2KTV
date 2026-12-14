@@ -9,6 +9,9 @@ import android.media.MediaFormat
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import com.music2ktv.engine.vocal.Mp3FrameClock
+import com.music2ktv.engine.vocal.Mp3PacketWindow
+import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
@@ -20,6 +23,7 @@ data class DecodedPcm(
     val sampleRate: Int,
     val left: FloatArray,
     val right: FloatArray,
+    val endOfStream: Boolean = false,
 )
 
 /**
@@ -30,6 +34,9 @@ object VocalPcmDecoder {
     private const val MAX_WINDOW_US = 15_000_000L
     private const val CODEC_TIMEOUT_US = 10_000L
     private const val MAX_IDLE_POLLS = 1_000
+
+    /** 解码器块边界允许丢弃的最大采样数（约 93ms），超过即视为真实时间轴断裂。 */
+    private const val MAX_CODEC_GAP_FRAMES = 4_096
     private const val MAX_SAMPLE_RATE = 192_000
 
     fun decode(
@@ -38,19 +45,53 @@ object VocalPcmDecoder {
         startUs: Long,
         endUs: Long,
         isCancelled: () -> Boolean = { false },
-    ): DecodedPcm {
-        require(startUs >= 0L && endUs > startUs && endUs - startUs <= MAX_WINDOW_US) {
-            "消人声解码窗口必须在 0 到 15 秒内"
-        }
-        checkCancelled(isCancelled)
-        val source = ExtractorSource(factory, uri, isCancelled)
-        val extractor = MediaExtractor()
-        try {
-            extractor.setDataSource(source)
-            val track =
+    ): DecodedPcm = Session(factory, uri, isCancelled).use { it.decode(startUs, endUs) }
+
+    internal class Session(
+        private val factory: DataSource.Factory,
+        private val uri: String,
+        private val isCancelled: () -> Boolean,
+    ) : Closeable {
+        private var source: ExtractorSource? = null
+        private var opened: MediaExtractor? = null
+        private var track = -1
+        private val packets = Mp3PacketWindow()
+
+        private fun open(): MediaExtractor {
+            close()
+            val input = ExtractorSource(factory, uri, isCancelled)
+            source = input
+            val extractor = MediaExtractor()
+            opened = extractor
+            extractor.setDataSource(input)
+            track =
                 (0 until extractor.trackCount).firstOrNull {
                     extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
                 } ?: throw IOException("歌曲没有可解码的音轨")
+            extractor.selectTrack(track)
+            return extractor
+        }
+
+        fun decode(
+            startUs: Long,
+            endUs: Long,
+        ): DecodedPcm {
+            require(startUs >= 0L && endUs > startUs && endUs - startUs <= MAX_WINDOW_US) {
+                "消人声解码窗口必须在 0 到 15 秒内"
+            }
+            checkCancelled(isCancelled)
+            try {
+                return decodeTrack(startUs, endUs)
+            } finally {
+                source?.releaseInput()
+            }
+        }
+
+        private fun decodeTrack(
+            startUs: Long,
+            endUs: Long,
+        ): DecodedPcm {
+            var extractor = opened ?: open()
             val format = extractor.getTrackFormat(track)
             val mime = format.getString(MediaFormat.KEY_MIME) ?: throw IOException("歌曲缺少音频格式")
             val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -62,15 +103,30 @@ object VocalPcmDecoder {
             format.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0)
             format.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0)
             val delayUs = delayFrames * 1_000_000L / sampleRate
-            extractor.selectTrack(track)
-            extractor.seekTo(startUs + delayUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val prerollUs = (startUs + delayUs - 200_000L).coerceAtLeast(0L)
+            val clock =
+                if (mime == MediaFormat.MIMETYPE_AUDIO_MPEG) {
+                    Mp3FrameClock(sampleRate, prerollUs).also { clock ->
+                        if (!packets.canResume(clock.skipPackets)) {
+                            extractor = open()
+                            packets.reset()
+                        }
+                        packets.position(clock.skipPackets) {
+                            checkCancelled(isCancelled)
+                            extractor.advance()
+                        }
+                    }
+                } else {
+                    extractor.seekTo(prerollUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    null
+                }
             val codec = MediaCodec.createDecoderByType(mime)
             var started = false
             try {
                 codec.configure(format, null, null, 0)
                 codec.start()
                 started = true
-                return decodeWindow(codec, extractor, sampleRate, delayFrames, paddingFrames, startUs, endUs, isCancelled)
+                return decodeWindow(codec, extractor, sampleRate, delayFrames, paddingFrames, startUs, endUs, clock, packets, isCancelled)
             } finally {
                 try {
                     if (started) codec.stop()
@@ -78,11 +134,16 @@ object VocalPcmDecoder {
                     codec.release()
                 }
             }
-        } finally {
+        }
+
+        override fun close() {
             try {
-                extractor.release()
+                opened?.release()
             } finally {
-                source.close()
+                opened = null
+                source?.close()
+                source = null
+                packets.reset()
             }
         }
     }
@@ -95,6 +156,8 @@ object VocalPcmDecoder {
         paddingFrames: Int,
         startUs: Long,
         endUs: Long,
+        clock: Mp3FrameClock?,
+        packets: Mp3PacketWindow,
         isCancelled: () -> Boolean,
     ): DecodedPcm {
         var sampleRate = initialSampleRate
@@ -115,16 +178,18 @@ object VocalPcmDecoder {
                 if (inputIndex >= 0) {
                     val input = codec.getInputBuffer(inputIndex) ?: throw IOException("音频解码器未提供输入缓冲")
                     input.clear()
-                    val size = extractor.readSampleData(input, 0)
+                    val replay = clock != null && packets.hasBufferedPacket()
+                    val size = if (replay) packets.replay(input) else extractor.readSampleData(input, 0)
                     if (size < 0) {
                         codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputEnded = true
                     } else {
-                        if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED != 0) {
+                        if (!replay && extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED != 0) {
                             throw IOException("消人声不支持加密音轨")
                         }
-                        codec.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
-                        extractor.advance()
+                        if (clock != null && !replay) packets.record(input, size)
+                        codec.queueInputBuffer(inputIndex, 0, size, clock?.nextTimeUs() ?: extractor.sampleTime, 0)
+                        if (!replay) extractor.advance()
                     }
                     progressed = true
                 }
@@ -169,7 +234,12 @@ object VocalPcmDecoder {
                             val until = (startFrame + l.size - sourceStart).coerceIn(0L, frames.toLong()).toInt()
                             if (until > from) {
                                 val destination = (sourceStart + from - startFrame).toInt()
-                                if (destination > copiedEnd) throw IOException("音频解码时间轴不连续，无法对齐分轨")
+                                // 解码器在块边界可能丢弃不足一帧的采样，留空可保持绝对时间轴对齐；
+                                // 超过容差就是真实错位，仍必须显式失败。
+                                val gap = destination - copiedEnd
+                                if (gap > MAX_CODEC_GAP_FRAMES) {
+                                    throw IOException("音频解码时间轴不连续（缺 $gap 帧），无法对齐分轨")
+                                }
                                 output.position(info.offset + from * frameBytes)
                                 for (frame in from until until) {
                                     val index = destination + frame - from
@@ -179,13 +249,16 @@ object VocalPcmDecoder {
                                 }
                                 copiedEnd = maxOf(copiedEnd, destination + until - from)
                             }
-                            if (copiedEnd == l.size) return DecodedPcm(sampleRate, l, r)
+                            if (copiedEnd == l.size && info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0) {
+                                return DecodedPcm(sampleRate, l, r)
+                            }
                         }
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                             val l = left ?: throw IOException("歌曲没有可解码的 PCM 数据")
                             val r = right ?: throw IOException("歌曲没有可解码的 PCM 数据")
                             val validEnd = (copiedEnd - paddingFrames).coerceAtLeast(0)
-                            return DecodedPcm(sampleRate, l.copyOf(validEnd), r.copyOf(validEnd))
+                            if (validEnd == 0) throw IOException("分块没有有效的音频采样")
+                            return DecodedPcm(sampleRate, l.copyOf(validEnd), r.copyOf(validEnd), endOfStream = true)
                         }
                     } finally {
                         codec.releaseOutputBuffer(outputIndex, false)
@@ -276,6 +349,7 @@ object VocalPcmDecoder {
             val count = source!!.read(buffer, offset, size)
             checkCancelled(isCancelled)
             if (count == 0) throw IOException("音轨读取没有取得进展")
+            if (count < 0 && position < this.size) throw IOException("音轨数据早于声明长度结束")
             if (count > 0) this.position += count
             return count
         }
@@ -315,6 +389,11 @@ object VocalPcmDecoder {
         override fun close() {
             if (closed) return
             closed = true
+            releaseInput()
+        }
+
+        @Synchronized
+        fun releaseInput() {
             val opened = source
             source = null
             opened?.close()

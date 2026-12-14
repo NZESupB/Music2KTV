@@ -8,9 +8,28 @@ data class VocalStemWindow(
     private val indices = chunks.keys.toLongArray()
     private val values = chunks.values.toTypedArray()
 
+    fun withDuration(
+        frames: Long?,
+        planner: VocalChunkPlanner,
+    ): VocalStemWindow {
+        if (frames == totalFrames) return this
+        val matching = chunks.filter { (index, samples) -> planner.chunk(index, frames)?.frameCount?.times(2) == samples.size }
+        return VocalStemWindow(matching, frames)
+    }
+
     private fun chunkAt(index: Long): FloatArray? {
         for (i in indices.indices) if (indices[i] == index) return values[i]
         return null
+    }
+
+    fun missingNext(
+        position: Double,
+        planner: VocalChunkPlanner,
+    ): Boolean {
+        val frame = position.toLong()
+        if (frame < planner.strideFrames || frame % planner.strideFrames >= planner.overlapFrames) return false
+        if (totalFrames != null && frame >= totalFrames) return false
+        return chunkAt(planner.indexAt(frame, totalFrames)) == null
     }
 
     /** NaN 专用于“尚未准备”，模型输出在提交缓存时已验证为有限值；避免逐采样装箱。 */
@@ -36,14 +55,14 @@ data class VocalStemWindow(
         if (totalFrames != null && frame >= totalFrames) return Float.NaN
         val index = planner.indexAt(frame, totalFrames)
         val offset = (frame - index * planner.strideFrames).toInt()
-        val current = chunkAt(index) ?: return Float.NaN
         val sampleIndex = offset * 2 + channel
-        if (sampleIndex !in current.indices) return Float.NaN
-        val sample = current[sampleIndex]
+        val current = chunkAt(index)
+        val sample = if (current != null && sampleIndex in current.indices) current[sampleIndex] else Float.NaN
         if (index == 0L || offset >= planner.overlapFrames) return sample
         val previous = chunkAt(index - 1) ?: return Float.NaN
         val previousIndex = (planner.strideFrames + offset) * 2 + channel
         if (previousIndex !in previous.indices) return Float.NaN
+        if (!sample.isFinite()) return previous[previousIndex]
         val weight = (offset + 1f) / (planner.overlapFrames + 1f)
         return previous[previousIndex] * (1f - weight) + sample * weight
     }

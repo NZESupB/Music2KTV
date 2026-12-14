@@ -56,7 +56,7 @@ Java_com_music2ktv_data_vocal_SherpaSeparator_process(
         decltype(&SherpaOnnxDestroySourceSeparationOutput)>(
         SherpaOnnxOfflineSourceSeparationProcess(separator, input, 2, n, 44100),
         SherpaOnnxDestroySourceSeparationOutput);
-    if (!output || output->num_stems != 2 || output->sample_rate != 44100)
+    if (!output || !output->stems || output->num_stems != 2 || output->sample_rate != 44100)
       throw std::runtime_error("Spleeter 返回了无效分轨");
     const auto &stem = output->stems[1];  // Spleeter 固定顺序：vocals、accompaniment。
     if (stem.num_channels != 2 || stem.n <= 0 || stem.n > n || !stem.samples ||

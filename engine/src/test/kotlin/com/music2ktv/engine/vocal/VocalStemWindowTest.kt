@@ -11,6 +11,20 @@ class VocalStemWindowTest {
     private val planner = VocalChunkPlanner(8, 2)
 
     @Test
+    fun missingSuccessorRetainsOverlapAndDurationChangeRetiresOnlyWrongSizedChunks() {
+        val first = FloatArray(16) { 0.25f }
+        val second = FloatArray(10) { 0.75f }
+        val old = VocalStemWindow(mapOf(0L to first, 1L to second), 11L)
+        val revised = old.withDuration(21L, planner)
+        assertEquals(setOf(0L), revised.chunks.keys)
+        assertTrue(revised.missingNext(6.0, planner))
+        assertEquals(0.25f, revised.sample(6.0, 0, planner), 0f)
+        assertEquals(0.25f, revised.sample(7.9, 1, planner), 0f)
+        assertTrue(revised.sample(8.0, 0, planner).isNaN())
+        assertEquals(0.75f, old.sample(10.0, 0, planner), 0f)
+    }
+
+    @Test
     fun overlapUsesComplementaryWeightsAndNeedsBothChunks() {
         val first = FloatArray(16) { 0.25f }
         val second = FloatArray(16) { 0.75f }

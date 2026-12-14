@@ -263,7 +263,7 @@ class PlaybackEngine(
                             vocalStatus =
                                 when {
                                     !it.vocalCut -> "原唱"
-                                    processor.accompanimentActive -> "AI 消人声"
+                                    processor.accompanimentActive && separation.window.chunks.isNotEmpty() -> "AI 消人声"
                                     else -> separation.message
                                 },
                         )
@@ -350,7 +350,7 @@ class PlaybackEngine(
     fun setVocalCut(enabled: Boolean) {
         preferences.vocalCut(enabled)
         processor.vocalCut = enabled
-        _state.update { it.copy(vocalCut = enabled) }
+        _state.update { it.copy(vocalCut = enabled, vocalStatus = if (enabled) "消人声准备中" else "原唱") }
         if (enabled) {
             ensureSeparation()
         } else {
@@ -424,7 +424,7 @@ class PlaybackEngine(
         session: PlaybackSession? = null,
     ) {
         if (keys.isEmpty()) return
-        val affectsCurrent = currentCacheKey in keys
+        val affectsCurrent = _state.value.song?.let { SongCacheKey.keyFor(it.id, it.size, it.modifiedMs) in keys } == true
         if (affectsCurrent) {
             separationSuspended = true
             stopSeparation()
@@ -899,7 +899,12 @@ class PlaybackEngine(
 
     /** 分离器只消费同一 demand 的已提交缓存；远程直读曲不创建第二条网络连接。 */
     private fun ensureSeparation() {
-        if (separationSuspended || !processor.vocalCut || separationEpoch == mediaEpoch || !prefetchAllowed) return
+        if (separationSuspended || !processor.vocalCut || !prefetchAllowed) return
+        val durationUs = instance?.duration?.takeIf { it > 0 }?.times(1000L) ?: 0L
+        if (separationEpoch == mediaEpoch) {
+            separation.updateDuration(durationUs)
+            return
+        }
         val uri = currentUri ?: return
         val song = _state.value.song ?: return
         val demand = currentDemand ?: return
@@ -919,7 +924,7 @@ class PlaybackEngine(
             } else {
                 directDataSourceFactoryFor(session)
             }
-        separation.start(factory, uri, SongCacheKey.keyFor(song.id, song.size, song.modifiedMs), _state.value.durationMs * 1000L)
+        separation.start(factory, uri, SongCacheKey.keyFor(song.id, song.size, song.modifiedMs), durationUs)
     }
 
     private fun stopSeparation() {
@@ -1203,6 +1208,7 @@ class PlaybackEngine(
                                 bufferingMonitor.onSeek()
                                 _state.update { it.copy(downloadBytesPerSec = null) }
                                 stopSeparation()
+                                separation.positionUs = newPosition.positionMs.coerceAtLeast(0) * 1000L
                                 ensureSeparation()
                             }
                         }

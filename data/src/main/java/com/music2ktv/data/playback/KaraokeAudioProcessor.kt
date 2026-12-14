@@ -9,6 +9,7 @@ import com.music2ktv.data.vocal.VocalSeparationWorker
 import com.music2ktv.data.vocal.VocalStemSource
 import com.music2ktv.engine.dsp.SpectrumAnalyzer
 import com.music2ktv.engine.vocal.VocalMixer
+import com.music2ktv.engine.vocal.VocalStemWindow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
@@ -31,6 +32,7 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
     var accompanimentActive = false
         private set
     private var mix = 0f
+    private var fadingTail: VocalStemWindow? = null
     private val _levels = MutableStateFlow(List(32) { 0f })
     val levels = _levels.asStateFlow()
     private var analyzer: SpectrumAnalyzer? = null
@@ -49,8 +51,9 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
             analyzer = SpectrumAnalyzer(inputAudioFormat.sampleRate)
         }
         mix = 0f
+        fadingTail = null
+        if (processedFrames != 0L) needsPosition = true
         processedFrames = 0L
-        needsPosition = true
         accompanimentActive = false
         _levels.value = List(32) { 0f }
     }
@@ -64,10 +67,11 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
         inputBuffer.order(ByteOrder.nativeOrder())
         for (i in 0 until count) samples[i] = if (bytesPerSample == 4) inputBuffer.float else inputBuffer.short / 32768f
         val worker = separation
-        val window = worker?.window
+        val snapshot = worker?.window
         val channels = inputAudioFormat.channelCount
         val sampleRate = inputAudioFormat.sampleRate
         val frames = count / channels
+        val step = 1f / (sampleRate * 0.03f)
         var ready = false
         for (frame in 0 until frames) {
             val modelPosition =
@@ -76,6 +80,7 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
                         (processedFrames + frame).toDouble() / sampleRate
                 ) * VocalSeparationWorker.SAMPLE_RATE
             val at = modelPosition.coerceAtLeast(0.0)
+            val window = fadingTail ?: snapshot
             val left =
                 if ((vocalCut || mix > 0f) &&
                     channels in 1..2 &&
@@ -88,10 +93,10 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
                 }
             val right = if (left.isFinite() && worker != null && window != null) window.sample(at, 1, worker.planner) else Float.NaN
             ready = left.isFinite() && right.isFinite()
-            // 开关及分轨就绪状态均做 30ms 淡入；未准备的采样直接保留原唱。
-            val target = if (ready && vocalCut) vocalStrength else 0f
-            val step = 1f / (sampleRate * 0.03f)
-            mix += (target - mix).coerceIn(-step, step)
+            val tailOnly = ready && worker != null && window != null && window.missingNext(at, worker.planner)
+            val target = if (ready && !tailOnly && vocalCut) vocalStrength else 0f
+            mix = if (ready) mix + (target - mix).coerceIn(-step, step) else 0f
+            fadingTail = if (tailOnly && mix > 0f) window else null
             if (ready) {
                 repeat(channels) { channel ->
                     val instrumental =
@@ -108,7 +113,7 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
             }
         }
         processedFrames += frames
-        accompanimentActive = vocalCut && ready
+        accompanimentActive = vocalCut && ready && mix > 0f
         val updated = analyzer?.feed(samples, count / inputAudioFormat.channelCount, inputAudioFormat.channelCount) == true
         val now = System.nanoTime()
         if (updated && now - lastPublishNs >= 33_000_000L) {
@@ -135,6 +140,7 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
         samples = FloatArray(0)
         _levels.value = List(32) { 0f }
         mix = 0f
+        fadingTail = null
         accompanimentActive = false
     }
 
@@ -153,5 +159,8 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
 
     internal fun resetPosition() {
         needsPosition = true
+        accompanimentActive = false
+        mix = 0f
+        fadingTail = null
     }
 }

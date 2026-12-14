@@ -13,6 +13,14 @@ import kotlin.math.sin
 
 class VocalProcessingTest {
     @Test
+    fun `seek prioritizes the current block and restart drops the old demand`() {
+        val planner = VocalChunkPlanner(blockFrames = 441_000)
+        val target = planner.indexAt(VocalChunkPlanner.frameAtPositionUs(150_000_000L, 44_100))
+        assertEquals(listOf(15L, 14L, 16L, 17L), VocalChunkPriority.at(target))
+        assertEquals(listOf(0L, 1L, 2L), VocalChunkPriority.at(planner.indexAt(0)))
+    }
+
+    @Test
     fun `chunk positions cover boundaries seek and short final chunk`() {
         val planner = VocalChunkPlanner(blockFrames = 100, overlapFrames = 10)
         assertEquals(90, planner.strideFrames)

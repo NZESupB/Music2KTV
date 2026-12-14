@@ -37,7 +37,12 @@ internal class VocalInferenceService : Service() {
                         val threads = data.readInt()
                         synchronized(inferenceLock) {
                             check(separator == null) { "隔离推理器已初始化" }
-                            separator = SherpaSeparator(directory, threads)
+                            separator =
+                                try {
+                                    SherpaSeparator(directory, threads)
+                                } catch (error: LinkageError) {
+                                    throw IllegalStateException("原生推理库加载失败（${error.javaClass.simpleName}）", error)
+                                }
                         }
                         reply.writeNoException()
                     }

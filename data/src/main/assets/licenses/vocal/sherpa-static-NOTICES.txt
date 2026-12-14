@@ -1,0 +1,40 @@
+sherpa-onnx v2.0.4 / libsherpa-onnx-c-api.so
+
+下列组件适用 Apache License, Version 2.0，全文随附于 sherpa-onnx-LICENSE.txt。
+各组件的源码、版权和独立文件的许可如下。
+
+simple-sentencepiece v0.7
+https://github.com/pkufool/simple-sentencepiece/tree/v0.7
+Copyright      2024    Wei Kang
+其中 ssentencepiece/csrc/darts.h 引自 https://github.com/s-yata/darts-clone
+该文件的 BSD-2-Clause 版权、条款与免责声明见 darts-clone-LICENSE.txt。
+
+OpenFst v1.8.5-2026-11-21
+https://github.com/csukuangfj/openfst/tree/v1.8.5-2026-11-21
+Copyright 2005-2026 Google LLC.
+见 openfst-COPYING.txt。
+
+kaldi-decoder v0.6.5
+https://github.com/k2-fsa/kaldi-decoder/tree/v0.6.5
+Copyright (c)  2023-2026  Xiaomi Corporation
+以及 Kaldi 项目的各文件贡献者。
+
+kaldi-hmm-gmm v1.4.0
+https://github.com/csukuangfj/kaldi-hmm-gmm/tree/v1.4.0
+kaldi_native_io v1.23.2
+https://github.com/csukuangfj/kaldi_native_io/tree/v1.23.2
+kaldifst v1.9.2
+https://github.com/k2-fsa/kaldifst/tree/v1.9.2
+
+以下为上述三个仓库 LICENSE 中 Apache 许可正文之前的共同声明。
+
+                                 Legal Notices
+
+   NOTE (this is not from the Apache License): The copyright model is that
+   authors (or their employers, if noted in individual files) own their
+   individual contributions. The authors' contributions can be discerned
+   from the git history.
+
+kaldi_native_io 和 kaldifst 中的 csrc/basic-filebuf.h 源自 Kaldi 对 libc++ 的修改，
+提供 MIT 或 University of Illinois/NCSA 双许可。本分发选择 MIT，版权、条款、
+免责声明与贡献者名单见 basic-filebuf-MIT.txt。
