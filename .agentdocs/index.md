@@ -5,6 +5,10 @@
 `ui-design.md` - 视觉规范、焦点与遥控器交互、手机触屏（`LocalIsTouch`）约定、各页面布局与设计稿位置，修改界面时必读
 
 ## 当前任务文档
+`workflow/261211-vocal-cut-integration.md` - Spleeter 实施、Android 7 解压兼容、精确曲尾跨会话复用、缺块过渡、静态库许可、API 34 分轨实测，实体 TV 性能和试听待验收
+`workflow/261211-vocal-cut-critique.md` - 消人声现状与调研评判标准：现有 `VocalCutDsp` 的算法原理/链路位置、相位梳状抵消实测（人声相对伴奏仅降约 4 dB）、"基本无感觉"的六条根因、后续 DSP/AI 两条路线的 KPI 门槛与打分口径、样例音频获取方式；改消人声相关代码必读
+`workflow/261211-vocal-cut-research-ml.md` - AI 人声分离路线调研：Spleeter/UVR/Demucs/Open-Unmix 代码与权重许可结论、sherpa-onnx（Android AAR 无 Kotlin 源分离封装）、MUSDB18 50 段掩膜分解实测（Spleeter/UVR9482 人声 −9.2 dB、伴奏 −0.2 dB）、RTF 与"提前分离写分轨缓存"集成改动面；评估或集成 AI 消人声时必读
+`workflow/261211-vocal-cut-compare.md` - 消人声方案对比与推荐：DSP（STFT 软掩码、两级 HPSS）与 AI（Spleeter/UVR）在 MUSDB18 50 段同口径对比、加权打分、推荐 Spleeter 提前分离写分轨缓存、待用户拍板项、分阶段实施计划（第 0 阶段盒子 RTF 门禁）与验收标准；集成 AI 消人声时必读
 `workflow/261208-buffer-update-review-fixes.md` - R1–R5、U1–U3 修复；真实播放器与 APK 安装证据、手机长说明验收交接
 `workflow/261204-playback-cache-source-edit.md` - WebDAV 吞吐、可编辑数据源、主页常驻播放器、正常播放/暂停回填与 500MB 磁盘缓存管理；第八轮 F1–F9 维护所有权修复（职责归属表、锁顺序、逐项实现与门禁证据）
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
@@ -16,6 +20,9 @@
 `workflow/done/261203-phone-landscape-singing.md` - 原生手机横屏演唱体验（v0.3.0 / versionCode=4，待合入发布）：手机沉浸式全屏、WebDAV/SMB 实际播放字节单调时钟缓冲测速与展示、固定 40/60 封面歌词氛围布局、全端移除用户模板功能并非破坏迁移 Room v2→v3，含手机 API35 升级/限速/全屏与 TV API34 D-pad 实测记录
 
 ## 全局重要记忆
+- AI 消人声（Spleeter 提前分离）所有权：分块/裁剪/混合等纯逻辑在 `engine.vocal`（`VocalModelBlock` 负责 1024 帧对齐补零并只按真实输出裁剪；`VocalStemWindow` 是不可变内存快照）；推理只在独立进程 `:vocal`（`VocalInferenceService`，Binder 传路径、PCM 走私有临时文件），取消靠终止该 PID 而不是等同步推理结束；`VocalSeparationWorker` 是唯一分轨 owner，`VocalStemStore` 按歌曲 key 定向回收，只有手动全清才清目录；音频线程时间轴必须是「渲染 PTS − 渲染器流偏移」（`VocalAudioSink` 转发 `setOutputStreamOffsetUs`，Media3 初始偏移 10^12 微秒，直接用 PTS 会永久播原唱），下游 AudioSink 保留原始 PTS。改动这段链路时不要绕过 `VocalAudioSink`，也不要在音频线程读盘或装箱。
+- `VocalPcmDecoder.Session` 按歌曲独占解码器输入。FLAC 按绝对 PTS 定位，前向缺口留空，超过 4096 帧报错。Android 14 的 MP3 `MediaExtractor.seekTo` 在测试曲中产生了逐块变化的错位，因此 `Mp3FrameClock` 按已读压缩帧数生成时间戳，`Mp3PacketWindow` 复用最近 96 个包，每块结束释放读取句柄。`VocalDecodeWindow` 按绝对采样坐标对齐上下文和重采样。
+- `engine.dsp.VocalCutDsp` 仅保留作旧基线，已退出播放链。原带通中置相减的抵消深度受相位响应影响，6 kHz 以上曾提升约 2 dB。消声效果按真值分轨和分带能量评估，口径见 `workflow/261211-vocal-cut-compare.md`。
 - WebDAV 播放吞吐：`WebDavFs.RangeSource` 顺序读取必须复用同一响应，只有 seek 才重开；标签/封面/内嵌歌词读取用 `openRandomAccess(...).use { }` 读完即关。不要再退回「每次读取新发一次 Range」，也不要靠加大 `CachedSource` 块掩盖根因。
 - 播放磁盘缓存统一走 `PlaybackCache`（Media3 `SimpleCache` + `CacheDataSource`），上限与 LRU 规则只在 `engine.io.DiskCachePolicy`：默认 500MB、单曲大于上限不缓存、当前播放曲目不参与自动淘汰、手动清理保留当前曲目。缓存 key 由 `engine.io.SongCacheKey` 从 `ktv://song/{id}?load=&v=<size>x<modifiedMs>` 派生，忽略加载令牌。
 - 缓存写入所有权（当前实现，勿沿用旧描述）：播放器侧用**只读** `PlaybackCache.CacheReadDataSource`——命中已提交跨度就读盘并刷新 LRU 访问时间，缺数据时向 `PlaybackDemand` 登记**实际字节位置**并等待唯一 owner，结构上没有网络工厂，不再使用 `CacheDataSource`/`FLAG_BLOCK_ON_CACHE`、也不在 `prepare()` 前等 writer 就绪。`SongPrefetcher` 是唯一 writer，按"读者需求（已按已提交索引过滤）→ 补洞"选目标，一次响应只读一个连续空洞，`FLAG_ALLOW_CACHE_FRAGMENTATION` + **256KiB** 分片及时 commit。`lockWriteRange` 只在拿到 hole 时返回，取得 cached span 时**绝不** `releaseHoleSpan`。取消只经 `SourceCancellation` 中断底层网络（OkHttp `Call.cancel` / [已脱敏]B socket abort），禁止跨线程 `close` Media3 数据源。

@@ -398,7 +398,7 @@ fun KtvScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val vocalLabel = if (playback.vocalCut) "简易消人声" else "原唱"
+                    val vocalLabel = playback.vocalStatus
                     val nextLabel =
                         if (!isTouch) {
                             " · " + (next?.let { "下一首：${it.title}" } ?: "没有待唱歌曲")
@@ -531,7 +531,7 @@ fun KtvScreen(
                             )
                             CapsuleButton("下一首", vm.player::next)
                             CapsuleButton(
-                                label = if (playback.vocalCut) "恢复原唱" else "消人声",
+                                label = if (playback.vocalCut) "恢复原唱" else "AI 消人声",
                                 onClick = { vm.player.setVocalCut(!playback.vocalCut) },
                                 modifier = Modifier.widthIn(min = 84.dp),
                                 selected = playback.vocalCut,
@@ -605,6 +605,31 @@ fun KtvScreen(
                                     onClick = { vm.setShowTranslation(!settings.showTranslation) },
                                     modifier = Modifier.weight(1f),
                                     selected = settings.showTranslation,
+                                )
+                            }
+                            Text(
+                                text = playback.vocalStatus,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Palette.InkDim,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CapsuleButton(
+                                    label = "轻度 · 75%",
+                                    onClick = { vm.player.setVocalCutStrength(0.75f) },
+                                    modifier = Modifier.weight(1f),
+                                    selected = playback.vocalStrength == 0.75f,
+                                )
+                                CapsuleButton(
+                                    label = "标准 · 100%",
+                                    onClick = { vm.player.setVocalCutStrength(1f) },
+                                    modifier = Modifier.weight(1f),
+                                    selected = playback.vocalStrength == 1f,
                                 )
                             }
                             Row(

@@ -108,11 +108,5 @@ class Music2KtvApp :
     LanOwner {
     override val lanController: LanController get() = container.lan
     override val playbackEngine: PlaybackEngine get() = container.playback
-    lateinit var container: AppContainer
-        private set
-
-    override fun onCreate() {
-        super.onCreate()
-        container = AppContainer(this)
-    }
+    val container by lazy { AppContainer(this) }
 }
