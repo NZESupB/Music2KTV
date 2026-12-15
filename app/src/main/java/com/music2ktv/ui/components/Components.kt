@@ -30,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,8 +81,10 @@ fun rememberFocusOn(key: Any): FocusRequester {
     val requester = remember { FocusRequester() }
     val isTouch = LocalIsTouch.current
     val active = LocalPageActive.current
-    LaunchedEffect(key, isTouch, active) {
-        if (!isTouch && active) {
+    var mounted by remember { mutableStateOf(false) }
+    SideEffect { mounted = true }
+    LaunchedEffect(key, isTouch, active, mounted) {
+        if (!isTouch && active && mounted) {
             runCatching { requester.requestFocus() }
         }
     }

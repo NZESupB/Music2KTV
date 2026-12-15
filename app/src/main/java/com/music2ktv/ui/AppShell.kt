@@ -48,6 +48,8 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -219,9 +221,30 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                             Spacer(Modifier.width(if (isTouch) 12.dp else 20.dp))
                             Column(Modifier.weight(1f).fillMaxHeight()) {
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
+                                    val pickerActive = lastShellScreen == AppScreen.PICKER
+                                    Box(
+                                        Modifier
+                                            .fillMaxSize()
+                                            .then(if (pickerActive) Modifier else Modifier.blockFocusWhen(true))
+                                            .semantics {
+                                                if (!pickerActive) {
+                                                    hideFromAccessibility()
+                                                }
+                                            },
+                                    ) {
+                                        PickerScreen(vm, focusToken)
+                                    }
                                     AnimatedContent(
                                         targetState = lastShellScreen,
-                                        modifier = Modifier.fillMaxSize(),
+                                        modifier =
+                                            Modifier
+                                                .fillMaxSize()
+                                                .semantics {
+                                                    // 点歌页常驻于同层的独立图层，此处隐藏时它才是用户可见的页面
+                                                    if (pickerActive) {
+                                                        hideFromAccessibility()
+                                                    }
+                                                },
                                         transitionSpec = {
                                             if (!motionEnabled) {
                                                 EnterTransition.None togetherWith ExitTransition.None
@@ -253,7 +276,7 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                         CompositionLocalProvider(LocalPageActive provides pageActive) {
                                             Box(Modifier.fillMaxSize().blockFocusWhen(!pageActive)) {
                                                 when (page) {
-                                                    AppScreen.PICKER -> PickerScreen(vm, focusToken)
+                                                    AppScreen.PICKER -> Unit
                                                     AppScreen.QUEUE ->
                                                         QueueScreen(
                                                             vm,
