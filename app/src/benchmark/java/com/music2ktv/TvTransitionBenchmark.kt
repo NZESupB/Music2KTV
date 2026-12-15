@@ -194,8 +194,13 @@ class TvTransitionBenchmark {
         return children.firstNotNullOfOrNull { it.findNavItem(label) }
     }
 
+    // 常驻页面切走后只以 hideFromAccessibility 隐藏，文本仍留在语义树里：隐藏节点的整棵子树都不算可见。
     private fun SemanticsNode.texts(): List<String> =
-        config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } + children.flatMap { it.texts() }
+        if (config.getOrNull(SemanticsProperties.HideFromAccessibility) != null) {
+            emptyList()
+        } else {
+            config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } + children.flatMap { it.texts() }
+        }
 
     private fun List<Long>.format() = joinToString { String.format(Locale.ROOT, "%.3f", it / 1_000_000.0) }
 
