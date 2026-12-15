@@ -78,25 +78,16 @@ import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import com.music2ktv.ui.theme.tabularNumbers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 private val KEY_ROWS = listOf("ABCDEF", "GHIJKL", "MNOPQR", "STUVWX", "YZ0123", "456789")
 
-/**
- * 仅在 [active] 为 true 时收集 [Flow]，否则保持最后一次的值。
- * 页面常驻组合后 `WhileSubscribed` 无法靠离开组合停订阅，用它把收集绑到页面激活状态；
- * 值保存在 remember 的持有者中，重新激活继续收集 StateFlow 的最新值，扫描中的曲库更新不会丢。
- */
+/** 离页时保留最后一帧，停止订阅。重新激活时也遵守 Activity 的生命周期。 */
 @Composable
 private fun <T> Flow<T>.collectWhileActive(
     active: Boolean,
-    initial: T,
-): State<T> {
-    val holder = remember { mutableStateOf(initial) }
-    LaunchedEffect(this, active) {
-        if (active) collect { holder.value = it }
-    }
-    return holder
-}
+    initialValue: T,
+): State<T> = (if (active) this else emptyFlow()).collectAsStateWithLifecycle(initialValue = initialValue)
 
 /** 首字母、歌手及源内文件夹浏览；歌曲结果使用自适应多列网格并支持分页。 */
 @Composable
@@ -108,14 +99,14 @@ fun PickerScreen(
     val motionEnabled = LocalMotionEnabled.current
     val parentActive = LocalPageActive.current
     val firstKey = rememberFocusOn(focusToken)
-    val query by vm.query.collectWhileActive(parentActive, "")
-    val results by vm.results.collectWhileActive(parentActive, emptyList())
-    val queue by vm.queue.collectAsStateWithLifecycle()
-    val songCount by vm.songCount.collectWhileActive(parentActive, 0)
     val browse by vm.browse.collectAsStateWithLifecycle()
-    val artists by vm.artists.collectWhileActive(parentActive, emptyList())
-    val folders by vm.folders.collectWhileActive(parentActive, emptyList())
     val groups = browse.mode != BrowseMode.SEARCH && browse.artist == null && browse.folder == null
+    val query by vm.query.collectWhileActive(parentActive, "")
+    val results by vm.results.collectWhileActive(parentActive && !groups, emptyList())
+    val queue by vm.queue.collectWhileActive(parentActive, emptyList())
+    val songCount by vm.songCount.collectWhileActive(parentActive, 0)
+    val artists by vm.artists.collectWhileActive(parentActive && groups && browse.mode == BrowseMode.ARTIST, emptyList())
+    val folders by vm.folders.collectWhileActive(parentActive && groups && browse.mode == BrowseMode.FOLDER, emptyList())
     val inSubBrowse = browse.artist != null || browse.folder != null
     val handleBack: () -> Unit = {
         if (inSubBrowse) {

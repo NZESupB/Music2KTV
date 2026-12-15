@@ -9,6 +9,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusGroup
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,7 +30,7 @@ val LocalMotionEnabled = staticCompositionLocalOf { true }
  * 标记当前页面/浮层分支是否处于激活目标态（非退场过渡中）。
  * [com.music2ktv.ui.components.rememberFocusOn] 仅在此为 true 时请求焦点，防止退场页抢焦点。
  */
-val LocalPageActive = staticCompositionLocalOf { true }
+val LocalPageActive = compositionLocalOf { true }
 
 /** 全站克制、短时长的合成层动效令牌。 */
 object MotionTokens {

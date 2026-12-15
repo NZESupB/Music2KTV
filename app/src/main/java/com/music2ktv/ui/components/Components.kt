@@ -30,12 +30,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -69,6 +70,7 @@ import com.music2ktv.ui.motion.MotionTokens
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 /** 按钮尺寸阶梯：列表行内/步进用 [Compact]，主操作/标题栏/对话框/控制条用 [Regular]。 */
 enum class ButtonSize { Compact, Regular }
@@ -82,23 +84,17 @@ fun rememberFocusOn(key: Any): FocusRequester {
     val requester = remember { FocusRequester() }
     val isTouch = LocalIsTouch.current
     val active = LocalPageActive.current
-    var mounted by remember { mutableStateOf(false) }
-    SideEffect { mounted = true }
-    LaunchedEffect(key, isTouch, active, mounted) {
-        if (!isTouch && active && mounted) {
-            // 页面切换时退场页在过渡结束后才销毁，销毁会把焦点交还侧栏；在过渡窗口内有界重述目标焦点，
-            // 而不是只发一次请求就被覆盖。窗口按页面最长退场时长（约 130ms）留余量。
-            repeat(FOCUS_REASSERT_FRAMES) {
-                runCatching { requester.requestFocus() }
-                withFrameNanos { }
-            }
+    val window = LocalWindowInfo.current
+    LaunchedEffect(key, isTouch, active) {
+        if (!isTouch && active) {
+            // 等待 BoxWithConstraints 等完成子组合与放置，只交接一次，避免抢回用户刚移走的焦点。
+            snapshotFlow { window.isWindowFocused }.first { it }
+            withFrameNanos { }
+            requester.requestFocus()
         }
     }
     return requester
 }
-
-/** 过渡窗口内重述焦点的帧数（16ms/帧，约 200ms，覆盖 130ms 退场加余量）。 */
-private const val FOCUS_REASSERT_FRAMES = 12
 
 /** 胶囊按钮：统一高度阶梯、单行防折行、语义强调与禁用态。 */
 @Composable
