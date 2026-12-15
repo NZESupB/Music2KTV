@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,11 +86,19 @@ fun rememberFocusOn(key: Any): FocusRequester {
     SideEffect { mounted = true }
     LaunchedEffect(key, isTouch, active, mounted) {
         if (!isTouch && active && mounted) {
-            runCatching { requester.requestFocus() }
+            // 页面切换时退场页在过渡结束后才销毁，销毁会把焦点交还侧栏；在过渡窗口内有界重述目标焦点，
+            // 而不是只发一次请求就被覆盖。窗口按页面最长退场时长（约 130ms）留余量。
+            repeat(FOCUS_REASSERT_FRAMES) {
+                runCatching { requester.requestFocus() }
+                withFrameNanos { }
+            }
         }
     }
     return requester
 }
+
+/** 过渡窗口内重述焦点的帧数（16ms/帧，约 200ms，覆盖 130ms 退场加余量）。 */
+private const val FOCUS_REASSERT_FRAMES = 12
 
 /** 胶囊按钮：统一高度阶梯、单行防折行、语义强调与禁用态。 */
 @Composable

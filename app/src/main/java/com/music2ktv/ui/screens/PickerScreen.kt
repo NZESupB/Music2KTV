@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,8 +77,26 @@ import com.music2ktv.ui.motion.blockFocusWhen
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import com.music2ktv.ui.theme.tabularNumbers
+import kotlinx.coroutines.flow.Flow
 
 private val KEY_ROWS = listOf("ABCDEF", "GHIJKL", "MNOPQR", "STUVWX", "YZ0123", "456789")
+
+/**
+ * 仅在 [active] 为 true 时收集 [Flow]，否则保持最后一次的值。
+ * 页面常驻组合后 `WhileSubscribed` 无法靠离开组合停订阅，用它把收集绑到页面激活状态；
+ * 值保存在 remember 的持有者中，重新激活继续收集 StateFlow 的最新值，扫描中的曲库更新不会丢。
+ */
+@Composable
+private fun <T> Flow<T>.collectWhileActive(
+    active: Boolean,
+    initial: T,
+): State<T> {
+    val holder = remember { mutableStateOf(initial) }
+    LaunchedEffect(this, active) {
+        if (active) collect { holder.value = it }
+    }
+    return holder
+}
 
 /** 首字母、歌手及源内文件夹浏览；歌曲结果使用自适应多列网格并支持分页。 */
 @Composable
@@ -89,13 +108,13 @@ fun PickerScreen(
     val motionEnabled = LocalMotionEnabled.current
     val parentActive = LocalPageActive.current
     val firstKey = rememberFocusOn(focusToken)
-    val query by vm.query.collectAsStateWithLifecycle()
-    val results by vm.results.collectAsStateWithLifecycle()
+    val query by vm.query.collectWhileActive(parentActive, "")
+    val results by vm.results.collectWhileActive(parentActive, emptyList())
     val queue by vm.queue.collectAsStateWithLifecycle()
-    val songCount by vm.songCount.collectAsStateWithLifecycle()
+    val songCount by vm.songCount.collectWhileActive(parentActive, 0)
     val browse by vm.browse.collectAsStateWithLifecycle()
-    val artists by vm.artists.collectAsStateWithLifecycle()
-    val folders by vm.folders.collectAsStateWithLifecycle()
+    val artists by vm.artists.collectWhileActive(parentActive, emptyList())
+    val folders by vm.folders.collectWhileActive(parentActive, emptyList())
     val groups = browse.mode != BrowseMode.SEARCH && browse.artist == null && browse.folder == null
     val inSubBrowse = browse.artist != null || browse.folder != null
     val handleBack: () -> Unit = {
@@ -104,6 +123,7 @@ fun PickerScreen(
             vm.browseMode(browse.mode)
         }
     }
+    // 只在子浏览状态下激活返回处理，避免抢走其他页面的系统返回
     BackHandler(enabled = parentActive && inSubBrowse) { handleBack() }
 
     val imeOpen = isTouch && WindowInsets.ime.getBottom(LocalDensity.current) > 0

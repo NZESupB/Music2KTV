@@ -13,6 +13,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +48,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
@@ -221,10 +223,25 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                             Spacer(Modifier.width(if (isTouch) 12.dp else 20.dp))
                             Column(Modifier.weight(1f).fillMaxHeight()) {
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    val pickerActive = lastShellScreen == AppScreen.PICKER
+                                    val pickerActive =
+                                        shellActive && lastShellScreen == AppScreen.PICKER && !showUpdateDialog
+                                    // 点歌页常驻组合以保住 Lazy 列表与搜索状态；非激活时整层 alpha 归零不参与绘制、
+                                    // 阻断焦点并隐藏语义，另用一层触屏防护吞掉穿透点击，确保切走后既不可见也不可触摸。
+                                    val pickerAlpha by
+                                        animateFloatAsState(
+                                            targetValue = if (pickerActive) 1f else 0f,
+                                            animationSpec =
+                                                MotionTokens.tweenSpec(
+                                                    baseMs = if (pickerActive) MotionTokens.MEDIUM_MS else 130,
+                                                    easing = if (pickerActive) MotionTokens.Decelerate else MotionTokens.Accelerate,
+                                                    enabled = motionEnabled,
+                                                ),
+                                            label = "pickerVisibility",
+                                        )
                                     Box(
                                         Modifier
                                             .fillMaxSize()
+                                            .graphicsLayer { alpha = pickerAlpha }
                                             .then(if (pickerActive) Modifier else Modifier.blockFocusWhen(true))
                                             .semantics {
                                                 if (!pickerActive) {
@@ -232,19 +249,22 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                                 }
                                             },
                                     ) {
-                                        PickerScreen(vm, focusToken)
+                                        CompositionLocalProvider(LocalPageActive provides pickerActive) {
+                                            PickerScreen(vm, focusToken)
+                                        }
+                                    }
+                                    // 触屏下点歌页非激活时罩一层无视觉、吞点击的防护，避免空白处触穿透到常驻层；
+                                    // 遥控器输入已由 blockFocusWhen 阻断焦点，无需该层
+                                    if (!pickerActive && isTouch) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .pointerInput(Unit) { detectTapGestures { } },
+                                        )
                                     }
                                     AnimatedContent(
                                         targetState = lastShellScreen,
-                                        modifier =
-                                            Modifier
-                                                .fillMaxSize()
-                                                .semantics {
-                                                    // 点歌页常驻于同层的独立图层，此处隐藏时它才是用户可见的页面
-                                                    if (pickerActive) {
-                                                        hideFromAccessibility()
-                                                    }
-                                                },
+                                        modifier = Modifier.fillMaxSize(),
                                         transitionSpec = {
                                             if (!motionEnabled) {
                                                 EnterTransition.None togetherWith ExitTransition.None

@@ -107,16 +107,22 @@ class TvTransitionBenchmark {
         }
     }
 
-    private fun cycle(): List<Sample> = roundTrip("已点 8", "+ 继续点歌") + roundTrip("设置", "界面与背景动画")
+    private fun cycle(): List<Sample> =
+        roundTrip("已点 8", "+ 继续点歌", mainAction = "+ 继续点歌") + roundTrip("设置", "界面与背景动画", mainAction = "已开启")
 
     private fun roundTrip(
         destination: String,
         target: String,
+        mainAction: String,
     ): List<Sample> {
         val enter = navigate(destination)
         checkPage(target, absent = "首字母搜索")
+        // 切换后的主操作应拿到焦点，而不是停留在侧栏（常见于切页后焦点未转移的回归）
+        check(hasFocused(mainAction)) { "切页后主操作未聚焦：$mainAction" }
         val back = navigate("点歌")
         checkPage("首字母搜索", "夏夜的风 001", absent = target)
+        // 返回点歌后焦点应回到搜索模式按钮（主操作），不是侧栏
+        check(hasFocused("首字母")) { "返回点歌后搜索未聚焦" }
         return listOf(enter, back)
     }
 
@@ -201,6 +207,23 @@ class TvTransitionBenchmark {
         } else {
             config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } + children.flatMap { it.texts() }
         }
+
+    private fun hasFocused(label: String): Boolean {
+        val root = checkNotNull(activity.window.decorView.composeRoot()).semanticsOwner.unmergedRootSemanticsNode
+        return root.findFocusedByText(label) != null
+    }
+
+    // 焦点属性通常挂在文本的祖先按钮节点上，与 findNavItem 一样沿父链查找。
+    private fun SemanticsNode.findFocusedByText(label: String): SemanticsNode? {
+        if (config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == label }) {
+            var node: SemanticsNode? = this
+            while (node != null) {
+                if (node.config.getOrNull(SemanticsProperties.Focused) == true) return node
+                node = node.parent
+            }
+        }
+        return children.firstNotNullOfOrNull { it.findFocusedByText(label) }
+    }
 
     private fun List<Long>.format() = joinToString { String.format(Locale.ROOT, "%.3f", it / 1_000_000.0) }
 
