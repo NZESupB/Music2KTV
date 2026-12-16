@@ -25,6 +25,7 @@ fun PairingQr(
     modifier: Modifier = Modifier,
 ) {
     val image by produceState<ImageBitmap?>(null, url) {
+        value = null
         value =
             withContext(Dispatchers.Default) {
                 val matrix =

@@ -301,12 +301,19 @@ class MainViewModel(
         _query.value = normalizeQuery(text)
     }
 
-    fun typeKey(key: Char) = setQuery(_query.value + key)
-
-    fun deleteKey() {
-        _browse.value = _browse.value.copy(page = 0)
-        _query.value = _query.value.dropLast(1)
-    }
+    fun tvSongs(
+        query: String,
+        selection: BrowseSelection,
+        pageSize: Int,
+    ): Flow<List<SongRow>> =
+        app.library.search(
+            query,
+            pageSize + 1,
+            selection.page * pageSize,
+            selection.artist,
+            selection.folder?.sourceId,
+            selection.folder?.let { if (it.path.isEmpty()) "" else "${it.path}/" },
+        )
 
     fun clearQuery() {
         _browse.value = _browse.value.copy(page = 0)
@@ -315,14 +322,18 @@ class MainViewModel(
 
     fun enqueue(song: SongRow) =
         viewModelScope.launch {
-            val position = app.library.enqueue(song.id)
-            toast("已点「${song.title}」· 排在第 $position 位")
+            try {
+                val position = app.library.enqueue(song.id)
+                toast("已点「${song.title}」· 排在第 $position 位")
+            } catch (error: android.database.sqlite.SQLiteException) {
+                toast("点歌失败，请检查曲库 · ${error.javaClass.simpleName}")
+            }
         }
 
     fun moveToTop(item: QueueRow) =
         viewModelScope.launch {
             app.library.moveToTop(item.queueId)
-            toast("「${item.title}」已置顶")
+            toast("「${item.title}」已排到下一首")
         }
 
     fun removeFromQueue(item: QueueRow) =

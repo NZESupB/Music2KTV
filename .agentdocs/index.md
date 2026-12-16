@@ -10,6 +10,7 @@
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
 
 ## 已归档任务
+`workflow/done/261216-list-picker.md` - 电视顶栏与单列点歌、手机扫码和排位语义；原生手机仍使用侧栏与网格。
 `workflow/done/261214-tv-transitions.md` - v0.5.1（versionCode=9）点歌页保留组合、退场停止放置、分类按需订阅。含切页基准、焦点与触控回归及 A55 真机验收边界。
 `workflow/done/261106-music2ktv-mvp.md` - MVP Phase 0–8 本地实施与验收记录、关键修复及实体硬件验证边界
 `workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界，v0.2.0 已发布
@@ -55,7 +56,7 @@
 - MVP 功能和本地 Phase 8 交付已完成：歌手/目录浏览、TV/手机联调、Room 迁移、三源 MP3/FLAC 播放与压缩 Release 验证通过；最终 engine 74 + data 42 + app 4 项测试。README.md 为用户指南，THIRD_PARTY_NOTICES.md 与 docs/ 为许可资料。实体 TV/API24、USB/麦克风、真实手机触控及低端 GPU 性能未验收。
 - 生产文件系统统一由 `SourceRepository.openFs(config)` 实例方法创建，调用方负责关闭；本地权限判断复用 `StorageVolumes.hasAccess`，撤权时扫描必须报错并保留曲库。
 - OkHttp 使用 5.3.2 以兼容当前 compileSdk；不要直接升级到要求更高 SDK 的版本。
-- TV 页面只在侧栏按 OK 时切换；删除/置顶会移除焦点节点时，操作前先显式移动焦点。数据源文本输入按 OK 进入编辑。
+- TV 页面在顶栏或分类按 OK 时切换，歌曲行左右直达搜索与队列；删除/置顶会移除焦点节点时，操作前先显式移动焦点。数据源文本输入按 OK 进入编辑。
 - 播放栈固定 Media3 1.9.0 + Jellyfin FFmpeg 1.9.0+1，POM 版本已对齐；扩展 GPLv3 许可需随发布说明。
 - 手机端资源位于 app/src/main/assets/phone/，API 统一接入共享仓库；配对 Token 仅在内存中，二维码通过 fragment 传递，重置配对立即撤销旧 Token。
 - 返听使用 AudioRecord/AudioTrack，仅应用前台运行，默认关闭、不保存启用状态；DSP 轻混响在 engine.MonitorDsp，实体设备延迟尚未验证。

@@ -46,6 +46,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowEnvironment
 import java.io.File
 import java.time.Duration
@@ -123,8 +124,8 @@ class TvTransitionBenchmark {
             "Android TV API 34，窗口 ${decor.width}×${decor.height}px @ ${decor.resources.displayMetrics.densityDpi}dpi；" +
                 "240 首样例曲，8 首队列，动画开启，预热 5 轮、统计 9 轮、400ms（25 步）采样窗口",
         )
-        checkFocus("首字母")
-        checkPage("输入歌名或歌手首字母", "已点 8 首", "夏夜的风 001")
+        checkFocus("夏夜的风 001")
+        checkPage("首字母搜索", "查看已点  ›", "夏夜的风 001", "✓ 第 1 位")
         repeat(5) { cycle() }
         val runs = List(9) { cycle() }
         listOf("点歌→已点", "已点→点歌", "点歌→设置", "设置→点歌").forEachIndexed { index, label ->
@@ -137,8 +138,23 @@ class TvTransitionBenchmark {
     }
 
     private fun checkPickerNavigation(app: Music2KtvApp) {
-        checkFocus("首字母")
-        val picker = item("首字母").layoutInfo
+        checkFocus("夏夜的风 001")
+        val picker = item("首字母搜索").layoutInfo
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        advance(4)
+        checkFocus("夏夜的风 010")
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        advance(4)
+        checkFocus("首字母搜索")
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        advance(4)
+        checkFocus("夏夜的风 010")
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        advance(4)
+        checkFocus("查看已点  ›")
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        advance(4)
+        checkFocus("手机点歌")
         val top = item("歌手").boundsInRoot.top
         select("已点 8", steps = 4)
         check(picker.isPlaced) { "点歌页没有淡出过渡" }
@@ -151,7 +167,7 @@ class TvTransitionBenchmark {
         advance(4)
         check(item("歌手").boundsInRoot.top > top) { "点歌页缺少入场位移" }
         advance(21)
-        checkFocus("首字母")
+        checkFocus("夏夜的风 010")
         check(item("歌手").boundsInRoot.top == top)
 
         // 关闭动画后首帧直切，歌手和文件夹的子浏览都只在第二次返回时退出。
@@ -163,7 +179,10 @@ class TvTransitionBenchmark {
         )) {
             select(mode)
             select(row)
-            checkPage(detail, "返回分类")
+            val selectedSong = if (mode == "歌手") "夏夜的风 100" else "夏夜的风 108"
+            awaitUi("进入分类详情") { detail in pageTexts() && selectedSong in pageTexts() }
+            advance(4)
+            checkFocus(selectedSong)
             select("设置", steps = 1)
             check(!picker.isPlaced) { "关闭动画后点歌页仍在绘制" }
             advance(3)
@@ -171,17 +190,19 @@ class TvTransitionBenchmark {
             activity.onBackPressedDispatcher.onBackPressed()
             advance(4)
             check(picker.isPlaced && item("歌手").boundsInRoot.top == top) { "关闭动画后点歌页未直接回到原位" }
-            checkPage(detail, "返回分类", absent = "界面与背景动画")
-            checkFocus("首字母")
+            checkPage(detail, selectedSong, absent = "界面与背景动画")
+            checkFocus(selectedSong)
             activity.onBackPressedDispatcher.onBackPressed()
             advance(4)
-            checkPage(row, absent = "返回分类")
+            awaitUi("回到分类列表") { row in pageTexts() }
+            advance(4)
+            checkFocus(row)
         }
     }
 
     private fun checkScanWhileAway(app: Music2KtvApp) {
         app.container.preferences.animations(true)
-        select("首字母")
+        select("全部歌曲")
         val vm = ViewModelProvider(activity, MainViewModel.Factory)[MainViewModel::class.java]
         select("歌手")
         checkPage("选择歌手 · 20 位")
@@ -203,24 +224,18 @@ class TvTransitionBenchmark {
             advance(12)
             val inactiveCounts = listOf(vm.songCount.value, vm.artists.value.size, vm.folders.value.size)
             check(inactiveCounts == listOf(240, 20, 12)) { "离页后曲库仍刷新或未建立初始快照：$inactiveCounts" }
-            check(
-                vm.results.value
-                    .first()
-                    .title == "夏夜的风 001",
-            )
+            check(vm.results.value.isEmpty())
             checkFocus("已开启")
             activity.onBackPressedDispatcher.onBackPressed()
             awaitUi("更新文件夹列表") { "AA / 根目录" in pageTexts() }
             advance(12)
             checkPage("选择文件夹 · 13 个", "AA / 根目录")
-            checkFocus("首字母")
+            checkFocus("AA / 根目录")
             select("歌手")
             awaitUi("更新歌手列表") { "选择歌手 · 21 位" in pageTexts() && vm.artists.value.any { it.name == "AA" } }
-            select("首字母")
-            vm.setQuery("AA")
+            select("全部歌曲")
             awaitUi("更新搜索结果") {
-                val results = vm.results.value
-                results.singleOrNull()?.title == "AA" && "AA · AA" in pageTexts()
+                "AA" in pageTexts() && vm.songCount.value == 241
             }
             check(vm.songCount.value == 241)
         } finally {
@@ -273,14 +288,14 @@ class TvTransitionBenchmark {
         mainAction: String,
     ): List<Sample> {
         // 保存真实布局节点，独立于无障碍标记验证退场；所有断言都在计时窗口外。
-        val picker = item("首字母").layoutInfo
+        val picker = item("首字母搜索").layoutInfo
         val enter = select(destination)
         checkPage(target, absent = "首字母搜索")
         check(!picker.isPlaced) { "退场的点歌页仍参与布局绘制" }
         checkFocus(mainAction)
         val back = select("点歌")
         checkPage("首字母搜索", "夏夜的风 001", absent = target)
-        checkFocus("首字母")
+        checkFocus("夏夜的风 001")
         return listOf(enter, back)
     }
 
@@ -304,6 +319,19 @@ class TvTransitionBenchmark {
         label: String,
         steps: Int = 25,
     ): Sample {
+        if (label == "设置") {
+            select("更多")
+            val dialog = checkNotNull(ShadowDialog.getLatestDialog())
+            val root = checkNotNull(dialog.window).decorView
+            val owner = checkNotNull(root.composeRoot()).semanticsOwner
+            val settings = checkNotNull(owner.unmergedRootSemanticsNode.findItem(label))
+            check(settings.config[SemanticsActions.RequestFocus].action?.invoke() == true)
+            advance(4)
+            return advance(steps) {
+                dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER))
+                dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER))
+            }
+        }
         check(item(label).config[SemanticsActions.RequestFocus].action?.invoke() == true) { "无法聚焦：$label" }
         advance(12)
         checkFocus(label)

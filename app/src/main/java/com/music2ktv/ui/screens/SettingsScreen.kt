@@ -136,6 +136,15 @@ fun SettingsScreen(
                     size = ButtonSize.Compact,
                 )
             }
+            if (!isTouch) {
+                GlassSettingRow(label = "点歌界面主题", subtitle = "演唱时保留专辑氛围背景") {
+                    CapsuleButton(
+                        label = if (settings.lightTheme) "浅色" else "深色",
+                        onClick = { vm.preferences.lightTheme(!settings.lightTheme) },
+                        size = ButtonSize.Compact,
+                    )
+                }
+            }
             GlassSettingRow(
                 label = "手机点歌自动启动",
                 subtitle = "仅在服务未运行时于进入前台自动开启并生成配对码；关闭不停止当前会话，仅建议可信家庭局域网开启",

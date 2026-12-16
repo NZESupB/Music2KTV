@@ -80,8 +80,10 @@ enum class ButtonTone { Default, Accent, Danger }
 
 /** 返回一个 FocusRequester，并在非触屏模式且页面处于激活态时于 [key] 变化时请求焦点。 */
 @Composable
-fun rememberFocusOn(key: Any): FocusRequester {
-    val requester = remember { FocusRequester() }
+fun rememberFocusOn(
+    key: Any,
+    requester: FocusRequester = remember { FocusRequester() },
+): FocusRequester {
     val isTouch = LocalIsTouch.current
     val active = LocalPageActive.current
     val window = LocalWindowInfo.current
@@ -319,9 +321,11 @@ fun ToastHost(
     var lastMessage by remember { mutableStateOf<ToastMessage?>(null) }
     LaunchedEffect(message?.id) {
         if (message == null) return@LaunchedEffect
+        val remaining = 2_400L - (System.nanoTime() - message.id) / 1_000_000L
+        if (remaining <= 0) return@LaunchedEffect
         lastMessage = message
         visible = message
-        delay(2_400)
+        delay(remaining)
         visible = null
     }
 
@@ -352,7 +356,7 @@ fun ToastHost(
             Text(
                 text = shown.text,
                 style = MaterialTheme.typography.bodyMedium,
-                maxLines = 2,
+                maxLines = if (LocalIsTouch.current) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )

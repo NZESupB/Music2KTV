@@ -3,8 +3,10 @@ package com.music2ktv.ui.glass
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.runtime.Composable
@@ -60,6 +62,7 @@ fun GlassSurface(
     val motionEnabled = LocalMotionEnabled.current
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val hovered by interaction.collectIsHoveredAsState()
     var pressed by remember { mutableStateOf(false) }
     val currentOnClick by rememberUpdatedState(onClick)
     val currentEnabled by rememberUpdatedState(enabled)
@@ -81,7 +84,7 @@ fun GlassSurface(
                 ),
             label = "glassScale",
         )
-    val targetFocusFill = if ((!isTouch && focused) || selected) 1f else 0f
+    val targetFocusFill = if ((!isTouch && focused) || selected || (enabled && hovered)) 1f else 0f
     val focusFillState =
         animateFloatAsState(
             targetValue = targetFocusFill,
@@ -126,7 +129,7 @@ fun GlassSurface(
 
     Surface(
         onClick = { if (currentEnabled) currentOnClick() },
-        modifier = modifier.then(visualModifier).then(touchModifier),
+        modifier = modifier.then(visualModifier).then(touchModifier).hoverable(interaction, enabled),
         shape = ClickableSurfaceDefaults.shape(style.shape),
         colors =
             ClickableSurfaceDefaults.colors(

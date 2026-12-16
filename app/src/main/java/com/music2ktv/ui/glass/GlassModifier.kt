@@ -28,6 +28,7 @@ import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.IntOffset
 import com.music2ktv.engine.image.ImageFilters
+import com.music2ktv.ui.theme.LocalLightTheme
 import kotlin.math.roundToInt
 
 private val ALWAYS_FOCUSED: () -> Float = { 1f }
@@ -118,6 +119,7 @@ private class GlassNode(
         }
         val backdrop = currentValueOf(LocalBackdrop)
         val fraction = focusedFraction().coerceIn(0f, 1f)
+        val light = currentValueOf(LocalLightTheme)
         val fillAlpha = style.fillAlpha + (style.focusedFillAlpha - style.fillAlpha) * fraction
         clipPath(path) {
             val image = backdrop?.blurred
@@ -130,7 +132,7 @@ private class GlassNode(
                     filterQuality = FilterQuality.Low,
                 )
             }
-            drawRect(Color.Black.copy(alpha = style.scrimAlpha))
+            drawRect((if (light) Color.White else Color.Black).copy(alpha = style.scrimAlpha))
             drawRect(style.tint.copy(alpha = fillAlpha))
             drawRect(gloss)
             drawRect(GrainTexture.brush, alpha = style.grainAlpha, blendMode = BlendMode.Overlay)

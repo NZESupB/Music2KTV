@@ -125,7 +125,12 @@ class RepositoryLanActions(
                     when (path.substringAfterLast('/')) {
                         "play" -> playback.start()
                         "pause" -> playback.togglePause()
-                        "next" -> playback.next()
+                        "next" -> {
+                            if ("queueId" in body && body.long("queueId") != playback.state.value.queueId) {
+                                throw LanApiException(Status.CONFLICT, "演唱曲目已变化，请重新确认。")
+                            }
+                            playback.next()
+                        }
                         "restart" -> playback.restart()
                         "seek" -> playback.seekBy(body.long("deltaMs").coerceIn(-30_000, 30_000))
                         "vocal" -> playback.setVocalCut(body["enabled"]?.jsonPrimitive?.booleanOrNull ?: !playback.state.value.vocalCut)

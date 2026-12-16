@@ -4,36 +4,75 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
   <meta name="theme-color" content="#100d23">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>Music2KTV · 手机点歌</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
+  <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.3"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="icon-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 1 1 16 0"/></symbol>
+    <symbol id="icon-music" viewBox="0 0 24 24"><path d="M9 17V5l12-2v12M9 9l12-2"/><ellipse cx="6" cy="18" rx="3" ry="2.7"/><ellipse cx="18" cy="16" rx="3" ry="2.7"/></symbol>
+    <symbol id="icon-queue" viewBox="0 0 24 24"><path d="M3 5h18M3 12h10M3 19h9M17 10v10l6-5z"/></symbol>
+    <symbol id="icon-control" viewBox="0 0 24 24"><path d="M3 7h8m5 0h5M3 17h5m5 0h8"/><circle cx="13.5" cy="7" r="2.5"/><circle cx="10.5" cy="17" r="2.5"/></symbol>
+    <symbol id="icon-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></symbol>
+    <symbol id="icon-play" viewBox="0 0 24 24"><path d="M6 3.5 21 12 6 20.5Z" fill="currentColor"/></symbol>
+    <symbol id="icon-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="4"/></symbol>
+    <symbol id="icon-qr" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h2v3h5v4M14 20v1M21 14h-1"/></symbol>
+    <symbol id="icon-wifi" viewBox="0 0 24 24"><path d="M2 8q10-9 20 0M5 12q7-6 14 0M9 16q3-3 6 0M12 20h.01"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M2 7V5a1 1 0 0 1 1-1h6l3 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 9h20"/></symbol>
+    <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M21 13a9 9 0 1 1-10-10 7.5 7.5 0 0 0 10 10Z"/></symbol>
+  </svg>
   <div class="app">
-    <header><div><span class="eyebrow">今晚，一起唱</span><h1>Music2KTV<span>手机点歌</span></h1></div><span id="connection" role="status">连接中</span></header>
-    <div id="pairing-error" class="notice" role="alert" hidden>请扫描电视「手机点歌」页的二维码进行配对。</div>
-    <section class="now glass" aria-label="正在演唱">
-      <span class="eyebrow">正在演唱</span><h2 id="now-title">还未开始</h2><p id="now-artist">在下方寻找今晚想唱的歌</p>
-      <div class="progress"><span id="time">00:00 / 00:00</span><span id="mode">原唱</span></div>
-      <div class="controls"><button data-control="pause" id="pause">播放 / 暂停</button><button data-control="next">下一首</button><button data-control="vocal">切换人声</button></div>
-      <button id="vocal-strength" class="vocal-strength" type="button">消人声强度</button>
+    <header><h1 id="page-title">Music2KTV</h1><span id="connection" role="status">连接中</span></header>
+    <section id="pairing-error" class="scroll" aria-live="polite">
+      <svg aria-hidden="true"><use id="connection-icon" href="#icon-wifi"/></svg>
+      <h2 id="connection-title">正在连接电视…</h2><p id="connection-detail"></p>
+      <button id="retry" class="primary" hidden>重试连接</button>
     </section>
-    <label class="nickname">点歌昵称<input id="nickname" maxlength="24" placeholder="你的昵称" autocomplete="nickname" enterkeyhint="done"></label>
-    <nav aria-label="手机功能" class="glass"><button data-tab="songs" aria-selected="true">点歌</button><button data-tab="queue" aria-selected="false">已点 <span id="queue-count">0</span></button><button data-tab="tools" aria-selected="false">控制</button><button data-tab="sources" aria-selected="false">数据源</button></nav>
-    <main>
+    <main hidden>
       <section id="songs" aria-label="搜索点歌">
-        <label class="search"><span>⌕</span><input id="query" type="search" placeholder="歌名 / 歌手 / 拼音首字母" maxlength="100" enterkeyhint="search" autocomplete="off"></label>
-        <div class="section-head"><h2>想唱就点</h2><span id="search-count"></span></div>
-        <div id="song-list" class="list"></div><button id="more" class="wide" hidden>加载更多</button>
+        <label class="search glass"><svg aria-hidden="true"><use href="#icon-search"/></svg><input id="query" type="search" aria-label="搜索歌曲" placeholder="歌名、歌手或拼音首字母" maxlength="100" enterkeyhint="search" autocomplete="off"></label>
+        <div class="section-head"><h2 id="search-count" aria-live="polite">全部歌曲</h2><button class="plain" data-nickname><svg aria-hidden="true"><use href="#icon-user"/></svg><span class="clip">昵称选填</span></button></div>
+        <div id="results" class="scroll">
+          <div id="song-list"></div><div id="search-status" role="status">正在加载曲库…</div>
+          <button id="load-more" class="wide" hidden>加载更多</button>
+        </div>
       </section>
-      <section id="queue" aria-label="已点歌曲" hidden><div class="section-head"><h2>今晚的歌单</h2><button id="queue-refresh">刷新</button></div><div id="queue-list" class="list"></div></section>
-      <section id="tools" aria-label="播放控制" hidden>
-        <h2>演唱控制</h2><div class="glass tool-card"><div class="controls"><button data-control="play">开始播放</button><button data-control="restart">从头重唱</button><button data-control="seek" data-delta="-5000">快退 5 秒</button><button data-control="seek" data-delta="5000">快进 5 秒</button></div></div>
-        <h2>歌词纠偏</h2><div class="glass tool-card"><p id="offset">偏移 0ms · 正值提前</p><div class="controls"><button data-control="offset" data-delta="-100">−100ms</button><button data-control="offset" data-delta="100">+100ms</button><button data-control="lyrics-next">换一个歌词</button><button data-control="lyrics-refresh">重新查找</button></div></div>
+      <section id="queue" aria-label="已点歌曲" hidden>
+        <div class="section-head"><h2 id="queue-title">已点</h2><span id="pending-count"></span><button class="plain" id="queue-refresh">刷新</button></div>
+        <div id="queue-list" class="scroll"></div>
       </section>
-      <section id="sources" aria-label="数据源设置" hidden>
-        <div class="section-head"><h2>数据源</h2><button id="sources-refresh">刷新</button></div><div id="source-list" class="list"></div>
+      <section id="tools" class="scroll" aria-label="播放控制" hidden>
+        <div id="empty-player" class="empty">队列为空<button class="primary" data-page="songs">去点歌</button></div>
+        <div id="player" hidden>
+          <div class="glass tool-card now">
+            <span id="now-cover" class="cover" aria-hidden="true"></span>
+            <h2 id="now-title"></h2><p id="now-artist"></p><p id="mode"></p>
+            <progress max="1" value="0" aria-label="演唱进度"></progress>
+            <div class="section-head"><span id="time"></span><span id="play-state"></span></div>
+            <div class="transport"><button data-control="restart">重唱</button><button data-control="pause" class="primary" id="pause">播放</button><button data-control="next">切歌</button></div>
+            <p id="next-title"></p>
+          </div>
+          <div class="glass tool-card controls">
+            <button data-control="seek" data-delta="-5000">快退 5 秒</button><button data-control="seek" data-delta="5000">快进 5 秒</button>
+            <button data-control="vocal">切换人声</button><button id="vocal-strength" data-control="vocal_strength">消人声强度</button>
+          </div>
+          <div class="glass tool-card"><h2>歌词纠偏</h2><p id="offset">偏移 0ms · 正值提前</p><div class="controls"><button data-control="offset" data-delta="-100">−100ms</button><button data-control="offset" data-delta="100">+100ms</button><button data-control="lyrics-next">换一个歌词</button><button data-control="lyrics-refresh">重新查找</button></div></div>
+        </div>
+      </section>
+      <section id="more" class="scroll" aria-label="更多" hidden>
+        <button class="glass option" data-nickname><svg aria-hidden="true"><use href="#icon-user"/></svg>点歌昵称<span class="clip">选填</span></button>
+        <button class="glass option" data-page="sources"><svg aria-hidden="true"><use href="#icon-folder"/></svg>数据源<span>添加与扫描</span></button>
+        <button class="glass option" id="theme"><svg aria-hidden="true"><use href="#icon-moon"/></svg>界面主题<span id="theme-name">深色</span></button>
+        <button class="glass option" id="help"><svg aria-hidden="true"><use href="#icon-wifi"/></svg>连接帮助<span>同一局域网</span></button>
+        <p>仅在可信的家庭网络中使用。需要断开其他手机时，请在电视上重置配对。</p>
+      </section>
+      <section id="sources" class="scroll" aria-label="数据源设置" hidden>
+        <div class="section-head"><button data-page="more">‹ 返回更多</button><button id="sources-refresh">刷新</button></div>
+        <p>手机和电视之间使用明文 HTTP。仅在可信局域网中填写数据源信息。</p>
+        <div id="source-list" aria-live="polite"></div>
         <form id="source-form" class="glass tool-card"><h2>添加数据源</h2>
           <label>名称<input name="name" required maxlength="80" placeholder="例如：家里的 NAS"></label>
           <label>类型<select name="type" id="source-type"><option value="webdav">WebDAV 网盘</option><option value="smb">SMB 局域网共享</option><option value="local">电视本地 / U 盘</option></select></label>
@@ -49,8 +88,31 @@
         </form>
       </section>
     </main>
-    <footer>和电视同一个局域网，就能把喜欢的歌送上大屏。</footer>
+    <footer hidden>
+      <div id="playbar" class="glass" hidden>
+        <button class="plain" data-page="tools" aria-label="打开播放控制">
+          <span class="cover" id="bar-cover" aria-hidden="true"></span>
+          <span class="song-info"><strong class="clip" id="bar-title"></strong><span class="clip" id="bar-status"></span></span>
+        </button>
+        <button class="circle" data-control="pause" id="bar-pause" aria-label="播放"><svg aria-hidden="true"><use href="#icon-play"/></svg></button>
+        <progress max="1" value="0" aria-label="演唱进度"></progress>
+      </div>
+      <nav aria-label="手机功能">
+        <button data-tab="songs" aria-current="page"><svg aria-hidden="true"><use href="#icon-music"/></svg>点歌</button>
+        <button data-tab="queue"><svg aria-hidden="true"><use href="#icon-queue"/></svg>已点<span id="queue-count">0</span></button>
+        <button data-tab="tools"><svg aria-hidden="true"><use href="#icon-control"/></svg>控制</button>
+        <button data-tab="more"><svg aria-hidden="true"><use href="#icon-more"/></svg>更多</button>
+      </nav>
+    </footer>
   </div>
+  <dialog id="sheet" aria-labelledby="sheet-title" aria-describedby="sheet-detail">
+    <form method="dialog">
+      <h2 id="sheet-title"></h2>
+      <input id="nickname" maxlength="24" aria-label="点歌昵称" placeholder="选填，如小鹿" autocomplete="nickname" enterkeyhint="done" hidden>
+      <p id="sheet-detail"></p>
+      <div class="transport"><button value="cancel" id="cancel" type="button">取消</button><button value="ok" id="confirm" class="primary">完成</button></div>
+    </form>
+  </dialog>
   <div id="toast" class="toast glass" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

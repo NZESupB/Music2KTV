@@ -1,6 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+const all = (selector) => document.querySelectorAll(selector);
 const readStorage = (storage, key) => { try { return window[storage].getItem(key) || ""; } catch { return ""; } };
 const saveStorage = (storage, key, value) => { try { window[storage].setItem(key, value); } catch { /* 浏览器禁用存储时，本次页面仍可操作。 */ } };
 const fragmentToken = new URLSearchParams(location.hash.slice(1)).get("token");
@@ -9,9 +10,14 @@ if (fragmentToken) {
   saveStorage("sessionStorage", "ktv-pairing", fragmentToken);
   history.replaceState(null, "", location.pathname);
 }
-$("nickname").value = readStorage("localStorage", "ktv-nickname");
-$("nickname").addEventListener("input", () => saveStorage("localStorage", "ktv-nickname", $("nickname").value));
-let toastTimer, queryTimer, searchGeneration = 0, songs = [], queueSnapshot = "";
+
+const pages = { songs: "手机点歌", queue: "演唱队列", tools: "播放控制", more: "更多", sources: "数据源" };
+const pageSize = 100;
+let nickname = readStorage("localStorage", "ktv-nickname").slice(0, 24);
+let page = "songs", connected = false, busy = false;
+let state = {}, queue = [], queueSnapshot = "", positions = new Map();
+let toastTimer, queryTimer, pollTimer, refreshGeneration = 0, searchGeneration = 0;
+let songCount = 0, libraryLoaded = false, reloadLibrary = false;
 
 function notify(message) {
   clearTimeout(toastTimer);
@@ -19,58 +25,117 @@ function notify(message) {
   $("toast").hidden = false;
   toastTimer = setTimeout(() => { $("toast").hidden = true; }, 3200);
 }
-function connection(ok, message) {
-  $("connection").textContent = message || (ok ? "已连接电视" : "连接中断");
-  $("connection").classList.toggle("offline", !ok);
+
+function connection(status, detail) {
+  connected = status === "online";
+  document.querySelector("main").hidden = !connected;
+  document.querySelector("footer").hidden = !connected;
+  $("pairing-error").hidden = connected;
+  $("page-title").textContent = connected ? pages[page] : "Music2KTV";
+  $("connection").classList.toggle("offline", !connected);
+  if (connected) {
+    $("connection").textContent = "已连接电视";
+    return;
+  }
+  if ($("sheet").open) $("sheet").close("cancel");
+  const offline = status === "offline";
+  $("retry").hidden = !offline;
+  $("connection-icon").setAttribute("href", offline ? "#icon-wifi" : "#icon-qr");
+  $("connection").textContent = offline ? "连接中断" : status === "expired" ? "配对失效" : "等待扫码";
+  $("connection-title").textContent = offline ? "暂时连不上电视" : status === "expired" ? "请重新扫码" : "扫描电视二维码";
+  $("connection-detail").textContent = detail;
 }
+
 async function api(path, method = "GET", body) {
   if (!token) throw new Error("请重新扫描电视二维码配对");
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 35000);
+  const timer = setTimeout(() => abort.abort(), method === "GET" ? 10000 : 35000);
   try {
     const response = await fetch("/api/" + path, {
       method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body), signal: abort.signal, cache: "no-store",
     });
-    const result = await response.json();
     if (response.status === 401) {
       token = "";
       saveStorage("sessionStorage", "ktv-pairing", "");
-      $("pairing-error").hidden = false;
-      connection(false, "请重新扫码");
+      const message = "配对已失效，请重新扫描电视二维码。";
+      connection("expired", message);
+      throw new Error(message);
     }
-    if (!response.ok) throw new Error(result.error || "请求失败");
-    connection(true);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "请求失败，请稍后重试");
     return result;
   } catch (error) {
-    if (error.name === "AbortError" || error instanceof TypeError) {
-      connection(false);
-      throw new Error("无法连接电视，请检查网络或服务是否开启");
+    if (error.name === "AbortError" || error instanceof TypeError || error instanceof SyntaxError) {
+      const message = "请检查手机和电视是否在同一局域网，并确认电视上的手机点歌仍然开启。";
+      if (token) connection("offline", message);
+      throw new Error(method === "GET" ? message : "操作结果未知，重新连接后请先核对电视状态。");
     }
     throw error;
   } finally { clearTimeout(timer); }
 }
-async function act(button, task) {
-  if (button.disabled) return;
-  button.disabled = true;
-  try { await task(); } catch (error) { notify(error.message); } finally { button.disabled = false; }
-}
+
 function element(tag, text, className) {
   const node = document.createElement(tag);
   if (text != null) node.textContent = text;
   if (className) node.className = className;
   return node;
 }
-function button(text, action) {
-  const node = element("button", text);
+
+function button(text, action, className) {
+  const node = element("button", text, className);
   node.type = "button";
-  node.addEventListener("click", () => act(node, action));
+  node.addEventListener("click", action);
   return node;
 }
+
+function sheet(title, detail, ok, edit = false, info = false) {
+  const dialog = $("sheet");
+  $("sheet-title").textContent = title;
+  $("sheet-detail").textContent = detail;
+  $("nickname").hidden = !edit;
+  $("nickname").value = nickname;
+  $("cancel").hidden = info;
+  $("confirm").textContent = ok;
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  $(edit ? "nickname" : info ? "confirm" : "cancel").focus();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+  });
+}
+$("cancel").addEventListener("click", () => $("sheet").close("cancel"));
+$("confirm").addEventListener("click", () => $("sheet").close("ok"));
+
+function updateNickname() {
+  all("[data-nickname] span").forEach((label) => { label.textContent = nickname || "昵称选填"; });
+}
+all("[data-nickname]").forEach((node) => node.addEventListener("click", async () => {
+  if (await sheet("点歌昵称", "只用于标注接下来点的歌，其他人也能看到。", "完成", true)) {
+    nickname = $("nickname").value.trim();
+    saveStorage("localStorage", "ktv-nickname", nickname);
+    updateNickname();
+  }
+}));
+updateNickname();
+
+function setTheme(light) {
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+  $("theme-name").textContent = light ? "浅色" : "深色";
+  document.querySelector('meta[name="theme-color"]').content = light ? "#f4f1fb" : "#100d23";
+}
+setTheme(readStorage("localStorage", "ktv-theme") === "light");
+$("theme").addEventListener("click", () => {
+  setTheme(document.documentElement.dataset.theme !== "light");
+  saveStorage("localStorage", "ktv-theme", document.documentElement.dataset.theme);
+});
+$("help").addEventListener("click", () => sheet("连接帮助", "手机和电视请连接同一局域网。换网后如果无法连接，请在电视上打开「手机点歌」，确认服务已开启，再扫描当前二维码。", "知道了", false, true));
+
 function time(ms) {
   const seconds = Math.floor(Math.max(0, ms || 0) / 1000);
   return String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
 }
+
 function formatSpeed(bps) {
   if (bps === null || bps === undefined) return "";
   if (bps <= 0) return "0 KB/s";
@@ -78,119 +143,309 @@ function formatSpeed(bps) {
   if (bps >= 10 * 1024) return Math.round(bps / 1024) + " KB/s";
   return Math.max(0.1, bps / 1024).toFixed(1) + " KB/s";
 }
-// 持续下载状态：与原生端 DownloadProgress 一致——先判完整缓存，再看速率。
-// null 表示没有下载会话（本地曲目等），0 表示有会话但此刻无传输。
+
 function downloadStatus(state) {
-  if (state.downloadError) return { text: "缓存未完成 · " + state.downloadError, warn: true };
-  // 完整缓存必须优先：此时 downloadBytesPerSec 已经为 null（没有网络会话），
-  // 若先判速率会把“已缓存”整条吞掉，用户看到的是没有任何下载提示。
-  if (state.songBytes > 0 && state.cachedBytes >= state.songBytes) return { text: "已缓存", warn: false };
-  var speed = formatSpeed(state.downloadBytesPerSec);
-  if (!speed) return null;
-  return { text: "下载 " + speed, warn: false };
-}
-function songRow(song, detail) {
-  const row = element("article", null, "song glass");
-  const cover = element("span", "♪", "cover");
-  cover.setAttribute("aria-hidden", "true");
-  const info = element("div", null, "song-info");
-  info.append(element("h3", song.title), element("p", detail));
-  row.append(cover, info);
-  return row;
-}
-async function search(append = false) {
-  const generation = ++searchGeneration;
-  const offset = append ? songs.length : 0;
-  const rows = await api("songs?q=" + encodeURIComponent($("query").value.trim()) + "&limit=100&offset=" + offset);
-  if (generation !== searchGeneration) return;
-  songs = append ? songs.concat(rows) : rows;
-  $("song-list").replaceChildren();
-  $("search-count").textContent = "已显示 " + songs.length + " 首";
-  $("more").hidden = rows.length < 100;
-  if (!songs.length) $("song-list").append(element("p", "还没有匹配歌曲。试试拼音首字母，或到数据源中导入音乐。", "empty"));
-  for (const song of songs) {
-    const row = songRow(song, (song.artist || "未知歌手") + " · " + song.format + (song.hasLyrics ? " · 内嵌歌词" : ""));
-    row.append(button("+ 点歌", async () => {
-      const result = await api("queue", "POST", { songId: song.id, singer: $("nickname").value.trim() });
-      notify("已点《" + song.title + "》，排在第 " + result.position + " 位");
-      await refresh();
-    }));
-    $("song-list").append(row);
-  }
-}
-async function refresh() {
-  if (!token || document.hidden) return;
-  const [state, queue] = await Promise.all([api("state"), api("queue")]);
-  $("now-title").textContent = state.title || "还未开始";
-  const speedText = formatSpeed(state.downloadBytesPerSec);
-  const status = downloadStatus(state);
-  const base = state.error || (state.buffering ? (speedText ? "正在缓冲 · " + speedText : "正在缓冲…") : state.artist || "从曲库中点一首喜欢的歌");
-  $("now-artist").textContent = status ? base + " · " + status.text : base;
-  $("now-artist").className = status && status.warn ? "warn" : "";
-  $("pause").textContent = state.playing ? "暂停" : "播放";
-  // 下载、准备与失败均以播放器状态为准，不能仅凭偏好开关认定伴奏已经生效。
-  const vocalStatus = state.vocalStatus || (state.vocalCut ? "消人声准备中" : "原唱");
-  const strength = Number(state.vocalStrength);
-  const strengthLabel = state.vocalCut && (strength === 0.75 || strength === 1)
-    ? " · " + Math.round(strength * 100) + "%"
-    : "";
-  $("mode").textContent = vocalStatus + strengthLabel;
-  const shownStrength = strength === 0.75 || strength === 1 ? strength : 1;
-  const nextStrength = shownStrength === 1 ? 0.75 : 1;
-  $("vocal-strength").textContent = "消人声强度 · " + (shownStrength === 0.75 ? "轻度 75%" : "标准 100%");
-  $("vocal-strength").title = "切换为" + (nextStrength === 0.75 ? "轻度 75%" : "标准 100%");
-  $("vocal-strength").dataset.nextStrength = String(nextStrength);
-  $("time").textContent = time(state.positionMs) + " / " + time(state.durationMs);
-  $("offset").textContent = "偏移 " + state.lyricOffsetMs + "ms · 正值提前";
-  $("queue-count").textContent = queue.length;
-  const snapshot = JSON.stringify([queue, state.queueId]);
-  if (snapshot === queueSnapshot) return;
-  queueSnapshot = snapshot;
-  $("queue-list").replaceChildren();
-  if (!queue.length) $("queue-list").append(element("p", "歌单还空着，去点一首吧。", "empty"));
-  queue.forEach((song, index) => {
-    const current = song.id === state.queueId;
-    const row = songRow(song, (current ? "当前演唱 · " : "第 " + (index + 1) + " 首 · ") + (song.singer || "电视") + " 点");
-    const actions = element("div", null, "actions");
-    if (index > 0 && !current) actions.append(button("置顶", async () => { await api("queue/" + song.id + "/top", "POST", {}); await refresh(); }));
-    actions.append(button("移除", async () => {
-      if (current && !confirm("移除正在演唱的歌曲并进入下一首？")) return;
-      await api("queue/" + song.id, "DELETE"); await refresh();
-    }));
-    row.append(actions);
-    $("queue-list").append(row);
-  });
+  if (state.downloadError) return "缓存未完成 · " + state.downloadError;
+  if (state.songBytes > 0 && state.cachedBytes >= state.songBytes) return "已缓存";
+  const speed = formatSpeed(state.downloadBytesPerSec);
+  return speed ? "下载 " + speed : "";
 }
 
-document.querySelectorAll("[data-tab]").forEach((tab) => tab.addEventListener("click", () => {
-  document.querySelectorAll("main>section").forEach((section) => { section.hidden = section.id !== tab.dataset.tab; });
-  document.querySelectorAll("[data-tab]").forEach((item) => item.setAttribute("aria-selected", String(item === tab)));
-  const task = tab.dataset.tab === "sources" ? loadSources : refresh;
-  task().catch((error) => notify(error.message));
-}));
-document.querySelectorAll("[data-control]").forEach((node) => node.addEventListener("click", () => act(node, async () => {
-  const control = node.dataset.control;
-  if (control === "next" && !confirm("确定切换到下一首？")) return;
-  await api("control/" + control, "POST", node.dataset.delta ? { deltaMs: Number(node.dataset.delta) } : {});
+function setCover(node, id) {
+  node.className = "cover v" + (id % 6);
+}
+
+function songRow(song, detail) {
+  const row = element("article", null, "song");
+  const art = element("span");
+  setCover(art, song.songId ?? song.id);
+  art.setAttribute("aria-hidden", "true");
+  const info = element("div", null, "song-info");
+  info.append(element("h3", song.title), element("p", detail));
+  row.append(art, info);
+  return row;
+}
+
+function empty(text, label, action) {
+  const hint = element("div", text, "empty");
+  hint.append(button(label, action, "primary"));
+  return hint;
+}
+
+function markSong(node, position) {
+  const label = position ? `✓ 第 ${position} 位` : "＋ 点歌";
+  node.textContent = label;
+  node.classList.toggle("marked", Boolean(position));
+  node.setAttribute("aria-label", `${position ? "已点" : "点歌"} ${node.dataset.title}${position ? `，第 ${position} 位` : ""}`);
+}
+
+async function addSong(song, node) {
   await refresh();
-  if (control.startsWith("lyrics")) notify("已发送歌词更新请求");
-})));
+  const position = positions.get(song.id);
+  if (position && !await sheet("再点一次？", `《${song.title}》已经在第 ${position} 位。再次点歌会追加到队尾。`, "再点一次")) return;
+  const result = await api("queue", "POST", { songId: song.id, singer: nickname });
+  markSong(node, result.position);
+  notify(`已点《${song.title}》 · 第 ${result.position} 位`);
+  await refresh();
+}
+
+function songResult(song) {
+  const detail = [song.artist || "未知歌手", song.format, song.durationMs ? time(song.durationMs) : "", song.hasLyrics ? "歌词" : "", song.source].filter(Boolean).join(" · ");
+  const row = songRow(song, detail);
+  const node = button("", () => act(() => addSong(song, node)));
+  node.dataset.songId = song.id;
+  node.dataset.title = song.title;
+  markSong(node, positions.get(song.id));
+  row.append(node);
+  return row;
+}
+
+async function search(append = false) {
+  const generation = ++searchGeneration;
+  const query = $("query").value.trim();
+  const offset = append ? songCount : 0;
+  const status = $("search-status");
+  $("load-more").hidden = true;
+  status.hidden = false;
+  status.className = "";
+  status.textContent = append ? "正在加载更多…" : query ? "正在搜索…" : "正在加载曲库…";
+  if (!append) {
+    $("song-list").replaceChildren();
+    $("results").scrollTop = 0;
+    $("search-count").textContent = query ? "搜索结果" : "全部歌曲";
+    libraryLoaded = false;
+  }
+  try {
+    const rows = await api(`songs?q=${encodeURIComponent(query)}&limit=${pageSize}&offset=${offset}`);
+    if (generation !== searchGeneration) return;
+    songCount = offset + rows.length;
+    $("song-list").append(...rows.map(songResult));
+    if (query) $("search-count").textContent = `搜索结果 · ${songCount}${rows.length === pageSize ? "+" : ""} 首`;
+    status.hidden = true;
+    $("load-more").hidden = rows.length < pageSize;
+    if (!songCount) {
+      const noSongs = query ? empty("未找到歌曲，试试首字母", "清空搜索", () => {
+        $("query").value = "";
+        $("query").focus();
+        search();
+      }) : empty("曲库为空，请添加数据源或在扫描完成后刷新。", "添加数据源", () => showPage("sources"));
+      if (!query) noSongs.append(button("刷新曲库", () => search()));
+      $("song-list").append(noSongs);
+    }
+    libraryLoaded = true;
+  } catch (error) {
+    if (generation !== searchGeneration) return;
+    status.className = "error";
+    status.replaceChildren(empty(error.message, "重新加载", () => search(append)));
+  }
+}
+
 $("query").addEventListener("input", () => {
   clearTimeout(queryTimer);
   searchGeneration++;
-  queryTimer = setTimeout(() => search().catch((error) => notify(error.message)), 250);
+  libraryLoaded = false;
+  $("load-more").hidden = true;
+  $("song-list").replaceChildren();
+  $("search-status").hidden = false;
+  $("search-status").textContent = "正在搜索…";
+  queryTimer = setTimeout(() => search(), 250);
 });
-$("more").addEventListener("click", () => act($("more"), () => search(true)));
-$("queue-refresh").addEventListener("click", () => act($("queue-refresh"), refresh));
-$("vocal-strength").addEventListener("click", () => act($("vocal-strength"), async () => {
-  const strength = Number($("vocal-strength").dataset.nextStrength || "0.75");
-  await api("control/vocal_strength", "POST", { strength });
+$("load-more").addEventListener("click", () => search(true));
+
+function nextSong() {
+  return queue.find((song) => song.id !== state.queueId);
+}
+
+function confirmRemoval(song, skip) {
+  const next = nextSong();
+  const suffix = song.id !== state.queueId ? "" : next ? `下一首是《${next.title}》。` : "队列中没有下一首。";
+  return sheet(skip ? "切到下一首？" : "移除歌曲？", `${skip ? "即将切掉" : "将从队列移除"}《${song.title}》。${suffix}`, skip ? "切歌" : "移除");
+}
+
+function renderQueue() {
+  const snapshot = JSON.stringify([queue, state.queueId]);
+  if (snapshot === queueSnapshot) return;
+  queueSnapshot = snapshot;
+  positions = new Map();
+  const next = nextSong();
+  const list = $("queue-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedId = Number(focused?.dataset.queueId);
+  const previousIndex = focused ? Array.from(list.children).indexOf(focused.closest("article")) : -1;
+  const scrollTop = list.scrollTop;
+  list.replaceChildren();
+  $("queue-count").textContent = queue.length;
+  $("queue-title").textContent = `已点 ${queue.length} 首`;
+  $("pending-count").textContent = `待唱 ${queue.filter((song) => song.id !== state.queueId).length} 首`;
+  if (!queue.length) list.append(empty("还没有点歌", "去选歌", () => showPage("songs")));
+  queue.forEach((song, index) => {
+    if (!positions.has(song.songId)) positions.set(song.songId, index + 1);
+    const current = song.id === state.queueId;
+    const place = current ? "当前" : song === next ? "下一首" : `第 ${index + 1} 位`;
+    const row = songRow(song, `${place} · ${song.singer ? song.singer + " 点" : song.artist || "未署名"}`);
+    row.classList.toggle("current", current);
+    const actions = element("div", null, "actions");
+    if (!current && song !== next) {
+      actions.append(button("置顶", () => act(async () => {
+        await api(`queue/${song.id}/top`, "POST", {});
+        await refresh();
+        if (nextSong()?.id === song.id) notify(`《${song.title}》已排到下一首`);
+      }), "cyan"));
+    }
+    actions.append(button("移除", () => act(async () => {
+      if (!await confirmRemoval(song, false)) return;
+      await api("queue/" + song.id, "DELETE");
+      notify(`已移除《${song.title}》`);
+      await refresh();
+    })));
+    for (const node of actions.children) {
+      node.dataset.queueId = song.id;
+      node.setAttribute("aria-label", `${node.textContent} ${song.title}`);
+    }
+    row.append(actions);
+    list.append(row);
+  });
+  all("[data-song-id]").forEach((node) => markSong(node, positions.get(Number(node.dataset.songId))));
+  list.scrollTop = scrollTop;
+  if (focused) {
+    const same = list.querySelector(`[data-queue-id="${focusedId}"]:last-child`);
+    const sibling = list.children[Math.min(previousIndex, queue.length - 1)]?.querySelector("button:last-child");
+    (same || sibling || list.querySelector("button")).focus();
+  }
+}
+
+function updateButtons() {
+  all("[data-control]").forEach((node) => {
+    const needsCurrent = !["pause", "vocal", "vocal_strength"].includes(node.dataset.control);
+    node.disabled = !queue.length || (needsCurrent && state.queueId == null);
+  });
+}
+
+function renderPlayer() {
+  const current = queue.find((song) => song.id === state.queueId);
+  const song = current || queue[0];
+  $("empty-player").hidden = Boolean(song);
+  $("player").hidden = !song;
+  $("playbar").hidden = !song || page === "tools";
+  if (!song) return;
+  const active = state.playing || state.buffering;
+  const status = state.error || (state.buffering ? "正在缓冲…" : !current ? "待播放" : state.playing ? "正在唱" : "已暂停");
+  const duration = time(state.positionMs) + " / " + time(state.durationMs);
+  const download = downloadStatus(state);
+  const artist = song.artist || "未知歌手";
+  setCover($("bar-cover"), song.songId);
+  setCover($("now-cover"), song.songId);
+  const upcoming = nextSong();
+  const next = current && upcoming ? "下一首 " + upcoming.title : "";
+  $("bar-title").textContent = `${song.title} · ${song.singer ? song.singer + " 点" : artist}`;
+  $("bar-status").textContent = [status, next || (current ? duration : ""), download].filter(Boolean).join(" · ");
+  $("bar-pause").setAttribute("aria-label", active ? "暂停" : "播放");
+  $("bar-pause").querySelector("use").setAttribute("href", active ? "#icon-pause" : "#icon-play");
+  $("pause").textContent = active ? "暂停" : "播放";
+  $("now-title").textContent = song.title;
+  $("now-artist").textContent = [artist, download].filter(Boolean).join(" · ");
+  $("now-artist").classList.toggle("error", Boolean(state.downloadError));
+  $("next-title").textContent = "下一首　" + ((current ? upcoming : queue[1])?.title || "暂无");
+  $("time").textContent = duration;
+  $("play-state").textContent = status;
+  $("play-state").classList.toggle("error", Boolean(state.error));
+  all("progress").forEach((node) => { node.value = state.durationMs > 0 ? state.positionMs / state.durationMs : 0; });
+  const strength = state.vocalStrength === 0.75 ? 75 : 100;
+  $("mode").textContent = (state.vocalStatus || (state.vocalCut ? "消人声准备中" : "原唱")) + (state.vocalCut ? ` · ${strength}%` : "");
+  $("vocal-strength").textContent = `消人声 · ${strength === 75 ? "轻度" : "标准"} ${strength}%`;
+  $("vocal-strength").title = "切换为" + (strength === 75 ? "标准 100%" : "轻度 75%");
+  $("offset").textContent = `偏移 ${state.lyricOffsetMs} ms · 正值提前`;
+}
+
+async function refresh() {
+  const generation = ++refreshGeneration;
+  try {
+    const snapshot = await Promise.all([api("state"), api("queue")]);
+    if (generation !== refreshGeneration || !token) return;
+    [state, queue] = snapshot;
+  } catch (error) {
+    if (token && generation === refreshGeneration) connection("offline", error.message);
+    throw error;
+  }
+  const joined = !connected;
+  if (joined) connection("online");
+  renderQueue();
+  renderPlayer();
+  updateButtons();
+  if (joined && !libraryLoaded) search();
+  if (joined && page === "sources") loadSources();
+}
+
+async function act(task) {
+  if (busy || !connected) return;
+  busy = true;
+  refreshGeneration++;
+  document.body.setAttribute("aria-busy", "true");
+  try {
+    await task();
+  } catch (error) {
+    notify(error.message);
+    if (connected && token) {
+      try { await refresh(); } catch (syncError) { notify(syncError.message); }
+    }
+  } finally {
+    busy = false;
+    document.body.removeAttribute("aria-busy");
+  }
+}
+
+async function poll(initial = false) {
+  clearTimeout(pollTimer);
+  if (!token || $("retry").disabled) return;
+  if ((initial || !document.hidden) && !busy) {
+    $("retry").disabled = true;
+    try { await refresh(); } catch (error) { if (token && connected) notify(error.message); }
+    finally { $("retry").disabled = false; }
+  }
+  if (token) pollTimer = setTimeout(poll, 2000);
+}
+$("retry").addEventListener("click", () => poll(true));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+window.addEventListener("hashchange", () => {
+  if (new URLSearchParams(location.hash.slice(1)).has("token")) location.reload();
+});
+$("queue-refresh").addEventListener("click", () => act(refresh));
+
+function showPage(next) {
+  page = next;
+  $("page-title").textContent = pages[page];
+  all("main > section").forEach((section) => { section.hidden = section.id !== page; });
+  all("[data-tab]").forEach((tab) => {
+    if (tab.dataset.tab === (page === "sources" ? "more" : page)) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  });
+  $("playbar").hidden = !queue.length || page === "tools";
+  if (page === "sources") loadSources();
+  if (page === "songs" && (reloadLibrary || !songCount)) {
+    reloadLibrary = false;
+    search();
+  }
+}
+all("[data-tab], [data-page]").forEach((node) => node.addEventListener("click", () => showPage(node.dataset.tab || node.dataset.page)));
+
+all("[data-control]").forEach((node) => node.addEventListener("click", () => act(async () => {
+  let control = node.dataset.control;
+  let body = node.dataset.delta ? { deltaMs: Number(node.dataset.delta) } : {};
+  if (control === "next") {
+    const current = queue.find((song) => song.id === state.queueId);
+    if (!current || !await confirmRemoval(current, true)) return;
+    body = { queueId: current.id };
+  }
+  if (control === "pause" && !state.playing && !state.buffering) control = "play";
+  if (control === "vocal_strength") body = { strength: state.vocalStrength === 0.75 ? 1 : 0.75 };
+  await api("control/" + control, "POST", body);
   await refresh();
-}));
+  if (control.startsWith("lyrics")) notify("已发送歌词更新请求");
+})));
 
 function sourceTypeChanged() {
   const type = $("source-type").value;
-  document.querySelectorAll("[data-types]").forEach((node) => {
+  all("[data-types]").forEach((node) => {
     node.hidden = !node.dataset.types.split(" ").includes(type);
     node.querySelectorAll("input").forEach((input) => { input.disabled = node.hidden; });
   });
@@ -198,48 +453,58 @@ function sourceTypeChanged() {
 }
 $("source-type").addEventListener("change", sourceTypeChanged);
 sourceTypeChanged();
+
 async function loadSources() {
-  const data = await api("sources");
-  $("source-list").replaceChildren();
-  if (!data.sources.length) $("source-list").append(element("p", "添加一个数据源，把音乐带进来。", "empty"));
-  data.sources.forEach((source) => {
-    const row = songRow({ title: source.name }, source.type + " · " + source.songCount + " 首" + (source.error ? " · " + source.error : ""));
-    row.append(button("扫描", async () => { await api("sources/" + source.id + "/scan", "POST", {}); notify("已开始扫描，稍后刷新查看"); }));
-    $("source-list").append(row);
-  });
-  $("volumes").replaceChildren();
-  data.volumes.forEach((volume) => {
-    const option = element("option", volume.name);
-    option.value = volume.path;
-    $("volumes").append(option);
-  });
+  if ($("sources-refresh").disabled) return;
+  $("sources-refresh").disabled = true;
+  const list = $("source-list");
+  list.textContent = "正在加载数据源…";
+  try {
+    const data = await api("sources");
+    list.replaceChildren();
+    if (!data.sources.length) list.append(element("p", "添加一个数据源，把音乐带进来。", "empty"));
+    data.sources.forEach((source) => {
+      const row = songRow({ id: source.id, title: source.name }, `${source.type} · ${source.songCount} 首${source.error ? " · " + source.error : ""}`);
+      const scan = button("扫描", async () => {
+        scan.disabled = true;
+        try {
+          await api(`sources/${source.id}/scan`, "POST", {});
+          reloadLibrary = true;
+          notify("已开始扫描，稍后刷新查看");
+        } catch (error) { notify(error.message); }
+        finally { scan.disabled = false; }
+      });
+      row.append(scan);
+      list.append(row);
+    });
+    $("volumes").replaceChildren();
+    data.volumes.forEach((volume) => {
+      const option = element("option", volume.name);
+      option.value = volume.path;
+      $("volumes").append(option);
+    });
+  } catch (error) { list.textContent = error.message; }
+  finally { $("sources-refresh").disabled = false; }
 }
-$("sources-refresh").addEventListener("click", () => act($("sources-refresh"), loadSources));
-$("source-form").addEventListener("submit", (event) => {
+$("sources-refresh").addEventListener("click", loadSources);
+$("source-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
-  act(form.querySelector("button[type=submit]"), async () => {
-    $("source-result").textContent = "正在测试连接…";
-    try {
-      const values = Object.fromEntries(new FormData(form));
-      if (values.type === "smb") values.port = Number(values.port || 445);
-      await api("sources", "POST", values);
-      form.elements.password.value = "";
-      $("source-result").textContent = "已添加，电视正在扫描歌曲。";
-      await loadSources();
-      await search();
-    } catch (error) { $("source-result").textContent = error.message; throw error; }
-  });
+  const submit = form.querySelector("button[type=submit]");
+  if (submit.disabled) return;
+  submit.disabled = true;
+  $("source-result").textContent = "正在测试连接…";
+  try {
+    const values = Object.fromEntries(new FormData(form));
+    if (values.type === "smb") values.port = Number(values.port || 445);
+    await api("sources", "POST", values);
+    form.elements.password.value = "";
+    $("source-result").textContent = "已添加，电视正在扫描歌曲。";
+    reloadLibrary = true;
+    await loadSources();
+  } catch (error) { $("source-result").textContent = error.message; }
+  finally { submit.disabled = false; }
 });
 
-async function poll() {
-  try { await refresh(); } catch { connection(false, token ? "连接中断" : "请重新扫码"); }
-  setTimeout(poll, 2000);
-}
-if (token) {
-  search().catch((error) => notify(error.message));
-  poll();
-} else {
-  $("pairing-error").hidden = false;
-  connection(false, "等待扫码配对");
-}
+if (token) poll(true);
+else connection("waiting", "请在电视上打开「手机点歌」并开启服务。手机与电视连接同一局域网后，用相机扫描电视二维码，在浏览器中打开即可点歌。");

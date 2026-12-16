@@ -15,8 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -66,7 +64,6 @@ import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassPageHeader
 import com.music2ktv.ui.components.TouchBackButton
 import com.music2ktv.ui.components.formatDuration
-import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.glass.GlassSurface
@@ -80,25 +77,19 @@ import com.music2ktv.ui.theme.tabularNumbers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
-private val KEY_ROWS = listOf("ABCDEF", "GHIJKL", "MNOPQR", "STUVWX", "YZ0123", "456789")
-
 /** 离页时保留最后一帧，停止订阅。重新激活时也遵守 Activity 的生命周期。 */
 @Composable
-private fun <T> Flow<T>.collectWhileActive(
+internal fun <T> Flow<T>.collectWhileActive(
     active: Boolean,
     initialValue: T,
 ): State<T> = (if (active) this else emptyFlow()).collectAsStateWithLifecycle(initialValue = initialValue)
 
 /** 首字母、歌手及源内文件夹浏览；歌曲结果使用自适应多列网格并支持分页。 */
 @Composable
-fun PickerScreen(
-    vm: MainViewModel,
-    focusToken: Int,
-) {
+fun TouchPickerScreen(vm: MainViewModel) {
     val isTouch = LocalIsTouch.current
     val motionEnabled = LocalMotionEnabled.current
     val parentActive = LocalPageActive.current
-    val firstKey = rememberFocusOn(focusToken)
     val browse by vm.browse.collectAsStateWithLifecycle()
     val groups = browse.mode != BrowseMode.SEARCH && browse.artist == null && browse.folder == null
     val query by vm.query.collectWhileActive(parentActive, "")
@@ -110,7 +101,6 @@ fun PickerScreen(
     val inSubBrowse = browse.artist != null || browse.folder != null
     val handleBack: () -> Unit = {
         if (inSubBrowse) {
-            if (!isTouch) runCatching { firstKey.requestFocus() }
             vm.browseMode(browse.mode)
         }
     }
@@ -171,55 +161,13 @@ fun PickerScreen(
                         CapsuleButton(
                             label = mode.label,
                             onClick = { vm.browseMode(mode) },
-                            modifier = if (mode == BrowseMode.SEARCH) Modifier.focusRequester(firstKey) else Modifier,
                             selected = browse.mode == mode,
                         )
-                    }
-                    if (!isTouch && inSubBrowse) {
-                        CapsuleButton("返回分类", { vm.browseMode(browse.mode) })
                     }
                 }
             }
 
             Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                if (browse.mode == BrowseMode.SEARCH && !isTouch) {
-                    Column(Modifier.width(UiTokens.KeyboardWidth), verticalArrangement = Arrangement.spacedBy(UiTokens.KeyCapGap)) {
-                        GlassPanel(
-                            Modifier.fillMaxWidth().height(UiTokens.textFieldHeight(false)),
-                            style = GlassStyles.Card,
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Text(
-                                text = query.ifEmpty { "输入歌名或歌手首字母" },
-                                style = if (query.isEmpty()) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleMedium,
-                                letterSpacing = if (query.isEmpty()) 0.sp else 3.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                            )
-                        }
-                        KEY_ROWS.forEach { row ->
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(UiTokens.KeyCapGap),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                row.forEach { ch ->
-                                    val m = Modifier.size(width = UiTokens.KeyCapWidth, height = UiTokens.KeyCapHeight)
-                                    KeyCap(ch.toString(), m) { vm.typeKey(ch) }
-                                }
-                            }
-                        }
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(UiTokens.KeyCapGap),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            KeyCap("⌫ 删除", Modifier.weight(1f).height(UiTokens.KeyCapHeight), onClick = vm::deleteKey)
-                            KeyCap("清空", Modifier.weight(1f).height(UiTokens.KeyCapHeight), onClick = vm::clearQuery)
-                        }
-                        Text("例：「城市晚风」输入 CSWF", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 4.dp))
-                    }
-                }
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     Column(
                         Modifier.fillMaxSize(),
@@ -263,7 +211,6 @@ fun PickerScreen(
                                                 if (browse.mode == BrowseMode.ARTIST) {
                                                     items(artists, key = { it.name }) { artist ->
                                                         BrowseRow(artist.name.ifEmpty { "未知歌手" }, "${artist.count} 首") {
-                                                            if (!isTouch) runCatching { firstKey.requestFocus() }
                                                             vm.browseArtist(artist.name)
                                                         }
                                                     }
@@ -273,7 +220,6 @@ fun PickerScreen(
                                                             "${folder.sourceName} / ${folder.path.ifEmpty { "根目录" }}",
                                                             "${folder.count} 首",
                                                         ) {
-                                                            if (!isTouch) runCatching { firstKey.requestFocus() }
                                                             vm.browseFolder(folder)
                                                         }
                                                     }
@@ -457,23 +403,6 @@ private fun BrowseRow(
             )
             Text(detail, style = MaterialTheme.typography.bodyMedium.tabularNumbers(), maxLines = 1, softWrap = false)
         }
-    }
-}
-
-@Composable
-private fun KeyCap(
-    label: String,
-    modifier: Modifier,
-    onClick: () -> Unit,
-) {
-    GlassSurface(onClick = onClick, modifier = modifier, style = GlassStyles.Key) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.align(Alignment.Center),
-        )
     }
 }
 
