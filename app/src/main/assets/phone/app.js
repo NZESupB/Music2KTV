@@ -128,7 +128,18 @@ async function refresh() {
   $("now-artist").textContent = status ? base + " · " + status.text : base;
   $("now-artist").className = status && status.warn ? "warn" : "";
   $("pause").textContent = state.playing ? "暂停" : "播放";
-  $("mode").textContent = state.vocalCut ? "简易消人声" : "原唱";
+  // 下载、准备与失败均以播放器状态为准，不能仅凭偏好开关认定伴奏已经生效。
+  const vocalStatus = state.vocalStatus || (state.vocalCut ? "消人声准备中" : "原唱");
+  const strength = Number(state.vocalStrength);
+  const strengthLabel = state.vocalCut && (strength === 0.75 || strength === 1)
+    ? " · " + Math.round(strength * 100) + "%"
+    : "";
+  $("mode").textContent = vocalStatus + strengthLabel;
+  const shownStrength = strength === 0.75 || strength === 1 ? strength : 1;
+  const nextStrength = shownStrength === 1 ? 0.75 : 1;
+  $("vocal-strength").textContent = "消人声强度 · " + (shownStrength === 0.75 ? "轻度 75%" : "标准 100%");
+  $("vocal-strength").title = "切换为" + (nextStrength === 0.75 ? "轻度 75%" : "标准 100%");
+  $("vocal-strength").dataset.nextStrength = String(nextStrength);
   $("time").textContent = time(state.positionMs) + " / " + time(state.durationMs);
   $("offset").textContent = "偏移 " + state.lyricOffsetMs + "ms · 正值提前";
   $("queue-count").textContent = queue.length;
@@ -171,6 +182,11 @@ $("query").addEventListener("input", () => {
 });
 $("more").addEventListener("click", () => act($("more"), () => search(true)));
 $("queue-refresh").addEventListener("click", () => act($("queue-refresh"), refresh));
+$("vocal-strength").addEventListener("click", () => act($("vocal-strength"), async () => {
+  const strength = Number($("vocal-strength").dataset.nextStrength || "0.75");
+  await api("control/vocal_strength", "POST", { strength });
+  await refresh();
+}));
 
 function sourceTypeChanged() {
   const type = $("source-type").value;

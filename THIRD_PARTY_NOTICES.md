@@ -2,6 +2,8 @@
 
 本清单对应 Music2KTV 0.1.0 的 `:app:releaseRuntimeClasspath`。完整解析结果包含 143 个模块节点（含 BOM、平台转发模块与传递依赖），见 [运行时依赖许可明细](docs/dependency-licenses.md)。该明细不表示每个依赖中的全部代码最终都保留在经过 R8 压缩的 APK 中。
 
+2026-12-11 新增 AI 消人声组件的版本、摘要与声明见 [AI 消人声依赖许可](docs/vocal-separation-licenses.md)。旧的 0.1.0 解析结果不包含这些新增组件。sherpa-onnx C API 静态组件的归属、Darts-clone 的 BSD-2-Clause、OpenFst 的 `COPYING` 和 `basic-filebuf.h` 的 MIT 许可均随 [APK 许可目录](data/src/main/assets/licenses/vocal/) 分发。
+
 上游许可证原文和随制品提供的归属声明保存在 [第三方许可证原文](docs/license-texts.md)。原文保留原语言，不作翻译或修改。以下声明不授予 Music2KTV 自有代码的新许可证。
 
 ## 主要组件

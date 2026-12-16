@@ -859,13 +859,14 @@ open class PlaybackCache(
         contentBytes: Long,
         directOnly: Boolean = false,
         readerWaitTimeoutMs: Long = READER_WAIT_TIMEOUT_MS,
+        background: Boolean = false,
         upstreamForLease: (SourceCancellation) -> DataSource.Factory,
     ): DataSource.Factory =
         DataSource.Factory {
             if (directOnly) {
                 SessionDirectDataSource(session, upstreamForLease)
             } else {
-                CacheReadDataSource(session, demand, contentBytes, readerWaitTimeoutMs)
+                CacheReadDataSource(session, demand, contentBytes, readerWaitTimeoutMs, background)
             }
         }
 
@@ -945,6 +946,7 @@ open class PlaybackCache(
         private val demand: PlaybackDemand,
         private val contentBytes: Long,
         private val readerWaitTimeoutMs: Long = READER_WAIT_TIMEOUT_MS,
+        private val background: Boolean = false,
     ) : DataSource {
         private val listeners = mutableListOf<TransferListener>()
         private var lease: PlaybackSession.Lease? = null
@@ -1020,6 +1022,9 @@ open class PlaybackCache(
             var spanFailures = 0
             try {
                 while (true) {
+                    if (session?.isRetired() == true || lease?.cancellation?.isCancelled == true) {
+                        throw java.io.InterruptedIOException("媒体读取已取消")
+                    }
                     val cachedSpan = span
                     val covering =
                         if (cachedSpan != null &&
@@ -1034,12 +1039,15 @@ open class PlaybackCache(
                     if (covering == null) {
                         // 该位置未提交：登记真实字节需求并等待唯一 owner（有界）
                         if (registeredAt != position) {
-                            registeredAt?.let(demand::complete)
-                            demand.request(position)
+                            registeredAt?.let { demand.complete(it, background) }
+                            demand.request(position, background)
                             registeredAt = position
                         }
                         val available =
                             demand.awaitAvailable(position, readerWaitTimeoutMs) {
+                                if (session?.isRetired() == true || lease?.cancellation?.isCancelled == true) {
+                                    throw java.io.InterruptedIOException("媒体读取已取消")
+                                }
                                 spanCovering(entryKey, position) != null
                             }
                         if (!available) {
@@ -1089,7 +1097,7 @@ open class PlaybackCache(
                     return n
                 }
             } finally {
-                registeredAt?.let(demand::complete)
+                registeredAt?.let { demand.complete(it, background) }
             }
         }
 
