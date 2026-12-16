@@ -261,8 +261,10 @@ class MainViewModel(
     val query: StateFlow<String> = _query.asStateFlow()
     private val _browse = MutableStateFlow(BrowseSelection())
     val browse = _browse.asStateFlow()
-    val artists = app.library.artists().stateIn(emptyList())
-    val folders = app.library.folders().stateIn(emptyList())
+
+    // 分类页离开就停掉全库查询，避免扫描批次触发无用的路径分组和排序。保留最后的结果供返回时显示。
+    val artists = app.library.artists().stateIn(viewModelScope, SharingStarted.WhileSubscribed(), emptyList())
+    val folders = app.library.folders().stateIn(viewModelScope, SharingStarted.WhileSubscribed(), emptyList())
     val results: StateFlow<List<SongRow>> =
         combine(_query, _browse) { query, selection -> query to selection }
             .flatMapLatest { (query, selection) ->

@@ -35,6 +35,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +47,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -67,6 +70,7 @@ import com.music2ktv.ui.motion.MotionTokens
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 /** 按钮尺寸阶梯：列表行内/步进用 [Compact]，主操作/标题栏/对话框/控制条用 [Regular]。 */
 enum class ButtonSize { Compact, Regular }
@@ -80,9 +84,13 @@ fun rememberFocusOn(key: Any): FocusRequester {
     val requester = remember { FocusRequester() }
     val isTouch = LocalIsTouch.current
     val active = LocalPageActive.current
+    val window = LocalWindowInfo.current
     LaunchedEffect(key, isTouch, active) {
         if (!isTouch && active) {
-            runCatching { requester.requestFocus() }
+            // 等待 BoxWithConstraints 等完成子组合与放置，只交接一次，避免抢回用户刚移走的焦点。
+            snapshotFlow { window.isWindowFocused }.first { it }
+            withFrameNanos { }
+            requester.requestFocus()
         }
     }
     return requester

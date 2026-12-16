@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,6 +14,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,7 +49,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -219,6 +225,13 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                             Spacer(Modifier.width(if (isTouch) 12.dp else 20.dp))
                             Column(Modifier.weight(1f).fillMaxHeight()) {
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
+                                    val pickerVisible = lastShellScreen == AppScreen.PICKER
+                                    PickerLayer(
+                                        visible = pickerVisible,
+                                        active = pickerVisible && shellActive && !showUpdateDialog,
+                                    ) {
+                                        PickerScreen(vm, focusToken)
+                                    }
                                     AnimatedContent(
                                         targetState = lastShellScreen,
                                         modifier = Modifier.fillMaxSize(),
@@ -253,7 +266,7 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                         CompositionLocalProvider(LocalPageActive provides pageActive) {
                                             Box(Modifier.fillMaxSize().blockFocusWhen(!pageActive)) {
                                                 when (page) {
-                                                    AppScreen.PICKER -> PickerScreen(vm, focusToken)
+                                                    AppScreen.PICKER -> Unit
                                                     AppScreen.QUEUE ->
                                                         QueueScreen(
                                                             vm,
@@ -318,6 +331,55 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                             },
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/** 保留点歌页的组合和滚动位置。退场后不放置子树，绘制和指针命中都会跳过它。 */
+@Composable
+private fun PickerLayer(
+    visible: Boolean,
+    active: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val motion = LocalMotionEnabled.current
+    val opacity =
+        animateFloatAsState(
+            targetValue = if (visible) 1f else 0f,
+            animationSpec =
+                MotionTokens.tweenSpec(
+                    if (visible) MotionTokens.MEDIUM_MS else 130,
+                    if (visible) MotionTokens.Decelerate else MotionTokens.Accelerate,
+                    motion,
+                ),
+            label = "pickerFade",
+        )
+    val offset =
+        animateDpAsState(
+            targetValue = if (visible) 0.dp else 12.dp,
+            animationSpec = MotionTokens.tweenSpec(MotionTokens.MEDIUM_MS, MotionTokens.Emphasized, motion && visible),
+            label = "pickerSlideIn",
+        )
+    Layout(
+        content = {
+            CompositionLocalProvider(LocalPageActive provides active) {
+                Box(Modifier.fillMaxSize().blockFocusWhen(!active)) {
+                    content()
+                    // 淡出期间仍在绘制，立即拦住穿透其他页面空白处的点击。
+                    if (!active) Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { } })
+                }
+            }
+        },
+        modifier = Modifier.fillMaxSize().semantics { if (!active) hideFromAccessibility() },
+    ) { measurables, constraints ->
+        val page = measurables.single().measure(constraints)
+        layout(page.width, page.height) {
+            if (visible || (motion && opacity.value > 0f)) {
+                page.placeWithLayer(0, 0) {
+                    alpha = if (motion) opacity.value else 1f
+                    translationY = if (motion && visible) offset.value.toPx() else 0f
                 }
             }
         }

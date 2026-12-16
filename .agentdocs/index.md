@@ -10,6 +10,7 @@
 `workflow/261201-pr-review-followups.md` - v0.1.0 首次提交前 PR 评审的遗留问题（手机端明文凭据等）与待定方案
 
 ## 已归档任务
+`workflow/done/261214-tv-transitions.md` - v0.5.1（versionCode=9）点歌页保留组合、退场停止放置、分类按需订阅。含切页基准、焦点与触控回归及 A55 真机验收边界。
 `workflow/done/261106-music2ktv-mvp.md` - MVP Phase 0–8 本地实施与验收记录、关键修复及实体硬件验证边界
 `workflow/done/261201-icon-touch-abi.md` - 霓虹玻璃图标与 TV banner、手机横屏全量触控（`LocalIsTouch` / 指针点击 / IME 搜索 / 进度条 seek）、armv8/armv7 ABI 拆分与 CI 校验；含实测结论与未验收边界，v0.2.0 已发布
 `workflow/done/261202-phone-ui-playback-polish.md` - 全设备移除首页、触屏返回按钮、点歌多列自适应网格、演唱 `SIDE_COVER` 布局（旋转封面/氛围背景/跳动音符/字号适配）、设置即时自动保存反馈与手机点歌前台自动启动；含触屏右上二维码歌词避让修复、手机横屏/TV 实测与门禁验收记录，已随 v0.2.0 发布
