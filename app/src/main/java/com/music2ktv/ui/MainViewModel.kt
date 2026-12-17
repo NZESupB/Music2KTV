@@ -74,6 +74,8 @@ class MainViewModel(
     private val app: AppContainer,
 ) : ViewModel() {
     val queue: StateFlow<List<QueueRow>> = app.library.queue().stateIn(emptyList())
+    private val _addingSongs = MutableStateFlow<Set<Long>>(emptySet())
+    val addingSongs = _addingSongs.asStateFlow()
     val songCount: StateFlow<Int> = app.library.songCount().stateIn(0)
     val sources: StateFlow<List<SourceInfo>> = app.sources.observe().stateIn(emptyList())
     val scans: StateFlow<Map<Long, ScanState>> = app.scans.states
@@ -303,16 +305,15 @@ class MainViewModel(
 
     fun tvSongs(
         query: String,
-        selection: BrowseSelection,
-        pageSize: Int,
+        batch: BrowseSelection,
     ): Flow<List<SongRow>> =
         app.library.search(
             query,
-            pageSize + 1,
-            selection.page * pageSize,
-            selection.artist,
-            selection.folder?.sourceId,
-            selection.folder?.let { if (it.path.isEmpty()) "" else "${it.path}/" },
+            PAGE_SIZE + 1,
+            batch.page * PAGE_SIZE,
+            batch.artist,
+            batch.folder?.sourceId,
+            batch.folder?.let { if (it.path.isEmpty()) "" else "${it.path}/" },
         )
 
     fun clearQuery() {
@@ -320,15 +321,29 @@ class MainViewModel(
         _query.value = ""
     }
 
-    fun enqueue(song: SongRow) =
-        viewModelScope.launch {
-            try {
-                val position = app.library.enqueue(song.id)
-                toast("已点「${song.title}」· 排在第 $position 位")
-            } catch (error: android.database.sqlite.SQLiteException) {
-                toast("点歌失败，请检查曲库 · ${error.javaClass.simpleName}")
-            }
+    fun enqueue(
+        song: SongRow,
+        onDuplicate: (() -> Unit)? = null,
+    ) = viewModelScope.launch {
+        if (song.id in _addingSongs.value) {
+            toast("「${song.title}」正在点歌，请稍候")
+            return@launch
         }
+        _addingSongs.value += song.id
+        try {
+            val position =
+                if (onDuplicate == null) {
+                    app.library.enqueue(song.id)
+                } else {
+                    app.library.enqueueIfAbsent(song.id) ?: return@launch onDuplicate()
+                }
+            toast("已点「${song.title}」· 排在第 $position 位")
+        } catch (error: android.database.sqlite.SQLiteException) {
+            toast("点歌失败，请检查曲库 · ${error.javaClass.simpleName}")
+        } finally {
+            _addingSongs.value -= song.id
+        }
+    }
 
     fun moveToTop(item: QueueRow) =
         viewModelScope.launch {

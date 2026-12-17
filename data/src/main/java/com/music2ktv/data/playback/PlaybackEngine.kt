@@ -385,6 +385,7 @@ class PlaybackEngine(
     }
 
     fun stop() {
+        if (!started) return
         started = false
         startRequest?.cancel()
         loading?.cancel()

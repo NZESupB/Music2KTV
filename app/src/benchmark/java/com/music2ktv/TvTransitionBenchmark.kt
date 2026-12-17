@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.lifecycle.ViewModelProvider
+import androidx.room.withTransaction
 import com.music2ktv.data.db.MusicDatabase
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.db.SourceEntity
@@ -30,8 +31,13 @@ import com.music2ktv.ui.BrowseMode
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.theme.Music2KtvTheme
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Test
@@ -51,6 +57,7 @@ import org.robolectric.shadows.ShadowEnvironment
 import java.io.File
 import java.time.Duration
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -105,6 +112,9 @@ class TvTransitionBenchmark {
             try {
                 measureTransitions()
                 checkPickerNavigation(app)
+                checkBatchPaging()
+                checkRapidEnqueue(app)
+                checkSearchLoadingFocus(app)
                 checkScanWhileAway(app)
                 checkTouchThrough()
             } finally {
@@ -197,6 +207,167 @@ class TvTransitionBenchmark {
             awaitUi("回到分类列表") { row in pageTexts() }
             advance(4)
             checkFocus(row)
+        }
+    }
+
+    private fun checkBatchPaging() {
+        select("全部歌曲")
+        val vm = ViewModelProvider(activity, MainViewModel.Factory)[MainViewModel::class.java]
+        vm.browsePage(19)
+        awaitUi("批次末屏") { "夏夜的风 185" in pageTexts() }
+        advance(4)
+        checkFocus("夏夜的风 185")
+        select("下一页")
+        awaitUi("跨越一百首批次") { "夏夜的风 019" in pageTexts() }
+        advance(4)
+        checkFocus("夏夜的风 019")
+        select("上一页")
+        awaitUi("返回相邻批次") { "夏夜的风 185" in pageTexts() }
+        advance(4)
+        checkFocus("夏夜的风 189")
+        select("全部歌曲")
+    }
+
+    // 持有真实 Room 写事务，确保第二首 OK 发生在首笔写入尚未完成时。
+    private fun checkRapidEnqueue(app: Music2KtvApp) {
+        select("全部歌曲")
+        val database = MusicDatabase.create(app)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val blocked = CountDownLatch(1)
+        val release = CompletableDeferred<Unit>()
+        val transaction =
+            scope.launch {
+                database.withTransaction {
+                    database.queueDao().count()
+                    blocked.countDown()
+                    release.await()
+                }
+            }
+        try {
+            check(blocked.await(5, TimeUnit.SECONDS))
+            val vm = ViewModelProvider(activity, MainViewModel.Factory)[MainViewModel::class.java]
+            val first = item("夏夜的风 010")
+            check(first.config[SemanticsActions.RequestFocus].action?.invoke() == true)
+            advance(3)
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            advance(2)
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            advance(2)
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            advance(2)
+            check(vm.addingSongs.value == setOf(10L, 100L)) { "快速点两首被丢弃：${vm.addingSongs.value}" }
+            release.complete(Unit)
+            awaitUi("两首歌均完成写入") { vm.addingSongs.value.isEmpty() && vm.queue.value.size == 10 }
+            var duplicate = false
+            val song =
+                runBlocking(Dispatchers.IO) {
+                    app.container.library
+                        .search("XYDF10")
+                        .first()
+                        .first { it.id == 10L }
+                }
+            vm.enqueue(song) { duplicate = true }
+            awaitUi("队列同步前重复点歌要求确认") { duplicate }
+            check(
+                runBlocking(Dispatchers.IO) {
+                    app.container.library
+                        .queue()
+                        .first()
+                        .count { it.songId == 10L }
+                } == 1,
+            )
+        } finally {
+            release.complete(Unit)
+            runBlocking { transaction.join() }
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    // 阻塞真实 Room 查询执行器，覆盖右移进入加载态、返回键盘继续输入、空态三种交接。
+    private fun checkSearchLoadingFocus(app: Music2KtvApp) {
+        select("首字母搜索")
+        advance(8)
+        val dialog = checkNotNull(ShadowDialog.getLatestDialog())
+        val root = checkNotNull(dialog.window).decorView
+        root.dispatchWindowFocusChanged(true)
+
+        fun node(label: String) = checkNotNull(root.composeRoot()).semanticsOwner.unmergedRootSemanticsNode.findItem(label)
+
+        fun draw() {
+            advance(2)
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+            )
+            root.layout(0, 0, 1920, 1080)
+            root.draw(canvas)
+        }
+
+        fun focus(label: String) {
+            check(checkNotNull(node(label)).config[SemanticsActions.RequestFocus].action?.invoke() == true)
+            draw()
+        }
+
+        fun key(code: Int) {
+            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+            draw()
+        }
+
+        fun focused(label: String) = node(label)?.config?.getOrNull(SemanticsProperties.Focused) == true
+
+        fun awaitDialog(label: String) {
+            repeat(100) {
+                draw()
+                if (node(label) != null) return
+                Thread.sleep(10)
+            }
+            error("搜索状态未抵达：$label")
+        }
+        awaitDialog("夏夜的风 001")
+        val field =
+            app.container.javaClass
+                .getDeclaredField("db")
+                .apply { isAccessible = true }
+        val database = field.get(app.container) as MusicDatabase
+        try {
+            for ((letter, result, returnToKeyboard) in listOf(
+                Triple("X", "夏夜的风 001", false),
+                Triple("Y", "夏夜的风 001", true),
+                Triple("Z", "清空搜索", false),
+            )) {
+                val release = CountDownLatch(1)
+                val ready = CountDownLatch(4)
+                repeat(4) {
+                    database.queryExecutor.execute {
+                        ready.countDown()
+                        check(release.await(5, TimeUnit.SECONDS))
+                    }
+                }
+                try {
+                    check(ready.await(5, TimeUnit.SECONDS))
+                    focus(letter)
+                    key(KeyEvent.KEYCODE_DPAD_CENTER)
+                    awaitDialog("正在加载…")
+                    focus("F")
+                    key(KeyEvent.KEYCODE_DPAD_RIGHT)
+                    check(focused("正在加载…")) { "键盘右移未进入加载态" }
+                    if (returnToKeyboard) {
+                        key(KeyEvent.KEYCODE_DPAD_LEFT)
+                        focus(letter)
+                    }
+                    release.countDown()
+                    awaitDialog(result)
+                    repeat(8) { draw() }
+                    check(focused(if (returnToKeyboard) letter else result)) { "搜索焦点交接错误：$letter" }
+                } finally {
+                    release.countDown()
+                }
+            }
+        } finally {
+            dialog.onBackPressed()
+            advance(8)
         }
     }
 

@@ -124,7 +124,7 @@ class RepositoryLanActions(
                 withContext(Dispatchers.Main.immediate) {
                     when (path.substringAfterLast('/')) {
                         "play" -> playback.start()
-                        "pause" -> playback.togglePause()
+                        "pause" -> body.applyPause(playback::stop, playback::togglePause)
                         "next" -> {
                             if ("queueId" in body && body.long("queueId") != playback.state.value.queueId) {
                                 throw LanApiException(Status.CONFLICT, "演唱曲目已变化，请重新确认。")
@@ -221,6 +221,17 @@ class RepositoryLanActions(
             else -> throw LanApiException(Status.NOT_FOUND, "接口不存在")
         }
         return buildJsonObject { put("ok", true) }
+    }
+}
+
+internal fun JsonObject.applyPause(
+    pause: () -> Unit,
+    toggle: () -> Unit,
+) {
+    when (this["paused"]) {
+        null -> toggle()
+        JsonPrimitive(true) -> pause()
+        else -> throw IllegalArgumentException("暂停参数无效")
     }
 }
 

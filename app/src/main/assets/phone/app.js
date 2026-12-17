@@ -46,6 +46,12 @@ function connection(status, detail) {
   $("connection-detail").textContent = detail;
 }
 
+class ConnectionError extends Error {}
+
+function handleConnectionError(error) {
+  if (token && error instanceof ConnectionError) connection("offline", error.message);
+}
+
 async function api(path, method = "GET", body) {
   if (!token) throw new Error("请重新扫描电视二维码配对");
   const abort = new AbortController();
@@ -68,8 +74,7 @@ async function api(path, method = "GET", body) {
   } catch (error) {
     if (error.name === "AbortError" || error instanceof TypeError || error instanceof SyntaxError) {
       const message = "请检查手机和电视是否在同一局域网，并确认电视上的手机点歌仍然开启。";
-      if (token) connection("offline", message);
-      throw new Error(method === "GET" ? message : "操作结果未知，重新连接后请先核对电视状态。");
+      throw new ConnectionError(method === "GET" ? message : "操作结果未知，重新连接后请先核对电视状态。");
     }
     throw error;
   } finally { clearTimeout(timer); }
@@ -181,6 +186,7 @@ function markSong(node, position) {
 
 async function addSong(song, node) {
   await refresh();
+  if (!connected) return;
   const position = positions.get(song.id);
   if (position && !await sheet("再点一次？", `《${song.title}》已经在第 ${position} 位。再次点歌会追加到队尾。`, "再点一次")) return;
   const result = await api("queue", "POST", { songId: song.id, singer: nickname });
@@ -217,7 +223,7 @@ async function search(append = false) {
   }
   try {
     const rows = await api(`songs?q=${encodeURIComponent(query)}&limit=${pageSize}&offset=${offset}`);
-    if (generation !== searchGeneration) return;
+    if (generation !== searchGeneration || !token) return;
     songCount = offset + rows.length;
     $("song-list").append(...rows.map(songResult));
     if (query) $("search-count").textContent = `搜索结果 · ${songCount}${rows.length === pageSize ? "+" : ""} 首`;
@@ -234,7 +240,8 @@ async function search(append = false) {
     }
     libraryLoaded = true;
   } catch (error) {
-    if (generation !== searchGeneration) return;
+    if (generation !== searchGeneration || !token) return;
+    if (page === "songs") handleConnectionError(error);
     status.className = "error";
     status.replaceChildren(empty(error.message, "重新加载", () => search(append)));
   }
@@ -286,18 +293,22 @@ function renderQueue() {
     row.classList.toggle("current", current);
     const actions = element("div", null, "actions");
     if (!current && song !== next) {
-      actions.append(button("置顶", () => act(async () => {
+      const top = button("置顶", () => act(async () => {
         await api(`queue/${song.id}/top`, "POST", {});
         await refresh();
         if (nextSong()?.id === song.id) notify(`《${song.title}》已排到下一首`);
-      }), "cyan"));
+      }), "cyan");
+      top.dataset.queueAction = "top";
+      actions.append(top);
     }
-    actions.append(button("移除", () => act(async () => {
+    const remove = button("移除", () => act(async () => {
       if (!await confirmRemoval(song, false)) return;
       await api("queue/" + song.id, "DELETE");
       notify(`已移除《${song.title}》`);
       await refresh();
-    })));
+    }));
+    remove.dataset.queueAction = "remove";
+    actions.append(remove);
     for (const node of actions.children) {
       node.dataset.queueId = song.id;
       node.setAttribute("aria-label", `${node.textContent} ${song.title}`);
@@ -308,9 +319,11 @@ function renderQueue() {
   all("[data-song-id]").forEach((node) => markSong(node, positions.get(Number(node.dataset.songId))));
   list.scrollTop = scrollTop;
   if (focused) {
-    const same = list.querySelector(`[data-queue-id="${focusedId}"]:last-child`);
-    const sibling = list.children[Math.min(previousIndex, queue.length - 1)]?.querySelector("button:last-child");
-    (same || sibling || list.querySelector("button")).focus();
+    const sameRow = `[data-queue-id="${focusedId}"]`;
+    const action = `[data-queue-action="${focused.dataset.queueAction}"]`;
+    const sibling = list.children[Math.min(previousIndex, queue.length - 1)];
+    (list.querySelector(sameRow + action) || list.querySelector(sameRow) ||
+      sibling?.querySelector(action) || sibling?.querySelector("button") || list.querySelector("button")).focus();
   }
 }
 
@@ -329,7 +342,7 @@ function renderPlayer() {
   $("playbar").hidden = !song || page === "tools";
   if (!song) return;
   const active = state.playing || state.buffering;
-  const status = state.error || (state.buffering ? "正在缓冲…" : !current ? "待播放" : state.playing ? "正在唱" : "已暂停");
+  const status = state.error || (state.buffering ? "正在缓冲…" : !current ? "将播放" : state.playing ? "正在唱" : "已暂停");
   const duration = time(state.positionMs) + " / " + time(state.durationMs);
   const download = downloadStatus(state);
   const artist = song.artist || "未知歌手";
@@ -345,7 +358,8 @@ function renderPlayer() {
   $("now-title").textContent = song.title;
   $("now-artist").textContent = [artist, download].filter(Boolean).join(" · ");
   $("now-artist").classList.toggle("error", Boolean(state.downloadError));
-  $("next-title").textContent = "下一首　" + ((current ? upcoming : queue[1])?.title || "暂无");
+  $("next-title").hidden = !current && queue.length === 1;
+  $("next-title").textContent = current ? "下一首　" + (upcoming?.title || "暂无") : queue[1] ? "随后播放　" + queue[1].title : "";
   $("time").textContent = duration;
   $("play-state").textContent = status;
   $("play-state").classList.toggle("error", Boolean(state.error));
@@ -364,7 +378,8 @@ async function refresh() {
     if (generation !== refreshGeneration || !token) return;
     [state, queue] = snapshot;
   } catch (error) {
-    if (token && generation === refreshGeneration) connection("offline", error.message);
+    if (generation !== refreshGeneration || !token) return;
+    connection("offline", error.message);
     throw error;
   }
   const joined = !connected;
@@ -384,6 +399,7 @@ async function act(task) {
   try {
     await task();
   } catch (error) {
+    if (connected) handleConnectionError(error);
     notify(error.message);
     if (connected && token) {
       try { await refresh(); } catch (syncError) { notify(syncError.message); }
@@ -436,7 +452,10 @@ all("[data-control]").forEach((node) => node.addEventListener("click", () => act
     if (!current || !await confirmRemoval(current, true)) return;
     body = { queueId: current.id };
   }
-  if (control === "pause" && !state.playing && !state.buffering) control = "play";
+  if (control === "pause") {
+    if (state.playing || state.buffering) body = { paused: true };
+    else control = "play";
+  }
   if (control === "vocal_strength") body = { strength: state.vocalStrength === 0.75 ? 1 : 0.75 };
   await api("control/" + control, "POST", body);
   await refresh();
@@ -471,7 +490,10 @@ async function loadSources() {
           await api(`sources/${source.id}/scan`, "POST", {});
           reloadLibrary = true;
           notify("已开始扫描，稍后刷新查看");
-        } catch (error) { notify(error.message); }
+        } catch (error) {
+          handleConnectionError(error);
+          notify(error.message);
+        }
         finally { scan.disabled = false; }
       });
       row.append(scan);
@@ -483,7 +505,10 @@ async function loadSources() {
       option.value = volume.path;
       $("volumes").append(option);
     });
-  } catch (error) { list.textContent = error.message; }
+  } catch (error) {
+    if (page === "sources") handleConnectionError(error);
+    list.textContent = error.message;
+  }
   finally { $("sources-refresh").disabled = false; }
 }
 $("sources-refresh").addEventListener("click", loadSources);
@@ -502,7 +527,10 @@ $("source-form").addEventListener("submit", async (event) => {
     $("source-result").textContent = "已添加，电视正在扫描歌曲。";
     reloadLibrary = true;
     await loadSources();
-  } catch (error) { $("source-result").textContent = error.message; }
+  } catch (error) {
+    handleConnectionError(error);
+    $("source-result").textContent = error.message;
+  }
   finally { submit.disabled = false; }
 });
 

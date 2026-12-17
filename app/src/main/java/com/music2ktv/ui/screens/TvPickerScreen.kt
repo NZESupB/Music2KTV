@@ -2,6 +2,7 @@ package com.music2ktv.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,6 +86,8 @@ internal class TvPickerFocus {
     val player = FocusRequester()
     var songId by mutableStateOf<Long?>(null)
     var groupIndex by mutableIntStateOf(0)
+    var searchOpen by mutableStateOf(false)
+    var pendingResultFocus = false
 }
 
 @Composable
@@ -105,7 +108,9 @@ internal fun TvHeader(
     ) {
         Image(painterResource(R.mipmap.ic_launcher_foreground), null, Modifier.size(36.dp))
         Text("Music2KTV", style = MaterialTheme.typography.titleLarge)
-        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { ToastHost(toast) }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            if (!picker || !focus.searchOpen) ToastHost(toast)
+        }
         CapsuleButton(
             "点歌",
             { navigate(AppScreen.PICKER) },
@@ -155,7 +160,6 @@ internal fun TvPickerScreen(
     val browse by vm.browse.collectAsStateWithLifecycle()
     val inGroup = browse.artist != null || browse.folder != null
     val groups = browse.mode != BrowseMode.SEARCH && !inGroup
-    var search by remember { mutableStateOf(false) }
     var pairing by remember { mutableStateOf(false) }
     val positions = remember(queue) { buildMap { queue.forEachIndexed { index, item -> putIfAbsent(item.songId, index + 1) } } }
     val choose: (BrowseMode) -> Unit = { mode ->
@@ -170,7 +174,7 @@ internal fun TvPickerScreen(
         Column(Modifier.width(160.dp), verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight)) {
             CapsuleButton(
                 "首字母搜索",
-                { search = true },
+                { focus.searchOpen = true },
                 Modifier.fillMaxWidth().focusRequester(focus.search).focusProperties {
                     right = focus.list
                     up = focus.home
@@ -288,7 +292,7 @@ internal fun TvPickerScreen(
             }
         }
     }
-    if (search && active) SearchSheet(vm, positions) { search = false }
+    if (focus.searchOpen && active) SearchSheet(vm, positions) { focus.searchOpen = false }
     if (pairing && active) {
         PairingSheet(vm, { pairing = false }) {
             pairing = false
@@ -424,47 +428,44 @@ private fun TvSongPage(
     val active = LocalPageActive.current
     val keyboard = query != null
     var retry by remember { mutableIntStateOf(0) }
+    val offset = browse.page * ROWS
+    val batch = browse.copy(page = offset / MainViewModel.PAGE_SIZE)
+    val start = offset % MainViewModel.PAGE_SIZE
     val page =
-        key(browse, query, retry) {
+        key(batch, query, retry) {
             val source =
                 remember {
                     vm
-                        .tvSongs(query.orEmpty(), browse, ROWS)
+                        .tvSongs(query.orEmpty(), batch)
                         .map { SongPage(it) }
                         .catch { emit(SongPage(error = "读取曲库失败 · ${it.javaClass.simpleName}")) }
                 }
             val loaded by source.collectWhileActive(active, null)
             loaded
         }
-    val rows = page?.rows.orEmpty().take(ROWS)
-    val hasNext = (page?.rows?.size ?: 0) > ROWS
+    val songs = page?.rows.orEmpty()
+    val rows = songs.subList(start.coerceAtMost(songs.size), (start + ROWS).coerceAtMost(songs.size))
+    val hasNext = songs.size > start + ROWS
     val hasPrevious = browse.page > 0
     val grouped = browse.mode != BrowseMode.SEARCH
     val total by vm.songCount.collectWhileActive(active && !keyboard && !grouped, 0)
     var pendingRepeat by remember { mutableStateOf<SongRow?>(null) }
-    var adding by remember { mutableStateOf<Long?>(null) }
-    var enterLast by remember { mutableStateOf(false) }
-    var changingPage by remember { mutableStateOf(false) }
+    val adding by vm.addingSongs.collectAsStateWithLifecycle()
+    var enterLast by remember(query) { mutableStateOf(false) }
     val turn: (Int) -> Unit = { step ->
-        changingPage = true
+        focus.pendingResultFocus = true
         enterLast = step < 0
         focus.songId = null
         onPage(step)
     }
     val selected = rows.indexOfFirst { it.id == focus.songId }.takeIf { it >= 0 } ?: if (enterLast) rows.lastIndex else 0
     val window = LocalWindowInfo.current
-    LaunchedEffect(focusToken, browse, page == null, rows.isEmpty(), active) {
-        if (active && page != null && (!keyboard || changingPage)) {
+    LaunchedEffect(focusToken, browse, query, page == null, rows.isEmpty(), active) {
+        if (active && page != null && (!keyboard || focus.pendingResultFocus)) {
             snapshotFlow { window.isWindowFocused }.first { it }
             withFrameNanos { }
-            focus.list.requestFocus()
-            changingPage = false
-        }
-    }
-    val add: (SongRow) -> Unit = { song ->
-        if (adding == null) {
-            adding = song.id
-            vm.enqueue(song).invokeOnCompletion { adding = null }
+            if (!keyboard || focus.pendingResultFocus) focus.list.requestFocus()
+            focus.pendingResultFocus = false
         }
     }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight)) {
@@ -484,18 +485,30 @@ private fun TvSongPage(
             } else if (page != null) {
                 Text("${rows.size} 首", style = MaterialTheme.typography.bodyMedium, color = Palette.InkDim)
             }
-            if (onClose != null) CapsuleButton("完成", onClose, Modifier.focusRequester(focus.home), size = ButtonSize.Compact)
+            if (onClose != null) {
+                CapsuleButton(
+                    "完成",
+                    onClose,
+                    Modifier.focusRequester(focus.home).onFocusChanged { if (it.isFocused) focus.pendingResultFocus = false },
+                    size = ButtonSize.Compact,
+                )
+            }
         }
         when {
             page == null ->
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CapsuleButton("正在加载…", {}, Modifier.focusRequester(focus.list), enabled = false)
+                    CapsuleButton(
+                        "正在加载…",
+                        {},
+                        Modifier.focusRequester(focus.list).onFocusChanged { if (it.isFocused) focus.pendingResultFocus = true },
+                        enabled = false,
+                    )
                 }
             page.error != null ->
                 Column(verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingStandard)) {
                     Text(page.error, color = Palette.Danger)
                     CapsuleButton("重试", {
-                        changingPage = true
+                        focus.pendingResultFocus = true
                         retry++
                     }, Modifier.focusRequester(focus.list))
                 }
@@ -516,8 +529,14 @@ private fun TvSongPage(
                     val selectedRow = index == selected
                     var focused by remember(song.id) { mutableStateOf(false) }
                     GlassSurface(
-                        onClick = { if (position == null) add(song) else pendingRepeat = song },
-                        enabled = adding != song.id,
+                        onClick = {
+                            if (position != null) {
+                                pendingRepeat = song
+                            } else {
+                                vm.enqueue(song) { pendingRepeat = song }
+                            }
+                        },
+                        enabled = song.id !in adding,
                         modifier =
                             Modifier
                                 .weight(1f)
@@ -562,7 +581,7 @@ private fun TvSongPage(
                             )
                             val action =
                                 when {
-                                    adding == song.id -> "点歌中…"
+                                    song.id in adding -> "点歌中…"
                                     position != null -> "✓ 第 $position 位"
                                     focused -> "＋ 点歌"
                                     else -> "＋"
@@ -582,13 +601,13 @@ private fun TvSongPage(
         val position = positions[song.id]
         ConfirmAction(
             "再点一次？",
-            if (position != null) "《${song.title}》已经在第 $position 位。再次点歌会追加到队尾。" else "《${song.title}》已离开队列，重新加入？",
+            if (position != null) "《${song.title}》已经在第 $position 位。再次点歌会追加到队尾。" else "《${song.title}》的排位已变化，确认追加到队尾？",
             "再点一次",
             { pendingRepeat = null },
             destructive = false,
         ) {
             pendingRepeat = null
-            add(song)
+            vm.enqueue(song)
         }
     }
 }
@@ -623,6 +642,7 @@ private fun SearchSheet(
         var page by remember { mutableIntStateOf(0) }
         var letter by remember { mutableStateOf('A') }
         val edit: (String) -> Unit = {
+            focus.pendingResultFocus = false
             query = it
             page = 0
             focus.songId = null
@@ -632,7 +652,10 @@ private fun SearchSheet(
             Modifier.fillMaxWidth().height(356.dp + UiTokens.buttonRegularHeight(false)),
             horizontalArrangement = Arrangement.spacedBy(28.dp),
         ) {
-            Column(Modifier.width(UiTokens.KeyboardWidth), verticalArrangement = Arrangement.spacedBy(UiTokens.KeyCapGap)) {
+            Column(
+                Modifier.width(UiTokens.KeyboardWidth).onFocusChanged { if (it.hasFocus) focus.pendingResultFocus = false }.focusGroup(),
+                verticalArrangement = Arrangement.spacedBy(UiTokens.KeyCapGap),
+            ) {
                 GlassPanel(
                     Modifier.fillMaxWidth().height(UiTokens.textFieldHeight(false)),
                     style = GlassStyles.Card,
