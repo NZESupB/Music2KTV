@@ -136,6 +136,15 @@ interface QueueDao {
     @Query("DELETE FROM queue_item WHERE id = :id")
     suspend fun delete(id: Long)
 
+    @Query("SELECT EXISTS(SELECT 1 FROM queue_item WHERE songId = :songId)")
+    suspend fun containsSong(songId: Long): Boolean
+
+    @Transaction
+    suspend fun enqueueIfAbsent(
+        songId: Long,
+        now: Long,
+    ): Int? = if (containsSong(songId)) null else enqueue(songId, null, now)
+
     /** 追加到队尾，返回 1 起的排队位置。 */
     @Transaction
     suspend fun enqueue(

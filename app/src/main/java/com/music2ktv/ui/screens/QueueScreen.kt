@@ -14,6 +14,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
@@ -25,13 +28,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.data.db.QueueRow
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
+import com.music2ktv.ui.components.ConfirmAction
 import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassPageHeader
+import com.music2ktv.ui.components.SongArt
 import com.music2ktv.ui.components.formatDuration
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
@@ -42,7 +48,6 @@ import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import com.music2ktv.ui.theme.tabularNumbers
 
-/** 已点队列：首行为下一首；每行可置顶、移除。 */
 @Composable
 fun QueueScreen(
     vm: MainViewModel,
@@ -58,6 +63,8 @@ fun QueueScreen(
     val queue by vm.queue.collectAsStateWithLifecycle()
     val playback by vm.playback.collectAsStateWithLifecycle()
     val pinButtonWidth = if (isTouch) 68.dp else 60.dp
+    var removing by remember { mutableStateOf<QueueRow?>(null) }
+    val next = queue.firstOrNull { it.queueId != playback.queueId }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch))) {
         GlassPageHeader(
@@ -82,7 +89,7 @@ fun QueueScreen(
             ) {
                 itemsIndexed(queue, key = { _, item -> item.queueId }) { index, item ->
                     val isPlayingItem = item.queueId == playback.queueId
-                    val isNextItem = !isPlayingItem && queue.firstOrNull { it.queueId != playback.queueId }?.queueId == item.queueId
+                    val isNextItem = next?.queueId == item.queueId
                     GlassPanel(
                         modifier =
                             Modifier
@@ -117,6 +124,7 @@ fun QueueScreen(
                                 softWrap = false,
                                 modifier = Modifier.width(48.dp),
                             )
+                            if (!isTouch) SongArt(item.songId)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = item.title,
@@ -142,7 +150,7 @@ fun QueueScreen(
                                 modifier = Modifier.widthIn(min = 44.dp),
                             )
                             // 首行无「置顶」时保留同宽占位，使所有行的时长与移除列严格纵向对齐
-                            if (index > 0) {
+                            if (!isNextItem && !isPlayingItem) {
                                 CapsuleButton(
                                     label = "置顶",
                                     onClick = {
@@ -158,16 +166,30 @@ fun QueueScreen(
                             }
                             CapsuleButton(
                                 label = "移除",
-                                onClick = {
-                                    // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
-                                    if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
-                                    vm.removeFromQueue(item)
-                                },
+                                onClick = { removing = item },
                                 size = ButtonSize.Compact,
                             )
                         }
                     }
                 }
+            }
+        }
+    }
+    removing?.let { song ->
+        val current = song.queueId == playback.queueId
+        val detail = if (current) next?.let { "下一首是《${it.title}》。" } ?: "队列中没有下一首。" else ""
+        ConfirmAction("移除歌曲？", "将从队列移除《${song.title}》。$detail", "移除", { removing = null }) {
+            removing = null
+            val index = queue.indexOfFirst { it.queueId == song.queueId }
+            if (index >= 0) {
+                if (!isTouch) {
+                    when {
+                        queue.size == 1 -> primary.requestFocus()
+                        index == queue.lastIndex -> focusManager.moveFocus(FocusDirection.Up)
+                        else -> focusManager.moveFocus(FocusDirection.Down)
+                    }
+                }
+                vm.removeFromQueue(song)
             }
         }
     }

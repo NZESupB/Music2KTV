@@ -28,6 +28,8 @@ import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.IntOffset
 import com.music2ktv.engine.image.ImageFilters
+import com.music2ktv.ui.theme.LocalLightTheme
+import com.music2ktv.ui.theme.Palette
 import kotlin.math.roundToInt
 
 private val ALWAYS_FOCUSED: () -> Float = { 1f }
@@ -75,6 +77,7 @@ private class GlassNode(
     CompositionLocalConsumerModifierNode {
     private var positionInRoot = Offset.Zero
     private var cachedSize = Size.Unspecified
+    private var cachedLightTheme = false
     private var path = Path()
     private var border: Brush = Brush.verticalGradient(listOf(Color.White, Color.White))
     private var gloss: Brush = Brush.verticalGradient(listOf(Color.White, Color.White))
@@ -102,13 +105,19 @@ private class GlassNode(
     }
 
     override fun ContentDrawScope.draw() {
-        if (size != cachedSize) {
+        val light = currentValueOf(LocalLightTheme)
+        if (size != cachedSize || light != cachedLightTheme) {
             cachedSize = size
+            cachedLightTheme = light
             path = Path().apply { addOutline(style.shape.createOutline(size, layoutDirection, this@draw)) }
             border =
-                Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = style.borderTopAlpha), Color.White.copy(alpha = style.borderBottomAlpha)),
-                )
+                if (light) {
+                    Brush.verticalGradient(listOf(Palette.BgTop.copy(alpha = 0.16f), Palette.BgTop.copy(alpha = 0.24f)))
+                } else {
+                    Brush.verticalGradient(
+                        listOf(Color.White.copy(alpha = style.borderTopAlpha), Color.White.copy(alpha = style.borderBottomAlpha)),
+                    )
+                }
             gloss =
                 Brush.verticalGradient(
                     0f to Color.White.copy(alpha = style.glossAlpha),
@@ -130,7 +139,7 @@ private class GlassNode(
                     filterQuality = FilterQuality.Low,
                 )
             }
-            drawRect(Color.Black.copy(alpha = style.scrimAlpha))
+            drawRect((if (light) Color.White else Color.Black).copy(alpha = style.scrimAlpha))
             drawRect(style.tint.copy(alpha = fillAlpha))
             drawRect(gloss)
             drawRect(GrainTexture.brush, alpha = style.grainAlpha, blendMode = BlendMode.Overlay)

@@ -141,7 +141,7 @@ fun KtvScene(
         }
     val secondaryAccent =
         remember(ambient) {
-            if (ambient != null) Color(ambient.accentArgb.toInt()) else Palette.Cyan
+            if (ambient != null) Color(ambient.accentArgb.toInt()) else Palette.NeonCyan
         }
     val backdrop = remember(colors) { BackdropSource.Gradient(colors) }
 

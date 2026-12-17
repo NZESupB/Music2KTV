@@ -15,6 +15,7 @@ data class SettingsState(
     val providerOrder: List<String> = ONLINE_PROVIDERS,
     val enabledProviders: Set<String> = ONLINE_PROVIDERS.toSet(),
     val animations: Boolean = true,
+    val lightTheme: Boolean = false,
     val lanAutoStart: Boolean = false,
     val lyricFontSizeSp: Int = LyricLayoutMetrics.DEFAULT_FONT_SIZE_SP,
     val lyricFont: LyricFont = LyricFont.SANS,
@@ -45,6 +46,8 @@ class Preferences(
     val state = _state.asStateFlow()
 
     fun animations(enabled: Boolean) = update { putBoolean(KEY_ANIMATIONS, enabled) }
+
+    fun lightTheme(enabled: Boolean) = update { putBoolean(KEY_LIGHT_THEME, enabled) }
 
     fun lanAutoStart(enabled: Boolean) = update { putBoolean(KEY_LAN_AUTO_START, enabled) }
 
@@ -93,6 +96,7 @@ class Preferences(
         internal const val KEY_ORDER = "order"
         internal const val KEY_PROVIDERS = "providers"
         internal const val KEY_ANIMATIONS = "animations"
+        internal const val KEY_LIGHT_THEME = "light_theme"
         internal const val KEY_LAN_AUTO_START = "lan_auto_start"
         internal const val KEY_LYRIC_FONT_SIZE = "lyric_font_size"
         internal const val KEY_LYRIC_FONT = "lyric_font"
@@ -133,6 +137,7 @@ class Preferences(
             lastUpdateCheckAtMs: Long = 0L,
             vocalCut: Boolean = false,
             vocalCutStrength: Float = 1f,
+            lightTheme: Boolean = false,
         ): SettingsState {
             val order =
                 orderRaw
@@ -144,6 +149,7 @@ class Preferences(
                 providerOrder = order + ONLINE_PROVIDERS.filter { it !in order },
                 enabledProviders = (providersRaw ?: ONLINE_PROVIDERS.toSet()).intersect(ONLINE_PROVIDERS.toSet()),
                 animations = animations,
+                lightTheme = lightTheme,
                 lanAutoStart = lanAutoStart,
                 lyricFontSizeSp = LyricLayoutMetrics.clampFontSizeSp(lyricFontSizeSp),
                 lyricFont = parseLyricFont(lyricFontRaw),
@@ -170,6 +176,7 @@ class Preferences(
             orderRaw = prefs.getString(KEY_ORDER, ""),
             providersRaw = prefs.getStringSet(KEY_PROVIDERS, ONLINE_PROVIDERS.toSet()),
             animations = prefs.getBoolean(KEY_ANIMATIONS, true),
+            lightTheme = prefs.getBoolean(KEY_LIGHT_THEME, false),
             lanAutoStart = prefs.getBoolean(KEY_LAN_AUTO_START, false),
             lyricFontSizeSp = prefs.getInt(KEY_LYRIC_FONT_SIZE, LyricLayoutMetrics.DEFAULT_FONT_SIZE_SP),
             lyricFontRaw = prefs.getString(KEY_LYRIC_FONT, LyricFont.SANS.name),

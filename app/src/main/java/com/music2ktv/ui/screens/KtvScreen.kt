@@ -69,6 +69,7 @@ import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
+import com.music2ktv.ui.components.ConfirmAction
 import com.music2ktv.ui.components.GlassDialog
 import com.music2ktv.ui.components.PairingQr
 import com.music2ktv.ui.components.ProgressTrack
@@ -142,6 +143,7 @@ fun KtvScreen(
     val artwork by rememberArtwork(vm.artwork, playback.song)
     val position = rememberPlaybackPosition(playback)
     var overlay by remember { mutableStateOf(PlaybackOverlay.NONE) }
+    var skip by remember(playback.queueId) { mutableStateOf(false) }
     var pagingState by remember { mutableStateOf(PlainLyricPagingState()) }
     val effectivePaging = pagingState.syncSource(playback.song?.id, lyric.selected, lyric.lyrics)
     SideEffect {
@@ -169,7 +171,7 @@ fun KtvScreen(
                     true
                 }
                 code == AndroidKeyEvent.KEYCODE_CHANNEL_UP || code == AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> {
-                    if (!down) vm.player.next()
+                    if (!down && playback.queueId != null) skip = true
                     true
                 }
                 code == AndroidKeyEvent.KEYCODE_DPAD_CENTER || code == AndroidKeyEvent.KEYCODE_ENTER -> {
@@ -529,7 +531,7 @@ fun KtvScreen(
                                 modifier = Modifier.widthIn(min = 68.dp).focusRequester(focus),
                                 tone = ButtonTone.Accent,
                             )
-                            CapsuleButton("下一首", vm.player::next)
+                            CapsuleButton("下一首", { skip = true }, enabled = playback.queueId != null)
                             CapsuleButton(
                                 label = if (playback.vocalCut) "恢复原唱" else "AI 消人声",
                                 onClick = { vm.player.setVocalCut(!playback.vocalCut) },
@@ -718,6 +720,15 @@ fun KtvScreen(
 
         // 3. 返回主页模态弹窗（复用标准 GlassDialog；返回键由 KtvScreen 顶层 BackHandler 统一管理）
         val homeVisible = overlay == PlaybackOverlay.HOME
+        if (active && skip) {
+            val current = playback.queueId
+            val nextTitle = queue.firstOrNull { it.queueId != current }?.title
+            val detail = if (nextTitle == null) "队列中没有下一首。" else "下一首是《$nextTitle》。"
+            ConfirmAction("切到下一首？", "即将切掉《$songTitle》。$detail", "切歌", { skip = false }) {
+                skip = false
+                if (vm.playback.value.queueId == current) vm.player.next()
+            }
+        }
         GlassDialog(
             visible = homeVisible,
             onDismissRequest = { overlay = PlaybackOverlay.NONE },

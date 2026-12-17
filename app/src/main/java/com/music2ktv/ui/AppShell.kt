@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -80,10 +81,14 @@ import com.music2ktv.ui.motion.rememberSystemMotionAllowed
 import com.music2ktv.ui.screens.KtvScreen
 import com.music2ktv.ui.screens.MicrophoneScreen
 import com.music2ktv.ui.screens.PhoneScreen
-import com.music2ktv.ui.screens.PickerScreen
 import com.music2ktv.ui.screens.QueueScreen
 import com.music2ktv.ui.screens.SettingsScreen
 import com.music2ktv.ui.screens.SourcesScreen
+import com.music2ktv.ui.screens.TouchPickerScreen
+import com.music2ktv.ui.screens.TvHeader
+import com.music2ktv.ui.screens.TvPickerFocus
+import com.music2ktv.ui.screens.TvPickerScreen
+import com.music2ktv.ui.theme.Music2KtvTheme
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import kotlinx.coroutines.delay
@@ -162,6 +167,7 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
 
     val isTouch = LocalIsTouch.current
     val density = LocalDensity.current
+    val pickerFocus = remember { TvPickerFocus() }
     val rootPadding =
         if (isTouch) {
             Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 12.dp, vertical = 8.dp)
@@ -209,127 +215,135 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                         )
                     }
                 } else {
-                    GlassBackdrop(source = AppBackdrop, modifier = Modifier.fillMaxSize()) {
-                        Row(
-                            Modifier
-                                .fillMaxSize()
-                                .then(rootPadding)
-                                .blockFocusWhen(!shellActive || showUpdateDialog),
-                        ) {
-                            NavRail(
-                                current = lastShellScreen,
-                                queueSize = queue.size,
-                                hasUpdateBadge = hasUpdateBadge,
-                                onSelect = navigate,
-                            )
-                            Spacer(Modifier.width(if (isTouch) 12.dp else 20.dp))
-                            Column(Modifier.weight(1f).fillMaxHeight()) {
-                                Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    val pickerVisible = lastShellScreen == AppScreen.PICKER
-                                    PickerLayer(
-                                        visible = pickerVisible,
-                                        active = pickerVisible && shellActive && !showUpdateDialog,
-                                    ) {
-                                        PickerScreen(vm, focusToken)
+                    val light = !isTouch && settings.lightTheme
+                    Music2KtvTheme(light = light) {
+                        GlassBackdrop(source = if (light) LightBackdrop else AppBackdrop, modifier = Modifier.fillMaxSize()) {
+                            Row(
+                                Modifier
+                                    .fillMaxSize()
+                                    .then(rootPadding)
+                                    .blockFocusWhen(!shellActive || showUpdateDialog),
+                            ) {
+                                if (isTouch) {
+                                    NavRail(lastShellScreen, queue.size, hasUpdateBadge, navigate)
+                                    Spacer(Modifier.width(12.dp))
+                                }
+                                Column(Modifier.weight(1f).fillMaxHeight()) {
+                                    if (!isTouch) {
+                                        TvHeader(lastShellScreen, queue.size, hasUpdateBadge, pickerFocus, toast, navigate)
+                                        Spacer(Modifier.height(UiTokens.CardPadding))
                                     }
-                                    AnimatedContent(
-                                        targetState = lastShellScreen,
-                                        modifier = Modifier.fillMaxSize(),
-                                        transitionSpec = {
-                                            if (!motionEnabled) {
-                                                EnterTransition.None togetherWith ExitTransition.None
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        val pickerVisible = lastShellScreen == AppScreen.PICKER
+                                        PickerLayer(
+                                            visible = pickerVisible,
+                                            active = pickerVisible && shellActive && !showUpdateDialog,
+                                        ) {
+                                            if (isTouch) {
+                                                TouchPickerScreen(vm)
                                             } else {
-                                                val offsetPx = with(density) { 12.dp.roundToPx() }
-                                                (
-                                                    fadeIn(
-                                                        MotionTokens.tweenSpec(
-                                                            MotionTokens.MEDIUM_MS,
-                                                            MotionTokens.Decelerate,
-                                                            enabled = true,
-                                                        ),
-                                                    ) +
-                                                        slideInVertically(
+                                                TvPickerScreen(vm, focusToken, pickerFocus, queue, playback.queueId, navigate)
+                                            }
+                                        }
+                                        AnimatedContent(
+                                            targetState = lastShellScreen,
+                                            modifier = Modifier.fillMaxSize(),
+                                            transitionSpec = {
+                                                if (!motionEnabled) {
+                                                    EnterTransition.None togetherWith ExitTransition.None
+                                                } else {
+                                                    val offsetPx = with(density) { 12.dp.roundToPx() }
+                                                    (
+                                                        fadeIn(
                                                             MotionTokens.tweenSpec(
                                                                 MotionTokens.MEDIUM_MS,
-                                                                MotionTokens.Emphasized,
+                                                                MotionTokens.Decelerate,
                                                                 enabled = true,
                                                             ),
-                                                        ) { offsetPx }
-                                                ) togetherWith
-                                                    fadeOut(MotionTokens.tweenSpec(130, MotionTokens.Accelerate, enabled = true))
-                                            }
-                                        },
-                                        label = "appShellPageTransition",
-                                    ) { page ->
-                                        val pageActive =
-                                            shellActive && transition.targetState == EnterExitState.Visible && !showUpdateDialog
-                                        CompositionLocalProvider(LocalPageActive provides pageActive) {
-                                            Box(Modifier.fillMaxSize().blockFocusWhen(!pageActive)) {
-                                                when (page) {
-                                                    AppScreen.PICKER -> Unit
-                                                    AppScreen.QUEUE ->
-                                                        QueueScreen(
-                                                            vm,
-                                                            focusToken,
-                                                            onBack = backToPicker,
-                                                            onPickSongs = backToPicker,
-                                                            onPlay = {
-                                                                vm.startPlayback()
-                                                                navigate(AppScreen.KTV)
-                                                            },
-                                                        )
-                                                    AppScreen.SOURCES -> SourcesScreen(vm, focusToken, onBack = backToPicker)
-                                                    AppScreen.KTV -> Unit
-                                                    AppScreen.PHONE -> PhoneScreen(vm, focusToken, onBack = backToPicker)
-                                                    AppScreen.MICROPHONE -> MicrophoneScreen(vm, focusToken, onBack = backToPicker)
-                                                    AppScreen.SETTINGS ->
-                                                        SettingsScreen(
-                                                            vm,
-                                                            focusToken,
-                                                            onBack = backToPicker,
-                                                            onMicrophone = { navigate(AppScreen.MICROPHONE) },
-                                                        )
+                                                        ) +
+                                                            slideInVertically(
+                                                                MotionTokens.tweenSpec(
+                                                                    MotionTokens.MEDIUM_MS,
+                                                                    MotionTokens.Emphasized,
+                                                                    enabled = true,
+                                                                ),
+                                                            ) { offsetPx }
+                                                    ) togetherWith
+                                                        fadeOut(MotionTokens.tweenSpec(130, MotionTokens.Accelerate, enabled = true))
+                                                }
+                                            },
+                                            label = "appShellPageTransition",
+                                        ) { page ->
+                                            val pageActive =
+                                                shellActive && transition.targetState == EnterExitState.Visible && !showUpdateDialog
+                                            CompositionLocalProvider(LocalPageActive provides pageActive) {
+                                                Box(Modifier.fillMaxSize().blockFocusWhen(!pageActive)) {
+                                                    when (page) {
+                                                        AppScreen.PICKER -> Unit
+                                                        AppScreen.QUEUE ->
+                                                            QueueScreen(
+                                                                vm,
+                                                                focusToken,
+                                                                onBack = backToPicker,
+                                                                onPickSongs = backToPicker,
+                                                                onPlay = {
+                                                                    vm.startPlayback()
+                                                                    navigate(AppScreen.KTV)
+                                                                },
+                                                            )
+                                                        AppScreen.SOURCES -> SourcesScreen(vm, focusToken, onBack = backToPicker)
+                                                        AppScreen.KTV -> Unit
+                                                        AppScreen.PHONE -> PhoneScreen(vm, focusToken, onBack = backToPicker)
+                                                        AppScreen.MICROPHONE -> MicrophoneScreen(vm, focusToken, onBack = backToPicker)
+                                                        AppScreen.SETTINGS ->
+                                                            SettingsScreen(
+                                                                vm,
+                                                                focusToken,
+                                                                onBack = backToPicker,
+                                                                onMicrophone = { navigate(AppScreen.MICROPHONE) },
+                                                            )
+                                                    }
                                                 }
                                             }
                                         }
+                                        if (isTouch) {
+                                            ToastHost(toast, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
+                                        }
                                     }
-                                    // 提示条停驻内容区底部、迷你播放器正上方，居中且永不遮挡播放按钮
-                                    ToastHost(
-                                        message = toast,
-                                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                                    MiniPlayer(
+                                        playback = playback,
+                                        queueSize = queue.size,
+                                        onTogglePlay = vm.player::togglePause,
+                                        onOpenKtv = { navigate(AppScreen.KTV) },
+                                        onOpenQueue = { navigate(AppScreen.QUEUE) },
+                                        onOpenPicker = { navigate(AppScreen.PICKER) },
+                                        upcoming = if (!isTouch) queue.firstOrNull() else null,
+                                        playerFocus = if (!isTouch) pickerFocus.player else null,
+                                        modifier = Modifier.padding(top = if (isTouch) 6.dp else UiTokens.CardPadding),
                                     )
                                 }
-                                MiniPlayer(
-                                    playback = playback,
-                                    queueSize = queue.size,
-                                    onTogglePlay = vm.player::togglePause,
-                                    onOpenKtv = { navigate(AppScreen.KTV) },
-                                    onOpenQueue = { navigate(AppScreen.QUEUE) },
-                                    onOpenPicker = { navigate(AppScreen.PICKER) },
-                                    modifier = Modifier.padding(top = if (isTouch) 6.dp else 10.dp),
-                                )
                             }
+                            UpdateDialog(
+                                visible = shellActive && showUpdateDialog,
+                                state = updateState,
+                                currentVersionName = vm.updates.currentVersionName,
+                                onStartDownload = vm::startUpdateDownload,
+                                onCancelDownload = {
+                                    vm.cancelUpdateDownload()
+                                    focusToken++
+                                },
+                                onIgnoreRelease = {
+                                    vm.ignoreUpdateRelease()
+                                    focusToken++
+                                },
+                                onRequestPermission = { vm.requestInstallPermission() },
+                                onInstallReady = vm::installReadyApk,
+                                onDismiss = {
+                                    vm.dismissUpdateDialog()
+                                    focusToken++
+                                },
+                            )
                         }
-                        UpdateDialog(
-                            visible = shellActive && showUpdateDialog,
-                            state = updateState,
-                            currentVersionName = vm.updates.currentVersionName,
-                            onStartDownload = vm::startUpdateDownload,
-                            onCancelDownload = {
-                                vm.cancelUpdateDownload()
-                                focusToken++
-                            },
-                            onIgnoreRelease = {
-                                vm.ignoreUpdateRelease()
-                                focusToken++
-                            },
-                            onRequestPermission = { vm.requestInstallPermission() },
-                            onInstallReady = vm::installReadyApk,
-                            onDismiss = {
-                                vm.dismissUpdateDialog()
-                                focusToken++
-                            },
-                        )
                     }
                 }
             }
@@ -481,14 +495,24 @@ private fun NavRail(
 }
 
 /** 全局背景：深色渐变 + 品牌色大光晕，供玻璃层模糊。 */
-private val AppBackdrop =
+internal val AppBackdrop =
     BackdropSource.Gradient(
         colors = listOf(Palette.BgTop, Palette.BgBottom, Color(0xFF12324A)),
         blobs =
             listOf(
                 Blob(0.18f, 0.30f, 0.30f, Palette.Magenta.copy(alpha = 0.50f)),
-                Blob(0.82f, 0.72f, 0.34f, Palette.Cyan.copy(alpha = 0.36f)),
+                Blob(0.82f, 0.72f, 0.34f, Palette.NeonCyan.copy(alpha = 0.36f)),
                 Blob(0.56f, 0.12f, 0.22f, Palette.Violet.copy(alpha = 0.50f)),
-                Blob(0.10f, 0.88f, 0.16f, Palette.Amber.copy(alpha = 0.40f)),
+                Blob(0.10f, 0.88f, 0.16f, Palette.NeonAmber.copy(alpha = 0.40f)),
+            ),
+    )
+
+internal val LightBackdrop =
+    BackdropSource.Gradient(
+        colors = listOf(Palette.Paper, Color(0xFFE8E3FF), Palette.Paper),
+        blobs =
+            listOf(
+                Blob(0.04f, 0.05f, 0.52f, Palette.Magenta.copy(alpha = 0.18f)),
+                Blob(0.98f, 0.94f, 0.48f, Palette.NeonCyan.copy(alpha = 0.28f)),
             ),
     )

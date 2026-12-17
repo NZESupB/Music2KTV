@@ -17,10 +17,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.playback.PlaybackState
 import com.music2ktv.engine.io.BufferingSpeedTracker
 import com.music2ktv.engine.io.DownloadProgress
@@ -46,10 +49,14 @@ fun MiniPlayer(
     onOpenQueue: () -> Unit,
     onOpenPicker: () -> Unit,
     modifier: Modifier = Modifier,
+    upcoming: QueueRow? = null,
+    playerFocus: FocusRequester? = null,
 ) {
     val isTouch = LocalIsTouch.current
     val motionEnabled = LocalMotionEnabled.current
     val song = playback.song
+    val playerModifier = if (playerFocus != null) Modifier.focusRequester(playerFocus) else Modifier
+    val preview = upcoming?.takeIf { song == null }
     val download =
         DownloadProgress.describe(
             bytesPerSec = playback.downloadBytesPerSec,
@@ -66,8 +73,14 @@ fun MiniPlayer(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (!isTouch) (song?.id ?: preview?.songId)?.let { SongArt(it) }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                val trackMeta = song?.let { MiniTrackMeta(it.id, it.title, it.artist ?: "未知歌手") }
+                val trackMeta =
+                    song?.let {
+                        val artist = it.artist ?: "未知歌手"
+                        val detail = playback.singer?.let { name -> "$artist · $name 点" } ?: artist
+                        MiniTrackMeta(it.id, it.title, if (isTouch) artist else detail)
+                    } ?: preview?.let { MiniTrackMeta(it.songId, it.title, "待播放 · ${it.artist ?: "未知歌手"}") }
                 AnimatedContent(
                     targetState = trackMeta,
                     contentKey = { it?.id },
@@ -141,22 +154,28 @@ fun MiniPlayer(
                     trackHeight = 4.dp,
                 )
             }
-            if (song == null) {
+            if (song == null && preview == null) {
                 if (queueSize > 0) {
                     CapsuleButton("已点 $queueSize 首", onClick = onOpenQueue, size = ButtonSize.Compact)
                     CapsuleButton("继续演唱", onClick = onOpenKtv, size = ButtonSize.Compact, tone = ButtonTone.Accent)
                 } else {
-                    CapsuleButton("去点歌", onClick = onOpenPicker, size = ButtonSize.Compact, tone = ButtonTone.Accent)
+                    CapsuleButton(
+                        "去点歌",
+                        onClick = onOpenPicker,
+                        modifier = playerModifier,
+                        size = ButtonSize.Compact,
+                        tone = ButtonTone.Accent,
+                    )
                 }
             } else {
-                CapsuleButton("已点 $queueSize 首", onClick = onOpenQueue, size = ButtonSize.Compact)
+                if (isTouch) CapsuleButton("已点 $queueSize 首", onClick = onOpenQueue, size = ButtonSize.Compact)
                 CapsuleButton(
                     label = playButtonLabel(playback),
                     onClick = onTogglePlay,
                     modifier = Modifier.widthIn(min = 68.dp),
                     size = ButtonSize.Compact,
                 )
-                CapsuleButton("全屏演唱", onClick = onOpenKtv, size = ButtonSize.Compact, tone = ButtonTone.Accent)
+                CapsuleButton("全屏演唱", onClick = onOpenKtv, modifier = playerModifier, size = ButtonSize.Compact, tone = ButtonTone.Accent)
             }
         }
     }
@@ -179,7 +198,8 @@ private fun playbackTimeText(playback: PlaybackState): String =
     if (playback.song == null) {
         ""
     } else {
-        "${formatDuration(playback.positionMs)} / ${formatDuration(playback.durationMs)}"
+        val elapsed = if (playback.positionMs == 0L) "00:00" else formatDuration(playback.positionMs)
+        "$elapsed / ${formatDuration(playback.durationMs)}"
     }
 
 private fun downloadText(download: DownloadProgress): String =
