@@ -1,6 +1,8 @@
 package com.music2ktv
 
+import android.app.UiModeManager
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.WindowManager
@@ -28,8 +30,13 @@ import kotlinx.coroutines.delay
 /** 唯一 Activity；界面全部在 [AppShell] 内用 Compose 切换。 */
 class MainActivity : ComponentActivity() {
     private val isTouchDevice: Boolean by lazy {
-        packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) &&
-            !packageManager.hasSystemFeature("android.software.leanback")
+        val uiMode = getSystemService(UiModeManager::class.java)?.currentModeType
+        val isTv =
+            uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+                packageManager.hasSystemFeature("android.software.leanback") ||
+                @Suppress("DEPRECATION")
+                packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+        !isTv && packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

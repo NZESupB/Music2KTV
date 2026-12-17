@@ -23,15 +23,12 @@ import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.update.MirrorMode
 import com.music2ktv.engine.update.MirrorUrlRewriter
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -69,7 +66,6 @@ data class BrowseSelection(
 )
 
 /** 主界面共享状态：曲库、队列、数据源、扫描与提示。各页面只读取自己需要的部分。 */
-@OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
     private val app: AppContainer,
 ) : ViewModel() {
@@ -259,29 +255,14 @@ class MainViewModel(
         toast("已自动保存")
     }
 
-    private val _query = MutableStateFlow("")
-    val query: StateFlow<String> = _query.asStateFlow()
     private val _browse = MutableStateFlow(BrowseSelection())
     val browse = _browse.asStateFlow()
 
     // 分类页离开就停掉全库查询，避免扫描批次触发无用的路径分组和排序。保留最后的结果供返回时显示。
     val artists = app.library.artists().stateIn(viewModelScope, SharingStarted.WhileSubscribed(), emptyList())
     val folders = app.library.folders().stateIn(viewModelScope, SharingStarted.WhileSubscribed(), emptyList())
-    val results: StateFlow<List<SongRow>> =
-        combine(_query, _browse) { query, selection -> query to selection }
-            .flatMapLatest { (query, selection) ->
-                app.library.search(
-                    query,
-                    PAGE_SIZE,
-                    selection.page * PAGE_SIZE,
-                    selection.artist,
-                    selection.folder?.sourceId,
-                    selection.folder?.let { if (it.path.isEmpty()) "" else "${it.path}/" },
-                )
-            }.stateIn(emptyList())
 
     fun browseMode(mode: BrowseMode) {
-        _query.value = ""
         _browse.value = BrowseSelection(mode)
     }
 
@@ -298,11 +279,6 @@ class MainViewModel(
         _browse.value = current.copy(page = (current.page + delta).coerceAtLeast(0))
     }
 
-    fun setQuery(text: String) {
-        _browse.value = _browse.value.copy(page = 0)
-        _query.value = normalizeQuery(text)
-    }
-
     fun tvSongs(
         query: String,
         batch: BrowseSelection,
@@ -315,11 +291,6 @@ class MainViewModel(
             batch.folder?.sourceId,
             batch.folder?.let { if (it.path.isEmpty()) "" else "${it.path}/" },
         )
-
-    fun clearQuery() {
-        _browse.value = _browse.value.copy(page = 0)
-        _query.value = ""
-    }
 
     fun enqueue(
         song: SongRow,
@@ -531,35 +502,6 @@ class MainViewModel(
     companion object {
         const val PAGE_SIZE = 100
         const val MAX_QUERY = 8
-
-        internal data class NormalizedQueryState(
-            val text: String,
-            val selectionStart: Int,
-            val selectionEnd: Int,
-        )
-
-        internal fun normalizeQuery(raw: String): String =
-            raw
-                .uppercase()
-                .filter { it in 'A'..'Z' || it in '0'..'9' || it == ' ' }
-                .take(MAX_QUERY)
-
-        /** 规范化输入文本并把原始光标选区（锚点/焦点）映射到新文本偏移，共用同一过滤规则。 */
-        internal fun normalizeQueryWithSelection(
-            raw: String,
-            selectionStart: Int,
-            selectionEnd: Int,
-        ): NormalizedQueryState {
-            val normalized = normalizeQuery(raw)
-            val mapOffset: (Int) -> Int = { offset ->
-                normalizeQuery(raw.take(offset.coerceIn(0, raw.length))).length.coerceAtMost(normalized.length)
-            }
-            return NormalizedQueryState(
-                text = normalized,
-                selectionStart = mapOffset(selectionStart),
-                selectionEnd = mapOffset(selectionEnd),
-            )
-        }
 
         val Factory =
             viewModelFactory {

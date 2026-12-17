@@ -34,19 +34,20 @@ internal fun ModalSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val light = LocalLightTheme.current
+    val isTouch = LocalIsTouch.current
     Dialog(onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         GlassBackdrop(
             if (light) LightBackdrop else AppBackdrop,
             Modifier
-                .padding(20.dp)
+                .padding(if (isTouch) 10.dp else 20.dp)
                 .widthIn(max = width)
                 .fillMaxWidth()
                 .clip(GlassStyles.Sheet.shape),
         ) {
             GlassPanel(style = GlassStyles.Sheet) {
                 Column(
-                    Modifier.fillMaxWidth().padding(UiTokens.dialogPadding(LocalIsTouch.current)),
-                    verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(LocalIsTouch.current)),
+                    Modifier.fillMaxWidth().padding(UiTokens.dialogPadding(isTouch)),
+                    verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch)),
                     content = content,
                 )
             }
