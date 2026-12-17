@@ -15,10 +15,7 @@ object UiTokens {
     /** 常规按钮高度：标题栏、模式切换、表单提交、设置开关、KTV 浮层、对话框。 */
     fun buttonRegularHeight(isTouch: Boolean): Dp = if (isTouch) 44.dp else 36.dp
 
-    /** 侧栏导航项高度：与常规按钮保持同一高度阶梯。 */
-    fun navItemHeight(isTouch: Boolean): Dp = if (isTouch) 44.dp else 36.dp
-
-    /** 单行输入框高度（GlassTextField、触屏搜索框、TV 搜索展示框）。 */
+    /** 单行输入框高度（GlassTextField、TV 搜索展示框）。 */
     fun textFieldHeight(isTouch: Boolean): Dp = if (isTouch) 44.dp else 40.dp
 
     /** 全站 6 个业务页顶部标题栏最小高度，保证切页与子浏览进退零垂直跳动。 */
@@ -41,9 +38,6 @@ object UiTokens {
 
     /** 主页底部常驻迷你播放器高度。 */
     fun miniPlayerHeight(isTouch: Boolean): Dp = if (isTouch) 76.dp else 64.dp
-
-    /** 侧栏宽度。 */
-    fun navRailWidth(isTouch: Boolean): Dp = if (isTouch) 124.dp else 132.dp
 
     /** 区块垂直间距。 */
     fun sectionSpacing(isTouch: Boolean): Dp = if (isTouch) 10.dp else 12.dp
