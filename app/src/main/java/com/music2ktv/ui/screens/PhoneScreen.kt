@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -38,6 +39,7 @@ import com.music2ktv.ui.components.ModalSheet
 import com.music2ktv.ui.components.PairingQr
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
+import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 
@@ -64,7 +66,11 @@ internal fun PairingSheet(
     ModalSheet(onDismiss, width = 660.dp) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
             GlassPanel(Modifier.size(234.dp), contentAlignment = Alignment.Center) {
-                if (url == null) PhoneSymbol() else PairingQr(url, Modifier.fillMaxSize())
+                if (url == null) {
+                    PhoneSymbol()
+                } else {
+                    PairingQr(url, Modifier.padding(12.dp).fillMaxSize().clip(GlassStyles.Key.shape))
+                }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(UiTokens.CardPadding)) {
                 val first = rememberFocusOn(state.running)

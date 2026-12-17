@@ -628,7 +628,10 @@ private fun SearchSheet(
             focus.songId = null
         }
         rememberFocusOn(Unit, focus.search)
-        Row(Modifier.fillMaxWidth().height(356.dp), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+        Row(
+            Modifier.fillMaxWidth().height(356.dp + UiTokens.buttonRegularHeight(false)),
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
+        ) {
             Column(Modifier.width(UiTokens.KeyboardWidth), verticalArrangement = Arrangement.spacedBy(UiTokens.KeyCapGap)) {
                 GlassPanel(
                     Modifier.fillMaxWidth().height(UiTokens.textFieldHeight(false)),

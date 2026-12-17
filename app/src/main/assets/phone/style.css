@@ -186,7 +186,6 @@ main > section { flex: 1; min-height: 0; display: flex; flex-direction: column; 
 .song-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
 .song-info h3 { font-size: 17px; line-height: 1.35; overflow-wrap: anywhere; }
 .song-info p { font-size: 13px; min-width: 0; overflow: hidden; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
-#song-list .song-info p { white-space: normal; overflow-wrap: anywhere; }
 #source-list .song-info p { white-space: normal; overflow-wrap: anywhere; }
 .song > button { flex-shrink: 0; color: var(--accent); background: var(--glass); min-width: 76px; padding: 8px 10px; }
 .song > button.marked { color: var(--sub); background: none; border-color: transparent; }
