@@ -5,7 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.music2ktv.data.db.SongEntity
-import com.music2ktv.data.playback.PlaybackCache
+import com.music2ktv.data.ports.AudioByteCache
 import com.music2ktv.data.source.SourceReadIntent
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.engine.image.AmbientColors
@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 class ArtworkRepository(
     private val context: Context,
     private val sources: SourceRepository,
-    private val playbackCache: PlaybackCache? = null,
+    private val playbackCache: AudioByteCache? = null,
 ) {
     private val client = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
 

@@ -54,6 +54,19 @@ class MicrophoneMonitor(
     private val _state = MutableStateFlow(MicrophoneState())
     val state = _state.asStateFlow()
     private var job: Job? = null
+    private var closed = false
+    private val deviceCallback =
+        object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refresh()
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any { it.id == _state.value.selectedId }) {
+                    stop()
+                    _state.update { it.copy(selectedId = null, error = "麦克风已断开，返听已停止") }
+                }
+                refresh()
+            }
+        }
 
     @Volatile private var generation = 0L
     private val lock = Mutex()
@@ -63,20 +76,7 @@ class MicrophoneMonitor(
     @Volatile private var output: AudioTrack? = null
 
     init {
-        manager.registerAudioDeviceCallback(
-            object : AudioDeviceCallback() {
-                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refresh()
-
-                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                    if (removedDevices.any { it.id == _state.value.selectedId }) {
-                        stop()
-                        _state.update { it.copy(selectedId = null, error = "麦克风已断开，返听已停止") }
-                    }
-                    refresh()
-                }
-            },
-            Handler(Looper.getMainLooper()),
-        )
+        manager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
         refresh()
     }
 
@@ -94,6 +94,7 @@ class MicrophoneMonitor(
     }
 
     fun start() {
+        if (closed) return
         if (_state.value.running) return
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             _state.update { it.copy(error = "需要麦克风权限，请按「开启实验返听」授权") }
@@ -215,6 +216,13 @@ class MicrophoneMonitor(
         runCatching { recorder?.stop() }
         runCatching { output?.pause() }
         _state.update { it.copy(running = false) }
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        stop()
+        manager.unregisterAudioDeviceCallback(deviceCallback)
     }
 
     private fun refresh() {

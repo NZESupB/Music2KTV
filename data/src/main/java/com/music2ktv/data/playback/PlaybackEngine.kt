@@ -22,6 +22,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.library.Library
+import com.music2ktv.data.ports.PlaybackTrackSource
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceRepository
@@ -35,10 +36,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -117,7 +121,7 @@ class PlaybackEngine(
     private val preferences: Preferences,
     /** 等播放 reader 真正 close 的上限；生产用默认值，测试可注入更短上限以确定性覆盖超时分支。 */
     private val readerCloseTimeoutMs: Long = READER_CLOSE_TIMEOUT_MS,
-) {
+) : PlaybackTrackSource {
     private val processor = KaraokeAudioProcessor()
     private val separation = VocalSeparationWorker(context, scope)
     private var separationSession: PlaybackSession? = null
@@ -127,12 +131,17 @@ class PlaybackEngine(
     val levels = processor.levels
     private val _state = MutableStateFlow(PlaybackState())
     val state = _state.asStateFlow()
+    override val tracks: Flow<SongEntity?> = state.map { it.song }.distinctUntilChanged()
+
+    override fun currentTrack(): SongEntity? = state.value.song
+
     val queue = library.queue().stateIn(scope, SharingStarted.Eagerly, emptyList())
     private var instance: ExoPlayer? = null
     private var started = false
     private var inEngineSeek = false
     private var loading: Job? = null
     private var startRequest: Job? = null
+    private var positionPollingJob: Job? = null
 
     @Volatile
     private var currentUri: String? = null
@@ -243,22 +252,28 @@ class PlaybackEngine(
                 }
             }
         }
-        scope.launch {
-            while (true) {
-                instance?.let { p ->
-                    separation.positionUs = p.currentPosition.coerceAtLeast(0) * 1000L
+    }
+
+    private fun startPositionPolling(player: ExoPlayer) {
+        if (positionPollingJob?.isActive == true) return
+        positionPollingJob =
+            scope.launch {
+                while (player.isPlaying) {
+                    separation.positionUs = player.currentPosition.coerceAtLeast(0) * 1000L
                     ensureSeparation()
-                    val isBuffering = (loading?.isActive == true) || (p.playbackState == Player.STATE_BUFFERING && p.playWhenReady)
+                    val isBuffering =
+                        (loading?.isActive == true) ||
+                            (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady)
                     val speedBps = bufferingMonitor.sample()
                     val cached = currentCacheKey?.let { cache.cachedBytes(it, currentCacheBytes) } ?: 0L
                     _state.update {
                         it.copy(
-                            playing = p.isPlaying,
+                            playing = player.isPlaying,
                             buffering = isBuffering,
                             downloadBytesPerSec = speedBps,
                             cachedBytes = cached,
-                            positionMs = p.currentPosition.coerceAtLeast(0),
-                            durationMs = p.duration.takeIf { d -> d > 0 } ?: it.song?.durationMs ?: 0,
+                            positionMs = player.currentPosition.coerceAtLeast(0),
+                            durationMs = player.duration.takeIf { duration -> duration > 0 } ?: it.song?.durationMs ?: 0,
                             sampledAtNs = System.nanoTime(),
                             vocalStatus =
                                 when {
@@ -268,10 +283,14 @@ class PlaybackEngine(
                                 },
                         )
                     }
+                    delay(100)
                 }
-                delay(100)
             }
-        }
+    }
+
+    private fun stopPositionPolling() {
+        positionPollingJob?.cancel()
+        positionPollingJob = null
     }
 
     fun start() {
@@ -484,6 +503,7 @@ class PlaybackEngine(
     }
 
     fun release() {
+        stopPositionPolling()
         playerReleased = true
         started = false
         startRequest?.cancel()
@@ -1175,6 +1195,21 @@ class PlaybackEngine(
                                 )
                             }
                             if (playbackState == Player.STATE_ENDED) next()
+                        }
+
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (isPlaying) {
+                                startPositionPolling(p)
+                            } else {
+                                stopPositionPolling()
+                                _state.update {
+                                    it.copy(
+                                        playing = false,
+                                        positionMs = p.currentPosition.coerceAtLeast(0),
+                                        sampledAtNs = System.nanoTime(),
+                                    )
+                                }
+                            }
                         }
 
                         override fun onPlayWhenReadyChanged(

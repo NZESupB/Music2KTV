@@ -241,7 +241,7 @@ class SmbFs internal constructor(
         lock.lock()
         try {
             if (cancelRequested || synchronized(abortLock) { closed }) throw IOException("SMB 数据源已关闭")
-            if (isCancelled()) throw IOException("[已脱敏]B 读取已取消")
+            if (isCancelled()) throw IOException("SMB 读取已取消")
             return share?.takeIf { it.isConnected } ?: connectLocked(isCancelled)
         } finally {
             lock.unlock()
@@ -262,19 +262,19 @@ class SmbFs internal constructor(
         val handle =
             synchronized(abortLock) {
                 if (cancelRequested || closed) throw IOException("SMB 数据源已关闭")
-                if (isCancelled()) throw IOException("[已脱敏]B 读取已取消")
+                if (isCancelled()) throw IOException("SMB 读取已取消")
                 // 上一次取消留下的句柄已作废：本次是新的传输，换一个干净句柄（取消不会永久禁用该 fs）
                 val reusable = abort?.takeIf { !it.isCancelled }
                 val created = reusable ?: SmbTransportAbort().also { abort = it }
                 // 发布后重验：已取消就拒绝继续连接（其后再登记的 socket 会被该取消位立即关闭）
-                if (created.isCancelled) throw IOException("[已脱敏]B 读取已取消")
+                if (created.isCancelled) throw IOException("SMB 读取已取消")
                 created
             }
         if (isCancelled()) {
             // 取消可能发生在句柄发布之后、本行之前：由本处主动撤销，
             // 避免"已取消的请求"建出一条不会被取消的连接。
             handle.cancel()
-            throw IOException("[已脱敏]B 读取已取消")
+            throw IOException("SMB 读取已取消")
         }
         // Android 没有桌面 JGSS/Kerberos；本应用使用用户名、密码和可选域名进行 NTLM 认证。
         // socket 工厂绑定到可取消句柄：连接尚未发布时也能被 cancel 打断。

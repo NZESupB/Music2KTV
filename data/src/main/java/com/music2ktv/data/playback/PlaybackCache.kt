@@ -13,6 +13,7 @@ import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.SimpleCache
+import com.music2ktv.data.ports.AudioByteCache
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.source.RangeSupportAware
 import com.music2ktv.engine.io.DiskCachePolicy
@@ -72,7 +73,7 @@ internal sealed interface LimitOutcome {
 open class PlaybackCache(
     context: Context,
     private val preferences: Preferences,
-) {
+) : AudioByteCache {
     private val appContext = context.applicationContext
     private val lock = Any()
 
@@ -255,7 +256,7 @@ open class PlaybackCache(
         }
 
     /** 是否正是当前活动曲（删除许可判定与诊断用）。 */
-    internal fun isActiveKey(key: String?): Boolean = synchronized(activeLock) { key != null && activeKey == key }
+    override fun isActiveKey(key: String?): Boolean = synchronized(activeLock) { key != null && activeKey == key }
 
     /**
      * 原子地取得某 key 的阶段 1 删除许可：它**此刻不是**活动曲，且没有其它删除者已持有。
@@ -354,7 +355,7 @@ open class PlaybackCache(
      * 若 `[offset, offset + length)` 已全部提交在磁盘缓存中，直接读取并返回字节；
      * 否则返回 null（绝不阻塞等待网络，也不触发下载）。
      */
-    fun readCachedRange(
+    override fun readCachedRange(
         key: String,
         offset: Long,
         length: Int,
@@ -402,7 +403,7 @@ open class PlaybackCache(
      * 仅在 [key] 正是当前活动缓存曲时，短时等待主回填提交 `[offset, offset + length)` 后直接读盘复用，
      * 消除切歌瞬间封面与首播流对同一段前导字节的重复下载；非活动曲或超时立即返回 null 由调用方兜底。
      */
-    fun awaitCachedRange(
+    override fun awaitCachedRange(
         key: String,
         offset: Long,
         length: Int,
@@ -1186,6 +1187,10 @@ open class PlaybackCache(
         synchronized(lock) {
             instance ?: createLocked()
         }
+
+    fun prepare() {
+        simpleCache()
+    }
 
     private fun createLocked(): SimpleCache {
         val cache = SimpleCache(cacheDir(), PolicyEvictor(), databaseProvider)

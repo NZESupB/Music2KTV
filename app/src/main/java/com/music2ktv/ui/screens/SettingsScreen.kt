@@ -395,7 +395,7 @@ fun SettingsScreen(
                 }
             }
             Text(
-                text = "内嵌同步歌词优先；消人声使用中置声道抵消。Music2KTV · FFmpeg 解码扩展以 GPLv3 分发；第三方许可与源码链接见随附说明。",
+                text = "内嵌同步歌词优先；消人声支持 AI 分离与中置声道抵消。Music2KTV · FFmpeg 解码扩展以 GPLv3 分发；第三方许可与源码链接见随附说明。",
                 style = MaterialTheme.typography.labelMedium,
                 color = Palette.InkDim,
             )

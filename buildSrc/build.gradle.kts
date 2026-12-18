@@ -1,0 +1,7 @@
+plugins {
+    `groovy`
+}
+
+repositories {
+    gradlePluginPortal()
+}

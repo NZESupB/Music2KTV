@@ -12,3 +12,5 @@ plugins {
 subprojects {
     apply(plugin = "org.jlleitschuh.gradle.ktlint")
 }
+
+extra["supportedAbis"] = listOf("arm64-v8a", "armeabi-v7a")

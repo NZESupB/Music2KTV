@@ -1,6 +1,8 @@
-package com.music2ktv.data.source
+package com.music2ktv.data.coordinator
 
 import com.music2ktv.data.library.ScanManager
+import com.music2ktv.data.source.SourceConfig
+import com.music2ktv.data.source.SourceRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext

@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 /** 三家接口彼此隔离，公开接口无需帐号；任何一家的协议变化不影响其余来源。 */
 class OnlineLyrics(
     private val client: OkHttpClient = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).build(),
+    private val userAgent: String = "Music2KTV",
     private val netease: String = "https://music.163.com/",
     private val qq: String = "https://c.y.qq.com/",
     private val lrclib: String = "https://lrclib.net/",
@@ -197,21 +198,9 @@ class OnlineLyrics(
                         addQueryParameter(key, value)
                     }
                 }.build()
-        val req =
-            Request
-                .Builder()
-                .url(url)
-                .header("User-Agent", "Music2KTV/0.1.0")
-                .header(
-                    "Referer",
-                    if (base ==
-                        qq
-                    ) {
-                        "https://y.qq.com/"
-                    } else {
-                        "https://music.163.com/"
-                    },
-                ).build()
+        val requestBuilder = Request.Builder().url(url).header("User-Agent", userAgent)
+        refererFor(base)?.let { requestBuilder.header("Referer", it) }
+        val req = requestBuilder.build()
         client.newCall(req).execute().use { response ->
             if (!response.isSuccessful) throw HttpFailure(response.code)
             val out = ByteArrayOutputStream()
@@ -227,6 +216,13 @@ class OnlineLyrics(
             return Json.parseToJsonElement(out.toString(Charsets.UTF_8.name()))
         }
     }
+
+    private fun refererFor(base: String): String? =
+        when (base) {
+            netease -> "https://music.163.com/"
+            qq -> "https://y.qq.com/"
+            else -> null
+        }
 
     private fun JsonElement.requireObj(field: String): JsonObject = this as? JsonObject ?: throw IllegalArgumentException("歌词响应结构异常：$field")
 

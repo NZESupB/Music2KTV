@@ -1,6 +1,7 @@
 package com.music2ktv.data.library
 
 import com.music2ktv.data.db.ArtistRow
+import com.music2ktv.data.db.KnownSong
 import com.music2ktv.data.db.MusicDatabase
 import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.db.SongEntity

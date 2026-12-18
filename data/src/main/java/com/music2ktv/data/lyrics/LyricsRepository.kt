@@ -5,8 +5,8 @@ import android.util.Log
 import com.music2ktv.data.db.LyricsDao
 import com.music2ktv.data.db.LyricsEntity
 import com.music2ktv.data.db.SongEntity
-import com.music2ktv.data.playback.PlaybackCache
-import com.music2ktv.data.playback.PlaybackEngine
+import com.music2ktv.data.ports.AudioByteCache
+import com.music2ktv.data.ports.PlaybackTrackSource
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.data.settings.SettingsState
 import com.music2ktv.data.source.SourceFs
@@ -36,7 +36,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -67,20 +66,20 @@ class LyricsRepository internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val isBlobTooBig: (Throwable) -> Boolean = { it is SQLiteBlobTooBigException },
     private val warnLog: (String, String) -> Unit = { tag, msg -> Log.w(tag, msg) },
-    private val playbackCache: PlaybackCache? = null,
+    private val playbackCache: AudioByteCache? = null,
 ) {
     constructor(
         scope: CoroutineScope,
-        playback: PlaybackEngine,
+        playback: PlaybackTrackSource,
         sources: SourceRepository,
         dao: LyricsDao,
         preferences: Preferences,
         online: OnlineLyrics = OnlineLyrics(),
-        playbackCache: PlaybackCache? = null,
+        playbackCache: AudioByteCache? = null,
     ) : this(
         scope = scope,
-        songFlow = playback.state.map { it.song }.distinctUntilChanged(),
-        currentSong = { playback.state.value.song },
+        songFlow = playback.tracks,
+        currentSong = playback::currentTrack,
         openTagFs = { song -> sources.openFs(sources.config(song.sourceId)) },
         dao = dao,
         currentSettings = { preferences.state.value },
@@ -91,7 +90,7 @@ class LyricsRepository internal constructor(
     private val _state = MutableStateFlow(LyricState())
     val state = _state.asStateFlow()
     private val lock = Any()
-    private val songMutexes = HashMap<Long, Mutex>()
+    private val songMutexes = HashMap<Long, SongMutexEntry>()
     private val songWriteJobs = HashMap<Long, Job>()
     private val pendingOffsets = HashMap<Long, MutableList<Long>>()
     private var job: Job? = null
@@ -114,7 +113,28 @@ class LyricsRepository internal constructor(
         }
     }
 
-    private fun songMutex(songId: Long): Mutex = synchronized(lock) { songMutexes.getOrPut(songId) { Mutex() } }
+    private class SongMutexEntry {
+        val mutex = Mutex()
+        var users = 0
+    }
+
+    private suspend fun <T> withSongMutex(
+        songId: Long,
+        block: suspend () -> T,
+    ): T {
+        val entry =
+            synchronized(lock) {
+                songMutexes.getOrPut(songId) { SongMutexEntry() }.also { it.users++ }
+            }
+        return try {
+            entry.mutex.withLock { block() }
+        } finally {
+            synchronized(lock) {
+                entry.users--
+                if (entry.users == 0 && songMutexes[songId] === entry) songMutexes.remove(songId)
+            }
+        }
+    }
 
     fun refresh() {
         val song = currentSong() ?: return
@@ -154,7 +174,7 @@ class LyricsRepository internal constructor(
                     }
                 },
             ) {
-                songMutex(song.id).withLock {
+                withSongMutex(song.id) {
                     withContext(NonCancellable) {
                         dao.select(song.id, nextIndex)
                     }
@@ -220,7 +240,7 @@ class LyricsRepository internal constructor(
 
     private fun enqueuePersistOffsets(songId: Long) {
         enqueueSongWrite(songId) {
-            songMutex(songId).withLock {
+            withSongMutex(songId) {
                 withContext(NonCancellable) {
                     flushPendingOffsetsLocked(songId)
                 }
@@ -323,7 +343,7 @@ class LyricsRepository internal constructor(
             currentCoroutineContext().ensureActive()
             val fingerprint = "${song.size}:${song.modifiedMs}"
             val (initialCached, preservedOffset) =
-                songMutex(song.id).withLock {
+                withSongMutex(song.id) {
                     withContext(NonCancellable) {
                         flushPendingOffsetsLocked(song.id)
                     }
@@ -356,7 +376,7 @@ class LyricsRepository internal constructor(
                         chosen.candidate.provider in settings.enabledProviders
                     ) {
                         val selected = currentCached.selected.coerceIn(0, (documents.size - 1).coerceAtLeast(0))
-                        songMutex(song.id).withLock {
+                        withSongMutex(song.id) {
                             withContext(NonCancellable) {
                                 flushPendingOffsetsLocked(song.id)
                             }
@@ -452,7 +472,7 @@ class LyricsRepository internal constructor(
                 } else {
                     0
                 }
-            songMutex(song.id).withLock {
+            withSongMutex(song.id) {
                 withContext(NonCancellable) {
                     flushPendingOffsetsLocked(song.id)
                 }
@@ -589,7 +609,7 @@ class LyricsRepository internal constructor(
         } catch (e: LyricsCacheFormatException) {
             // 仅针对可识别的缓存正文格式异常原地失效正文并保住 offsetMs，无关 DB 错误绝不清空。
             warnLog("Lyrics", "corrupt cache json for song=$songId: ${e.javaClass.simpleName}")
-            songMutex(songId).withLock {
+            withSongMutex(songId) {
                 withContext(NonCancellable) {
                     dao.clearDocuments(songId)
                 }
