@@ -4,13 +4,8 @@ import android.content.Context
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
 import com.music2ktv.data.core.HttpClients
-import com.music2ktv.data.core.commitAtomically
-import com.music2ktv.data.settings.Preferences
-import com.music2ktv.engine.update.AppVersion
-import com.music2ktv.engine.update.MirrorMode
+import com.music2ktv.data.settings.SettingsStore
 import com.music2ktv.engine.update.UpdateAsset
-import com.music2ktv.engine.update.UpdateCheckResult
-import com.music2ktv.engine.update.UpdateDecision
 import com.music2ktv.engine.update.UpdateRelease
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -23,75 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
-import java.io.File
 import java.io.IOException
-
-/** 更新失败阶段，供界面展示精确提示与重试策略。 */
-enum class UpdateFailureStage {
-    CHECK,
-    DOWNLOAD,
-    VERIFY,
-    INSTALL,
-}
-
-/** 自动更新全生命周期状态机。 */
-sealed interface UpdateState {
-    data object Idle : UpdateState
-
-    data class Checking(
-        val manual: Boolean,
-    ) : UpdateState
-
-    data class UpToDate(
-        val checkedAtMs: Long,
-        val manual: Boolean,
-    ) : UpdateState
-
-    data class Available(
-        val release: UpdateRelease,
-        val asset: UpdateAsset,
-        val matchedAbi: String,
-        val silentTriggered: Boolean,
-    ) : UpdateState
-
-    data class Downloading(
-        val release: UpdateRelease,
-        val asset: UpdateAsset,
-        val downloadedBytes: Long,
-        val totalBytes: Long,
-        val bytesPerSec: Long?,
-        val activeMirrorLabel: String,
-    ) : UpdateState
-
-    data class Verifying(
-        val release: UpdateRelease,
-        val asset: UpdateAsset,
-    ) : UpdateState
-
-    data class ReadyToInstall(
-        val release: UpdateRelease,
-        val asset: UpdateAsset,
-        val apkFile: File,
-        val archiveVersionCode: Long,
-        val verifiedByDigest: Boolean,
-    ) : UpdateState
-
-    data class NeedsInstallPermission(
-        val release: UpdateRelease,
-        val asset: UpdateAsset,
-        val apkFile: File,
-        val archiveVersionCode: Long,
-        val verifiedByDigest: Boolean,
-    ) : UpdateState
-
-    data class Failed(
-        val stage: UpdateFailureStage,
-        val message: String,
-        val retryable: Boolean,
-        val release: UpdateRelease? = null,
-        val asset: UpdateAsset? = null,
-    ) : UpdateState
-}
 
 /**
  * 应用内自动更新管理器：协调版本检测、12 小时静默节流、多镜像下载/校验、私有缓存清理与安装权限续装。
@@ -101,10 +28,10 @@ sealed interface UpdateState {
 class UpdateManager internal constructor(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val preferences: Preferences,
-    private val client: UpdateClient = UpdateClient(),
-    private val verifier: ApkVerifier = ApkVerifier(context),
-    private val installer: ApkInstaller = ApkInstaller(context),
+    private val preferences: SettingsStore,
+    private val client: UpdateDownloader = UpdateClient(),
+    verifier: ApkSignatureVerifier = ApkVerifier(context),
+    private val installer: AppInstaller = ApkInstaller(context),
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     installedVersionOverride: Pair<String, Long>? = null,
@@ -113,7 +40,7 @@ class UpdateManager internal constructor(
     constructor(
         context: Context,
         scope: CoroutineScope,
-        preferences: Preferences,
+        preferences: SettingsStore,
         sharedClient: OkHttpClient = HttpClients.shared(),
     ) : this(
         context = context,
@@ -149,6 +76,12 @@ class UpdateManager internal constructor(
         supportedAbis = supportedAbisOverride ?: Build.SUPPORTED_ABIS.toList()
     }
 
+    private val packages by lazy { UpdatePackageStore(appContext.cacheDir, verifier, currentVersionCode, clockMs) }
+    private val downloads by lazy {
+        UpdateDownloadCoordinator(client, verifier, preferences, packages, currentVersionName, currentVersionCode)
+    }
+    private val checks = UpdateCheckCoordinator(client, preferences, currentVersionName, currentVersionCode, supportedAbis, clockMs)
+
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
 
@@ -177,27 +110,7 @@ class UpdateManager internal constructor(
         }
     }
 
-    internal fun cleanupUpdatesDir() {
-        val dir = updatesDir()
-        if (!dir.exists() || !dir.isDirectory) return
-        val now = clockMs()
-        dir.listFiles()?.forEach { file ->
-            if (!file.isFile) return@forEach
-            when {
-                file.name.endsWith(PART_SUFFIX) -> {
-                    if (now - file.lastModified() >= STALE_PART_TTL_MS) {
-                        file.delete()
-                    }
-                }
-                file.name.endsWith(".apk") -> {
-                    val code = verifier.readArchiveVersionCode(file)
-                    if (code == null || code <= currentVersionCode) {
-                        file.delete()
-                    }
-                }
-            }
-        }
-    }
+    internal fun cleanupUpdatesDir() = packages.cleanup()
 
     /**
      * 检查新版本。
@@ -234,7 +147,7 @@ class UpdateManager internal constructor(
             _state.value = UpdateState.Checking(manual = manual)
             launchOperation(operation) {
                 try {
-                    runCheck(manual, operation)
+                    checks.check(manual, operation.handle) { state, requestDialog -> publish(operation, state, requestDialog) }
                 } catch (_: CancellationException) {
                     publish(operation, UpdateState.Idle)
                 } catch (e: Exception) {
@@ -268,7 +181,7 @@ class UpdateManager internal constructor(
                 if (activeOperation !== operation) return@invokeOnCompletion
                 var retry = operation.retryAfterDrain
                 if (operation.handle.isCancelled && operation.release != null && operation.asset != null) {
-                    val part = File(updatesDir(), "${sanitizeFileName(operation.asset.name)}$PART_SUFFIX")
+                    val part = packages.partFile(operation.asset)
                     try {
                         if (part.exists() && !part.delete()) throw IOException("无法删除取消下载的临时安装包")
                         val abi = operation.asset.abi ?: supportedAbis.firstOrNull().orEmpty()
@@ -301,77 +214,6 @@ class UpdateManager internal constructor(
             if (activeOperation !== operation || operation.handle.isCancelled) return
             _state.value = state
             if (requestDialog && operation.allowDialog) _dialogRequested.value = true
-        }
-    }
-
-    private fun runCheck(
-        manual: Boolean,
-        operation: Operation,
-    ) {
-        val currentVersion = AppVersion.parse(currentVersionName) ?: AppVersion(0, 0, 0)
-        val settings = preferences.state.value
-        val outcome =
-            client.fetchReleases(
-                mode = settings.updateMirrorMode,
-                customMirrorPrefix = settings.updateCustomMirror.takeIf { it.isNotBlank() },
-                includePrerelease = false,
-                userAgent = "Music2KTV/$currentVersionName",
-                handle = operation.handle,
-            )
-        if (operation.handle.isCancelled) throw CancellationException("更新检查已取消")
-        val checkedAt = clockMs()
-        preferences.lastUpdateCheckAt(checkedAt)
-
-        when (
-            val decision =
-                UpdateDecision.evaluate(
-                    releases = outcome.releases,
-                    currentVersion = currentVersion,
-                    currentVersionCode = currentVersionCode,
-                    supportedAbis = supportedAbis,
-                    includePrerelease = false,
-                    ignoredTag = settings.ignoredUpdateTag,
-                    manualCheck = manual,
-                )
-        ) {
-            UpdateCheckResult.UpToDate -> {
-                publish(operation, UpdateState.UpToDate(checkedAtMs = checkedAt, manual = manual))
-            }
-
-            is UpdateCheckResult.Ignored -> {
-                publish(operation, UpdateState.UpToDate(checkedAtMs = checkedAt, manual = false))
-            }
-
-            is UpdateCheckResult.UnsupportedAbi -> {
-                if (manual) {
-                    val abisText = decision.supportedAbis.joinToString(", ").ifEmpty { "未知" }
-                    publish(
-                        operation,
-                        UpdateState.Failed(
-                            stage = UpdateFailureStage.CHECK,
-                            message = "发现新版本 ${decision.release.tagName}，但当前设备架构（$abisText）暂无适配安装包",
-                            retryable = false,
-                            release = decision.release,
-                        ),
-                        requestDialog = true,
-                    )
-                } else {
-                    publish(operation, UpdateState.Idle)
-                }
-            }
-
-            is UpdateCheckResult.UpdateAvailable -> {
-                publish(
-                    operation,
-                    UpdateState.Available(
-                        release = decision.release,
-                        asset = decision.asset,
-                        matchedAbi = decision.matchedAbi,
-                        silentTriggered = !manual,
-                    ),
-                    requestDialog = true,
-                )
-            }
         }
     }
 
@@ -408,7 +250,21 @@ class UpdateManager internal constructor(
                 )
             launchOperation(operation) {
                 try {
-                    runDownloadAndVerify(release, asset, forceDirect, operation)
+                    downloads.downloadAndVerify(
+                        release,
+                        asset,
+                        forceDirect,
+                        operation.handle,
+                        publish = { publish(operation, it) },
+                        onMirrorSelected = { label ->
+                            synchronized(lock) {
+                                val current = _state.value
+                                if (current is UpdateState.Downloading) {
+                                    publish(operation, current.copy(activeMirrorLabel = label))
+                                }
+                            }
+                        },
+                    )
                 } catch (_: CancellationException) {
                     val abi = asset.abi ?: supportedAbis.firstOrNull().orEmpty()
                     publish(operation, UpdateState.Available(release, asset, abi, silentTriggered = false))
@@ -426,148 +282,6 @@ class UpdateManager internal constructor(
                 }
             }
         }
-    }
-
-    private fun runDownloadAndVerify(
-        release: UpdateRelease,
-        asset: UpdateAsset,
-        forceDirect: Boolean,
-        operation: Operation,
-    ) {
-        val handle = operation.handle
-        if (handle.isCancelled) throw CancellationException("下载已取消")
-        val dir = updatesDir().apply { mkdirs() }
-        val safeName = sanitizeFileName(asset.name)
-        val finalFile = File(dir, safeName)
-        val partFile = File(dir, "$safeName$PART_SUFFIX")
-
-        // 清理其他版本的历史残留文件
-        dir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name != finalFile.name && f.name != partFile.name) {
-                f.delete()
-            }
-        }
-
-        // 已有完整包仍需重新校验；完成后等待用户明确点击安装。
-        if (finalFile.exists()) {
-            publish(operation, UpdateState.Verifying(release, asset))
-            when (val cachedCheck = verifier.verify(finalFile, asset.sizeBytes, asset.sha256, currentVersionCode)) {
-                is ApkVerifyResult.Verified -> {
-                    publishReady(operation, release, asset, finalFile, cachedCheck)
-                    return
-                }
-                else -> finalFile.delete()
-            }
-        }
-
-        val settings = preferences.state.value
-        val effectiveMode = if (forceDirect) MirrorMode.DIRECT_ONLY else settings.updateMirrorMode
-        val customPrefix = settings.updateCustomMirror.takeIf { it.isNotBlank() }
-        val excludedNodes = LinkedHashSet<String>()
-        var verifyAttempt = 0
-
-        while (verifyAttempt <= MAX_VERIFY_RETRY_SWITCHES) {
-            if (handle.isCancelled) throw CancellationException("下载已取消")
-            var currentLabel = if (forceDirect) "GitHub 直连" else "加速节点"
-            val outcome =
-                client.downloadApk(
-                    asset = asset,
-                    partFile = partFile,
-                    mode = effectiveMode,
-                    customMirrorPrefix = customPrefix,
-                    userAgent = "Music2KTV/$currentVersionName",
-                    handle = handle,
-                    excludedNodeIds = excludedNodes,
-                    onNodeSelected = { node ->
-                        currentLabel = node.label
-                        synchronized(lock) {
-                            val current = _state.value
-                            if (current is UpdateState.Downloading) {
-                                publish(operation, current.copy(activeMirrorLabel = node.label))
-                            }
-                        }
-                    },
-                    onProgress = { downloaded, total, bps ->
-                        publish(
-                            operation,
-                            UpdateState.Downloading(
-                                release = release,
-                                asset = asset,
-                                downloadedBytes = downloaded,
-                                totalBytes = total,
-                                bytesPerSec = bps,
-                                activeMirrorLabel = currentLabel,
-                            ),
-                        )
-                    },
-                )
-
-            if (handle.isCancelled) throw CancellationException("下载已取消")
-            publish(operation, UpdateState.Verifying(release, asset))
-            val check = verifier.verify(partFile, asset.sizeBytes, asset.sha256, currentVersionCode)
-            if (handle.isCancelled) throw CancellationException("下载已取消")
-            when (check) {
-                is ApkVerifyResult.Verified -> {
-                    commitAtomically(partFile, finalFile, "无法提交更新文件")
-                    publishReady(operation, release, asset, finalFile, check)
-                    return
-                }
-
-                is ApkVerifyResult.DigestOrFileCorrupted -> {
-                    // 校验不通过：立刻删除坏包并拉黑该节点，自动切换下一镜像重下
-                    partFile.delete()
-                    excludedNodes += outcome.node.id
-                    verifyAttempt++
-                    if (verifyAttempt > MAX_VERIFY_RETRY_SWITCHES || forceDirect) {
-                        publish(
-                            operation,
-                            UpdateState.Failed(
-                                stage = UpdateFailureStage.VERIFY,
-                                message = check.reason,
-                                retryable = true,
-                                release = release,
-                                asset = asset,
-                            ),
-                        )
-                        return
-                    }
-                }
-
-                is ApkVerifyResult.IncompatiblePackage -> {
-                    partFile.delete()
-                    publish(
-                        operation,
-                        UpdateState.Failed(
-                            stage = UpdateFailureStage.VERIFY,
-                            message = check.reason,
-                            retryable = false,
-                            release = release,
-                            asset = asset,
-                        ),
-                    )
-                    return
-                }
-            }
-        }
-    }
-
-    private fun publishReady(
-        operation: Operation,
-        release: UpdateRelease,
-        asset: UpdateAsset,
-        apkFile: File,
-        verified: ApkVerifyResult.Verified,
-    ) {
-        publish(
-            operation,
-            UpdateState.ReadyToInstall(
-                release = release,
-                asset = asset,
-                apkFile = apkFile,
-                archiveVersionCode = verified.archiveVersionCode,
-                verifiedByDigest = verified.verifiedByDigest,
-            ),
-        )
     }
 
     /** 先中断网络并取消 owner；退出后才删 .part、发布可下载状态及处理立即重试。 */
@@ -676,16 +390,10 @@ class UpdateManager internal constructor(
         }
     }
 
-    private fun updatesDir(): File = File(appContext.cacheDir, UPDATES_DIR_NAME)
-
-    private fun sanitizeFileName(raw: String): String = raw.replace(Regex("""[^A-Za-z0-9._-]"""), "_")
-
     companion object {
         const val UPDATES_DIR_NAME = "updates"
         const val AUTO_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L // 12h
         const val STALE_PART_TTL_MS = 72L * 60L * 60L * 1000L // 72h
-        private const val PART_SUFFIX = ".part"
-        private const val MAX_VERIFY_RETRY_SWITCHES = 2
 
         @Suppress("DEPRECATION")
         private fun readInstalledVersion(context: Context): Pair<String, Long> =

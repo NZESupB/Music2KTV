@@ -10,6 +10,10 @@ import java.io.RandomAccessFile
 class LocalFs(
     private val root: File,
 ) : SourceFs {
+    override val isRemote: Boolean get() = false
+    override val supportsParallelRange: Boolean get() = false
+    override val needsBlockCache: Boolean get() = false
+
     override fun list(path: String): List<FsEntry> {
         val dir = resolve(path)
         if (!dir.isDirectory) throw FileNotFoundException("目录不存在或已拔出：${dir.path}")

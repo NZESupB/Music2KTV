@@ -5,10 +5,10 @@ package com.music2ktv.data.playback
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
-import com.music2ktv.data.vocal.VocalSeparationWorker
 import com.music2ktv.data.vocal.VocalStemSource
 import com.music2ktv.engine.dsp.SpectrumAnalyzer
 import com.music2ktv.engine.vocal.VocalMixer
+import com.music2ktv.engine.vocal.VocalModelBlock
 import com.music2ktv.engine.vocal.VocalStemWindow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,7 +78,7 @@ class KaraokeAudioProcessor : BaseAudioProcessor() {
                 (
                     inputPositionUs / 1_000_000.0 +
                         (processedFrames + frame).toDouble() / sampleRate
-                ) * VocalSeparationWorker.SAMPLE_RATE
+                ) * VocalModelBlock.SAMPLE_RATE
             val at = modelPosition.coerceAtLeast(0.0)
             val window = fadingTail ?: snapshot
             val left =

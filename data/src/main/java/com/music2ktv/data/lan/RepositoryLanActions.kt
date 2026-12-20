@@ -11,7 +11,6 @@ import com.music2ktv.data.source.StorageVolumeInfo
 import com.music2ktv.engine.io.ByteFormat
 import com.music2ktv.engine.io.DownloadProgress
 import com.music2ktv.engine.io.PlaybackControlDefaults
-import fi.iki.elonen.NanoHTTPD.Response.Status
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -27,6 +26,7 @@ import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
+import com.music2ktv.data.lan.LanHttpStatus as Status
 
 private val lanJson = Json { encodeDefaults = true }
 

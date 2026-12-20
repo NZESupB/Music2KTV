@@ -1,8 +1,6 @@
 package com.music2ktv.data.update
 
 import com.music2ktv.data.core.HttpClients
-import com.music2ktv.data.core.executeCancellable
-import com.music2ktv.data.core.readBytesLimited
 import com.music2ktv.engine.io.BufferingSpeedTracker
 import com.music2ktv.engine.io.ContentRange
 import com.music2ktv.engine.update.GitHubReleaseParser
@@ -11,60 +9,14 @@ import com.music2ktv.engine.update.MirrorNode
 import com.music2ktv.engine.update.MirrorUrlRewriter
 import com.music2ktv.engine.update.RequestPurpose
 import com.music2ktv.engine.update.UpdateAsset
-import com.music2ktv.engine.update.UpdateRelease
 import com.music2ktv.engine.update.UpdateRequestBudget
 import kotlinx.coroutines.CancellationException
-import okhttp3.Call
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okio.buffer
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.InterruptedIOException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
-
-/** 元数据拉取成功结果，包含命中的加速节点信息。 */
-internal data class ReleaseFetchOutcome(
-    val releases: List<UpdateRelease>,
-    val node: MirrorNode,
-)
-
-/** APK 流式下载完成结果。 */
-internal data class DownloadOutcome(
-    val file: File,
-    val totalBytes: Long,
-    val node: MirrorNode,
-)
-
-/** 取消句柄：可从主线程安全中断正在进行的 OkHttp 请求。 */
-internal class UpdateCallHandle {
-    private val cancelled = AtomicBoolean(false)
-    private val activeCall = AtomicReference<Call?>(null)
-
-    val isCancelled: Boolean get() = cancelled.get()
-
-    fun attach(call: Call) {
-        activeCall.set(call)
-        if (cancelled.get()) {
-            call.cancel()
-        }
-    }
-
-    fun detach(call: Call) {
-        activeCall.compareAndSet(call, null)
-    }
-
-    fun cancel() {
-        cancelled.set(true)
-        activeCall.get()?.cancel()
-    }
-}
 
 /**
  * 更新网络客户端：实现中国大陆多节点镜像故障转移、Web Release 兜底、跨节点 206 续传、
@@ -72,17 +24,19 @@ internal class UpdateCallHandle {
  */
 internal class UpdateClient(
     baseClient: OkHttpClient = defaultClient(),
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val clockNs: () -> Long = System::nanoTime,
     /** 允许测试注入自定义 URL 改写与重定向校验（连接本地 MockWebServer）；生产默认严格官方白名单。 */
     private val urlRewriter: (String, MirrorNode) -> String? = MirrorUrlRewriter::rewrite,
-    private val redirectAllowed: (String, MirrorNode) -> Boolean = MirrorUrlRewriter::isAllowedRedirectUrl,
-    private val nodesProvider: (RequestPurpose, MirrorMode, String?, String?, Set<String>) -> List<MirrorNode> =
+    redirectAllowed: (String, MirrorNode) -> Boolean = MirrorUrlRewriter::isAllowedRedirectUrl,
+    nodesProvider: (RequestPurpose, MirrorMode, String?, String?, Set<String>) -> List<MirrorNode> =
         MirrorUrlRewriter::candidateNodes,
     private val metadataBudgetMs: Long = METADATA_TOTAL_BUDGET_MS,
     private val stallNoBytesMs: Long = STALL_NO_BYTES_MS,
     private val stallLowSpeedMs: Long = STALL_LOW_SPEED_MS,
-) {
+) : UpdateDownloader {
+    private val scheduler = MirrorFailoverScheduler(clockMs, nodesProvider)
+    private val redirects = SafeRedirectExecutor(redirectAllowed)
     private val metadataClient: OkHttpClient =
         baseClient
             .newBuilder()
@@ -103,43 +57,33 @@ internal class UpdateClient(
             .callTimeout(0, TimeUnit.MILLISECONDS)
             .build()
 
-    @Volatile
-    private var stickyApiNodeId: String? = null
-
-    @Volatile
-    private var stickyDownloadNodeId: String? = null
-
-    private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
-
     /**
      * 拉取官方 Release 元数据（总预算 <= 20s）：
      * 1. 按健康顺序轮询 API 镜像节点 → 直连 GitHub API；
      * 2. 若仅查正式版且全部 API 通道不可用，经 `ghfast` 等独立节点走 `releases/latest + expanded_assets` 兜底。
      */
     @Throws(IOException::class)
-    fun fetchReleases(
+    override fun fetchReleases(
         mode: MirrorMode,
         customMirrorPrefix: String?,
         includePrerelease: Boolean,
         userAgent: String,
-        handle: UpdateCallHandle = UpdateCallHandle(),
+        handle: UpdateCallHandle,
     ): ReleaseFetchOutcome {
         val errors = mutableListOf<String>()
 
         // 阶段 1：GitHub REST API（主协议）
         val apiNodes =
-            nodesProvider(
+            scheduler.candidates(
                 RequestPurpose.API_METADATA,
                 mode,
                 customMirrorPrefix,
-                stickyApiNodeId,
-                activeCooldowns(),
             )
         val webNodes =
             if (includePrerelease) {
                 emptyList()
             } else {
-                nodesProvider(RequestPurpose.WEB_FALLBACK, mode, customMirrorPrefix, null, activeCooldowns())
+                scheduler.candidates(RequestPurpose.WEB_FALLBACK, mode, customMirrorPrefix)
             }
         val budget = UpdateRequestBudget((apiNodes + webNodes).map { it.isDirect }, metadataBudgetMs, clockNs = clockNs)
         for ((index, node) in apiNodes.withIndex()) {
@@ -148,7 +92,7 @@ internal class UpdateClient(
             val url = urlRewriter(MirrorUrlRewriter.API_RELEASES_URL, node) ?: continue
             try {
                 val body =
-                    fetchTextWithSafeRedirects(
+                    redirects.fetchText(
                         client = metadataClient,
                         initialUrl = url,
                         node = node,
@@ -159,14 +103,14 @@ internal class UpdateClient(
                         window = window,
                     )
                 val releases = GitHubReleaseParser.parseApiReleases(body)
-                requireRemainingNanos(window)
-                recordSuccess(node, isApi = true)
+                SafeRedirectExecutor.requireRemainingNanos(window)
+                scheduler.recordSuccess(node, RequestPurpose.API_METADATA)
                 return ReleaseFetchOutcome(releases, node)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (handle.isCancelled) throw CancellationException("更新检查已取消")
-                recordFailure(node)
+                scheduler.recordFailure(node)
                 errors += "${node.label}: ${e.message ?: e.javaClass.simpleName}"
             }
         }
@@ -179,7 +123,7 @@ internal class UpdateClient(
                 val latestUrl = urlRewriter(MirrorUrlRewriter.WEB_LATEST_RELEASE_URL, node) ?: continue
                 try {
                     val latestJson =
-                        fetchTextWithSafeRedirects(
+                        redirects.fetchText(
                             client = metadataClient,
                             initialUrl = latestUrl,
                             node = node,
@@ -193,7 +137,7 @@ internal class UpdateClient(
                     val officialExpanded = MirrorUrlRewriter.expandedAssetsUrl(tag) ?: throw IOException("非法版本标签：$tag")
                     val expandedUrl = urlRewriter(officialExpanded, node) ?: throw IOException("镜像地址非法")
                     val expandedHtml =
-                        fetchTextWithSafeRedirects(
+                        redirects.fetchText(
                             client = metadataClient,
                             initialUrl = expandedUrl,
                             node = node,
@@ -204,14 +148,14 @@ internal class UpdateClient(
                             window = window,
                         )
                     val release = GitHubReleaseParser.parseExpandedAssetsHtml(tag, expandedHtml)
-                    requireRemainingNanos(window)
-                    clearCooldown(node)
+                    SafeRedirectExecutor.requireRemainingNanos(window)
+                    scheduler.recordSuccess(node, RequestPurpose.WEB_FALLBACK)
                     return ReleaseFetchOutcome(listOf(release), node)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     if (handle.isCancelled) throw CancellationException("更新检查已取消")
-                    recordFailure(node)
+                    scheduler.recordFailure(node)
                     errors += "${node.label}(兜底): ${e.message ?: e.javaClass.simpleName}"
                 }
             }
@@ -228,25 +172,24 @@ internal class UpdateClient(
      * - 严格执行 100MiB 下载上限与 HTTPS 重定向护栏。
      */
     @Throws(IOException::class)
-    fun downloadApk(
+    override fun downloadApk(
         asset: UpdateAsset,
         partFile: File,
         mode: MirrorMode,
         customMirrorPrefix: String?,
         userAgent: String,
         handle: UpdateCallHandle,
-        excludedNodeIds: Set<String> = emptySet(),
-        onNodeSelected: (MirrorNode) -> Unit = {},
-        onProgress: (downloadedBytes: Long, totalBytes: Long, bytesPerSec: Long?) -> Unit = { _, _, _ -> },
+        excludedNodeIds: Set<String>,
+        onNodeSelected: (MirrorNode) -> Unit,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, bytesPerSec: Long?) -> Unit,
     ): DownloadOutcome {
         val candidates =
-            nodesProvider(
+            scheduler.candidates(
                 RequestPurpose.APK_DOWNLOAD,
                 mode,
                 customMirrorPrefix,
-                stickyDownloadNodeId,
-                activeCooldowns(),
-            ).filter { it.id !in excludedNodeIds }
+                excludedNodeIds,
+            )
         if (candidates.isEmpty()) {
             throw IOException("没有可用的更新下载节点，请切换线路或稍后重试")
         }
@@ -269,13 +212,13 @@ internal class UpdateClient(
                         handle = handle,
                         onProgress = onProgress,
                     )
-                recordSuccess(node, isApi = false)
+                scheduler.recordSuccess(node, RequestPurpose.APK_DOWNLOAD)
                 return DownloadOutcome(partFile, total, node)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (handle.isCancelled) throw CancellationException("下载已取消")
-                recordFailure(node)
+                scheduler.recordFailure(node)
                 errors += "${node.label}: ${e.message ?: e.javaClass.simpleName}"
             }
         }
@@ -300,7 +243,7 @@ internal class UpdateClient(
                 onProgress(existingLen, expectedSize, null)
                 return existingLen
             }
-            if ((expectedSize > 0L && existingLen > expectedSize) || existingLen > MAX_APK_BYTES) {
+            if ((expectedSize > 0L && existingLen > expectedSize) || existingLen > MAX_UPDATE_APK_BYTES) {
                 partFile.delete()
                 existingLen = 0L
             }
@@ -311,78 +254,79 @@ internal class UpdateClient(
                 } else {
                     emptyMap()
                 }
-            executeWithSafeRedirects(
-                client = downloadClient,
-                initialUrl = url,
-                node = node,
-                acceptHeader = "application/octet-stream,application/vnd.android.package-archive,*/*",
-                userAgent = userAgent,
-                extraHeaders = extraHeaders,
-                handle = handle,
-            ).use { response ->
-                val code = response.code
-                if (code == 416 && existingLen > 0L && !retriedAfter416) {
-                    partFile.delete()
-                    retriedAfter416 = true
-                    return@use
-                }
-                if (code != 200 && code != 206) {
-                    throw IOException("HTTP $code")
-                }
-                // 拦截返回 HTML 错误页的伪 200 镜像
-                val contentType = response.header("Content-Type").orEmpty().lowercase()
-                if (contentType.contains("text/html")) {
-                    throw IOException("节点返回了网页而非安装包")
-                }
+            redirects
+                .execute(
+                    client = downloadClient,
+                    initialUrl = url,
+                    node = node,
+                    acceptHeader = "application/octet-stream,application/vnd.android.package-archive,*/*",
+                    userAgent = userAgent,
+                    extraHeaders = extraHeaders,
+                    handle = handle,
+                ).use { response ->
+                    val code = response.code
+                    if (code == 416 && existingLen > 0L && !retriedAfter416) {
+                        partFile.delete()
+                        retriedAfter416 = true
+                        return@use
+                    }
+                    if (code != 200 && code != 206) {
+                        throw IOException("HTTP $code")
+                    }
+                    // 拦截返回 HTML 错误页的伪 200 镜像
+                    val contentType = response.header("Content-Type").orEmpty().lowercase()
+                    if (contentType.contains("text/html")) {
+                        throw IOException("节点返回了网页而非安装包")
+                    }
 
-                val appendMode: Boolean
-                val startOffset: Long
-                val resolvedTotal: Long
-                if (code == 206 && existingLen > 0L) {
-                    val range = ContentRange.parse(response.header("Content-Range"))
-                    if (range != null &&
-                        range.start == existingLen &&
-                        (expectedSize <= 0L || range.total == null || range.total == expectedSize)
-                    ) {
-                        appendMode = true
-                        startOffset = existingLen
+                    val appendMode: Boolean
+                    val startOffset: Long
+                    val resolvedTotal: Long
+                    if (code == 206 && existingLen > 0L) {
+                        val range = ContentRange.parse(response.header("Content-Range"))
+                        if (range != null &&
+                            range.start == existingLen &&
+                            (expectedSize <= 0L || range.total == null || range.total == expectedSize)
+                        ) {
+                            appendMode = true
+                            startOffset = existingLen
+                            resolvedTotal =
+                                when {
+                                    range.total != null -> requireNotNull(range.total)
+                                    expectedSize > 0L -> expectedSize
+                                    response.body.contentLength() >= 0L -> existingLen + response.body.contentLength()
+                                    else -> -1L
+                                }
+                        } else {
+                            throw IOException("节点返回了不匹配的断点范围")
+                        }
+                    } else {
+                        // 节点返回 200（忽略 Range）或从 0 开始：必须截断从头重写，绝不把全量拼到 .part 尾部
+                        appendMode = false
+                        startOffset = 0L
+                        val bodyLen = response.body.contentLength()
                         resolvedTotal =
                             when {
-                                range.total != null -> requireNotNull(range.total)
                                 expectedSize > 0L -> expectedSize
-                                response.body.contentLength() >= 0L -> existingLen + response.body.contentLength()
+                                bodyLen > 0L -> bodyLen
                                 else -> -1L
                             }
-                    } else {
-                        throw IOException("节点返回了不匹配的断点范围")
                     }
-                } else {
-                    // 节点返回 200（忽略 Range）或从 0 开始：必须截断从头重写，绝不把全量拼到 .part 尾部
-                    appendMode = false
-                    startOffset = 0L
-                    val bodyLen = response.body.contentLength()
-                    resolvedTotal =
-                        when {
-                            expectedSize > 0L -> expectedSize
-                            bodyLen > 0L -> bodyLen
-                            else -> -1L
-                        }
-                }
-                if (resolvedTotal > MAX_APK_BYTES) {
-                    throw IOException("安装包体积超过安全上限（100MB）")
-                }
+                    if (resolvedTotal > MAX_UPDATE_APK_BYTES) {
+                        throw IOException("安装包体积超过安全上限（100MB）")
+                    }
 
-                val bodyStream = response.body.byteStream()
-                return streamToFile(
-                    input = bodyStream,
-                    partFile = partFile,
-                    append = appendMode,
-                    startOffset = startOffset,
-                    resolvedTotal = resolvedTotal,
-                    handle = handle,
-                    onProgress = onProgress,
-                )
-            }
+                    val bodyStream = response.body.byteStream()
+                    return streamToFile(
+                        input = bodyStream,
+                        partFile = partFile,
+                        append = appendMode,
+                        startOffset = startOffset,
+                        resolvedTotal = resolvedTotal,
+                        handle = handle,
+                        onProgress = onProgress,
+                    )
+                }
             if (!retriedAfter416) break
         }
         throw IOException("断点续传重置失败")
@@ -419,7 +363,7 @@ internal class UpdateClient(
                     continue
                 }
                 lastDataNs = nowNs
-                if (written + n > MAX_APK_BYTES) {
+                if (written + n > MAX_UPDATE_APK_BYTES) {
                     throw IOException("安装包体积超过安全上限（100MB）")
                 }
                 out.write(buffer, 0, n)
@@ -454,142 +398,7 @@ internal class UpdateClient(
         return written
     }
 
-    private fun fetchTextWithSafeRedirects(
-        client: OkHttpClient,
-        initialUrl: String,
-        node: MirrorNode,
-        acceptHeader: String,
-        userAgent: String,
-        requireJsonContentType: Boolean,
-        handle: UpdateCallHandle,
-        window: UpdateRequestBudget.Window,
-    ): String {
-        executeWithSafeRedirects(
-            client = client,
-            initialUrl = initialUrl,
-            node = node,
-            acceptHeader = acceptHeader,
-            userAgent = userAgent,
-            extraHeaders = emptyMap(),
-            handle = handle,
-            window = window,
-        ).use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}")
-            }
-            val contentType = response.header("Content-Type").orEmpty().lowercase()
-            if (requireJsonContentType && !contentType.contains("json")) {
-                throw IOException("响应类型非 JSON（$contentType）")
-            }
-            return readLimitedText(response.body.byteStream(), MAX_METADATA_BYTES, window, handle)
-        }
-    }
-
-    private fun executeWithSafeRedirects(
-        client: OkHttpClient,
-        initialUrl: String,
-        node: MirrorNode,
-        acceptHeader: String,
-        userAgent: String,
-        extraHeaders: Map<String, String>,
-        handle: UpdateCallHandle,
-        window: UpdateRequestBudget.Window? = null,
-    ): Response {
-        var currentUrl = initialUrl
-        var redirects = 0
-        while (true) {
-            if (handle.isCancelled) throw CancellationException("请求已取消")
-            val reqBuilder =
-                Request
-                    .Builder()
-                    .url(currentUrl)
-                    .header("Accept", acceptHeader)
-                    .header("User-Agent", userAgent)
-            extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
-            val call = client.newCall(reqBuilder.build())
-            window?.let { call.timeout().timeout(requireRemainingNanos(it), TimeUnit.NANOSECONDS) }
-            // 保持句柄注册到 response/body 完成。取消下载可能发生在 headers 已返回、body
-            // 仍阻塞读取的窗口内，此时仍必须能通过同一个 Call.cancel() 中断底层 IO。
-            val response = executeCancellable(call, handle::attach, handle::detach) { handle.isCancelled }
-            if (response.code in REDIRECT_CODES) {
-                val location = response.header("Location")
-                val resolved =
-                    location?.let {
-                        response.request.url
-                            .resolve(it)
-                            ?.toString()
-                    }
-                response.close()
-                if (resolved == null) throw IOException("重定向目标缺失")
-                if (++redirects > MAX_REDIRECTS) throw IOException("重定向次数过多")
-                if (!redirectAllowed(resolved, node)) {
-                    throw IOException("已拦截不安全的重定向目标")
-                }
-                currentUrl = resolved
-                continue
-            }
-            return response
-        }
-    }
-
-    private fun readLimitedText(
-        input: InputStream,
-        maxBytes: Int,
-        window: UpdateRequestBudget.Window,
-        handle: UpdateCallHandle,
-    ): String {
-        val bytes =
-            input.readBytesLimited(maxBytes, "元数据响应超过安全上限") {
-                if (handle.isCancelled) throw CancellationException("请求已取消")
-                requireRemainingNanos(window)
-            }
-        return bytes.toString(Charsets.UTF_8)
-    }
-
-    private fun requireRemainingNanos(window: UpdateRequestBudget.Window): Long =
-        window.remainingNanos().takeIf { it > 0L } ?: throw InterruptedIOException("更新检查预算已耗尽")
-
-    private fun activeCooldowns(): Set<String> {
-        val now = clockMs()
-        val cooled = HashSet<String>()
-        val iter = cooldownUntilMs.entries.iterator()
-        while (iter.hasNext()) {
-            val entry = iter.next()
-            if (entry.value > now) {
-                cooled += entry.key
-            } else {
-                iter.remove()
-            }
-        }
-        return cooled
-    }
-
-    private fun recordSuccess(
-        node: MirrorNode,
-        isApi: Boolean,
-    ) {
-        clearCooldown(node)
-        if (isApi) {
-            stickyApiNodeId = node.id
-        } else {
-            stickyDownloadNodeId = node.id
-        }
-    }
-
-    private fun recordFailure(node: MirrorNode) {
-        cooldownUntilMs[node.id] = clockMs() + NODE_COOLDOWN_MS
-        if (stickyApiNodeId == node.id) stickyApiNodeId = null
-        if (stickyDownloadNodeId == node.id) stickyDownloadNodeId = null
-    }
-
-    private fun clearCooldown(node: MirrorNode) {
-        cooldownUntilMs.remove(node.id)
-    }
-
     companion object {
-        const val MAX_METADATA_BYTES = 1024 * 1024 // 1 MiB
-        const val MAX_APK_BYTES = 100L * 1024L * 1024L // 100 MiB
-
         private const val METADATA_CONNECT_TIMEOUT_SEC = 4L
         private const val METADATA_READ_TIMEOUT_SEC = 6L
         private const val METADATA_CALL_TIMEOUT_SEC = 8L
@@ -603,10 +412,6 @@ internal class UpdateClient(
         private const val STALL_NO_BYTES_MS = 15_000L
         private const val STALL_LOW_SPEED_MS = 20_000L
         private const val STALL_LOW_SPEED_BPS = 8L * 1024L
-
-        private const val NODE_COOLDOWN_MS = 10L * 60L * 1000L
-        private const val MAX_REDIRECTS = 5
-        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
         fun defaultClient(): OkHttpClient = HttpClients.shared()
     }

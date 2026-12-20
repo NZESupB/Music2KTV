@@ -151,7 +151,7 @@ class SourceDataSource internal constructor(
             val endExclusive = position + remaining
             require(segment == null || (segment.start == position && segment.endExclusive <= endExclusive))
             val config = runBlocking(Dispatchers.IO) { loadConfig(song.sourceId) }
-            val session = if (config is SourceConfig.Local) null else sessionOpener?.invoke(loadToken)
+            val session = if (config.isRemote) sessionOpener?.invoke(loadToken) else null
             readSession = session
             val observer: RemoteReadObserver? =
                 session?.let { boundSession ->
@@ -183,7 +183,7 @@ class SourceDataSource internal constructor(
             cancellation?.register(opened)
             // WebDAV 与本地源顺序直读，消除 CachedSource 的 64KiB 非对齐 Seek 浪费与三次堆拷贝；
             // SMB 每次 read 都会开关句柄，仅对其保留块缓存以防直读小块风暴。
-            cachedSource = if (config is SourceConfig.Smb) CachedSource(opened) else null
+            cachedSource = if (fileSystem.needsBlockCache) CachedSource(opened) else null
             return remaining
         } catch (e: Exception) {
             closeInternal()

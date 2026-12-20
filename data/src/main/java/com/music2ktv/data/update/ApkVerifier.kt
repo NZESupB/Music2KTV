@@ -40,8 +40,8 @@ sealed interface ApkVerifyResult {
  */
 internal open class ApkVerifier(
     private val context: Context,
-) {
-    open fun verify(
+) : ApkSignatureVerifier {
+    override fun verify(
         apkFile: File,
         expectedSizeBytes: Long,
         expectedSha256: String?,
@@ -51,7 +51,7 @@ internal open class ApkVerifier(
             return ApkVerifyResult.DigestOrFileCorrupted("安装包文件不存在")
         }
         val length = apkFile.length()
-        if (length <= 0L || length > UpdateClient.MAX_APK_BYTES) {
+        if (length <= 0L || length > MAX_UPDATE_APK_BYTES) {
             return ApkVerifyResult.DigestOrFileCorrupted("安装包体积异常（$length 字节）")
         }
         if (expectedSizeBytes > 0L && length != expectedSizeBytes) {
@@ -108,7 +108,7 @@ internal open class ApkVerifier(
     }
 
     /** 仅读取本地 APK 的 versionCode，供冷启动缓存清理判断旧版安装包。 */
-    open fun readArchiveVersionCode(apkFile: File): Long? {
+    override fun readArchiveVersionCode(apkFile: File): Long? {
         val info = readArchivePackageInfo(apkFile) ?: return null
         if (info.packageName != context.packageName) return null
         return PackageInfoCompat.getLongVersionCode(info)

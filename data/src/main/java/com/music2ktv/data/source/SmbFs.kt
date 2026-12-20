@@ -36,6 +36,10 @@ class SmbFs internal constructor(
     /** 仅在测试中替换 socket 工厂（默认由 [SmbTransportAbort] 生成）；用于注入可控握手栅栏。 */
     private val socketFactoryOverride: ((SmbTransportAbort) -> javax.net.SocketFactory)? = null,
 ) : SourceFs {
+    override val isRemote: Boolean get() = config.isRemote
+    override val supportsParallelRange: Boolean get() = config.supportsParallelRange
+    override val needsBlockCache: Boolean get() = config.needsBlockCache
+
     constructor(
         config: SourceConfig.Smb,
         onBytesRead: ((Int) -> Unit)? = null,

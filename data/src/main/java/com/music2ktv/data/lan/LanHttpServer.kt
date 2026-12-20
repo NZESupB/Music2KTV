@@ -22,18 +22,6 @@ fun interface LanActions {
     ): JsonElement
 }
 
-class LanApiException(
-    val status: NanoHTTPD.Response.Status,
-    message: String,
-    val code: String =
-        when (status) {
-            NanoHTTPD.Response.Status.NOT_FOUND -> "not_found"
-            NanoHTTPD.Response.Status.CONFLICT -> "conflict"
-            NanoHTTPD.Response.Status.BAD_REQUEST -> "invalid_request"
-            else -> "request_failed"
-        },
-) : IllegalArgumentException(message)
-
 /** 不依赖 Android 的 HTTP 协议层，便于用真实 socket 验证认证、边界和响应。 */
 class LanHttpServer(
     port: Int,
@@ -97,7 +85,7 @@ class LanHttpServer(
                 }
             return json(Response.Status.OK, result)
         } catch (e: LanApiException) {
-            return error(e.status, e.message ?: "请求失败", e.code)
+            return error(Response.Status.lookup(e.status.code), e.message ?: "请求失败", e.code)
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
             return error(Response.Status.REQUEST_TIMEOUT, "操作超时，请检查电视状态", "timeout")
         } catch (e: IllegalArgumentException) {
