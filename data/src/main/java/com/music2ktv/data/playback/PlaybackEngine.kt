@@ -19,6 +19,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.music2ktv.data.core.HttpClients
 import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.library.Library
@@ -119,11 +120,12 @@ class PlaybackEngine(
     private val sources: SourceRepository,
     private val cache: PlaybackCache,
     private val preferences: Preferences,
+    sharedClient: okhttp3.OkHttpClient = HttpClients.shared(),
     /** 等播放 reader 真正 close 的上限；生产用默认值，测试可注入更短上限以确定性覆盖超时分支。 */
     private val readerCloseTimeoutMs: Long = READER_CLOSE_TIMEOUT_MS,
 ) : PlaybackTrackSource {
     private val processor = KaraokeAudioProcessor()
-    private val separation = VocalSeparationWorker(context, scope)
+    private val separation = VocalSeparationWorker(context, scope, sharedClient)
     private var separationSession: PlaybackSession? = null
     private var separationEpoch = -1L
     private var separationSuspended = false

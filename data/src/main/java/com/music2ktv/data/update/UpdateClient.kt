@@ -1,6 +1,10 @@
 package com.music2ktv.data.update
 
+import com.music2ktv.data.core.HttpClients
+import com.music2ktv.data.core.executeCancellable
+import com.music2ktv.data.core.readBytesLimited
 import com.music2ktv.engine.io.BufferingSpeedTracker
+import com.music2ktv.engine.io.ContentRange
 import com.music2ktv.engine.update.GitHubReleaseParser
 import com.music2ktv.engine.update.MirrorMode
 import com.music2ktv.engine.update.MirrorNode
@@ -11,14 +15,10 @@ import com.music2ktv.engine.update.UpdateRelease
 import com.music2ktv.engine.update.UpdateRequestBudget
 import kotlinx.coroutines.CancellationException
 import okhttp3.Call
-import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import okhttp3.ResponseBody
-import okio.ForwardingSource
 import okio.buffer
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -339,18 +339,18 @@ internal class UpdateClient(
                 val startOffset: Long
                 val resolvedTotal: Long
                 if (code == 206 && existingLen > 0L) {
-                    val range = parseContentRange(response.header("Content-Range"))
+                    val range = ContentRange.parse(response.header("Content-Range"))
                     if (range != null &&
                         range.start == existingLen &&
-                        (expectedSize <= 0L || range.total <= 0L || range.total == expectedSize)
+                        (expectedSize <= 0L || range.total == null || range.total == expectedSize)
                     ) {
                         appendMode = true
                         startOffset = existingLen
                         resolvedTotal =
                             when {
-                                range.total > 0L -> range.total
+                                range.total != null -> requireNotNull(range.total)
                                 expectedSize > 0L -> expectedSize
-                                response.body.contentLength() > 0L -> existingLen + response.body.contentLength()
+                                response.body.contentLength() >= 0L -> existingLen + response.body.contentLength()
                                 else -> -1L
                             }
                     } else {
@@ -508,39 +508,9 @@ internal class UpdateClient(
             extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
             val call = client.newCall(reqBuilder.build())
             window?.let { call.timeout().timeout(requireRemainingNanos(it), TimeUnit.NANOSECONDS) }
-            handle.attach(call)
             // 保持句柄注册到 response/body 完成。取消下载可能发生在 headers 已返回、body
             // 仍阻塞读取的窗口内，此时仍必须能通过同一个 Call.cancel() 中断底层 IO。
-            val response =
-                try {
-                    val raw = call.execute()
-                    val body = raw.body
-                    val source =
-                        object : ForwardingSource(body.source()) {
-                            override fun close() {
-                                try {
-                                    super.close()
-                                } finally {
-                                    handle.detach(call)
-                                }
-                            }
-                        }.buffer()
-                    raw
-                        .newBuilder()
-                        .body(
-                            object : ResponseBody() {
-                                override fun contentType() = body.contentType()
-
-                                override fun contentLength() = body.contentLength()
-
-                                override fun source() = source
-                            },
-                        ).build()
-                } catch (e: Throwable) {
-                    handle.detach(call)
-                    if (e is IOException && handle.isCancelled) throw CancellationException("请求已取消")
-                    throw e
-                }
+            val response = executeCancellable(call, handle::attach, handle::detach) { handle.isCancelled }
             if (response.code in REDIRECT_CODES) {
                 val location = response.header("Location")
                 val resolved =
@@ -568,20 +538,12 @@ internal class UpdateClient(
         window: UpdateRequestBudget.Window,
         handle: UpdateCallHandle,
     ): String {
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(8 * 1024)
-        var total = 0
-        while (true) {
-            if (handle.isCancelled) throw CancellationException("请求已取消")
-            requireRemainingNanos(window)
-            val n = input.read(buf)
-            requireRemainingNanos(window)
-            if (n < 0) break
-            total += n
-            if (total > maxBytes) throw IOException("元数据响应超过安全上限")
-            out.write(buf, 0, n)
-        }
-        return out.toString(Charsets.UTF_8.name())
+        val bytes =
+            input.readBytesLimited(maxBytes, "元数据响应超过安全上限") {
+                if (handle.isCancelled) throw CancellationException("请求已取消")
+                requireRemainingNanos(window)
+            }
+        return bytes.toString(Charsets.UTF_8)
     }
 
     private fun requireRemainingNanos(window: UpdateRequestBudget.Window): Long =
@@ -624,21 +586,6 @@ internal class UpdateClient(
         cooldownUntilMs.remove(node.id)
     }
 
-    private data class ContentRangeInfo(
-        val start: Long,
-        val end: Long,
-        val total: Long,
-    )
-
-    private fun parseContentRange(header: String?): ContentRangeInfo? {
-        val match = CONTENT_RANGE_REGEX.matchEntire(header?.trim().orEmpty()) ?: return null
-        val start = match.groupValues[1].toLongOrNull() ?: return null
-        val end = match.groupValues[2].toLongOrNull() ?: return null
-        val total = if (match.groupValues[3] == "*") -1L else match.groupValues[3].toLongOrNull() ?: return null
-        if (start < 0L || end < start) return null
-        return ContentRangeInfo(start, end, total)
-    }
-
     companion object {
         const val MAX_METADATA_BYTES = 1024 * 1024 // 1 MiB
         const val MAX_APK_BYTES = 100L * 1024L * 1024L // 100 MiB
@@ -660,14 +607,7 @@ internal class UpdateClient(
         private const val NODE_COOLDOWN_MS = 10L * 60L * 1000L
         private const val MAX_REDIRECTS = 5
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
-        private val CONTENT_RANGE_REGEX = Regex("""(?i)bytes\s+(\d+)-(\d+)/(\d+|\*)""")
 
-        fun defaultClient(): OkHttpClient =
-            OkHttpClient
-                .Builder()
-                .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
+        fun defaultClient(): OkHttpClient = HttpClients.shared()
     }
 }

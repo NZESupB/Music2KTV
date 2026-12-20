@@ -14,8 +14,6 @@ import kotlinx.coroutines.withTimeout
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
@@ -45,15 +43,15 @@ internal class IsolatedVocalSeparator internal constructor(
             val request = File(workDirectory, "request-${System.nanoTime()}")
             check(request.mkdirs()) { "无法创建隔离推理目录" }
             try {
-                writeFloatFile(File(request, "left.f32"), left)
-                writeFloatFile(File(request, "right.f32"), right)
+                VocalFloatIpcIo.write(File(request, "left.f32"), left)
+                VocalFloatIpcIo.write(File(request, "right.f32"), right)
                 transact(VocalInferenceService.SEPARATE) {
                     writeString(request.absolutePath)
                     writeInt(left.size)
                     writeInt(sampleRate)
                 }
                 Array(2) { channel ->
-                    val output = readFloatFile(File(request, "accompaniment-$channel.f32"))
+                    val output = VocalFloatIpcIo.read(File(request, "accompaniment-$channel.f32"))
                     check(output.size == left.size) { "隔离推理输出未覆盖输入分块" }
                     output
                 }
@@ -270,24 +268,6 @@ internal class IsolatedVocalSeparator internal constructor(
                 response.recycle()
                 request.recycle()
             }
-        }
-
-        private fun writeFloatFile(
-            file: File,
-            samples: FloatArray,
-        ) {
-            val bytes = ByteBuffer.allocate(samples.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-            samples.forEach { sample ->
-                require(sample.isFinite()) { "隔离推理输入包含无效采样" }
-                bytes.putFloat(sample)
-            }
-            file.writeBytes(bytes.array())
-        }
-
-        private fun readFloatFile(file: File): FloatArray {
-            check(file.length() in 4..SherpaSeparator.MAX_SAMPLES * 4L && file.length() % 4 == 0L) { "隔离推理输出损坏" }
-            val bytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-            return FloatArray(bytes.remaining() / 4) { bytes.float }
         }
     }
 }

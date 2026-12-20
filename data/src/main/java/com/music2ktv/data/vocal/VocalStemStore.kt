@@ -1,5 +1,6 @@
 package com.music2ktv.data.vocal
 
+import com.music2ktv.data.core.commitAtomically
 import com.music2ktv.engine.vocal.VocalChunk
 import com.music2ktv.engine.vocal.VocalChunkPlanner
 import com.music2ktv.engine.vocal.VocalModelBlock
@@ -109,7 +110,7 @@ internal class VocalStemStore(
                 output.write(buffer.array())
             }
             beforeCommit()
-            if (!temporary.renameTo(target)) throw IOException("无法提交分轨缓存")
+            commitAtomically(temporary, target, "无法提交分轨缓存")
             if (verifiedEnd != null) {
                 val previous = file(key, index)
                 if (previous.exists() && !previous.delete()) throw IOException("无法清理已替换的分轨末块")

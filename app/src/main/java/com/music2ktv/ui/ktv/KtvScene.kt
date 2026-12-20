@@ -82,6 +82,7 @@ import com.music2ktv.engine.lyrics.KaraokeProgress
 import com.music2ktv.engine.lyrics.LyricLine
 import com.music2ktv.engine.lyrics.Lyrics
 import com.music2ktv.ui.LocalIsTouch
+import com.music2ktv.ui.components.GlassModalHost
 import com.music2ktv.ui.glass.BackdropSource
 import com.music2ktv.ui.glass.GlassBackdrop
 import com.music2ktv.ui.theme.Palette
@@ -348,7 +349,7 @@ fun KtvScene(
                 }
             }
         }
-        overlay()
+        GlassModalHost { overlay() }
     }
 }
 

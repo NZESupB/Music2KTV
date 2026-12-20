@@ -1,5 +1,7 @@
 package com.music2ktv.data.source
 
+import com.music2ktv.data.core.HttpClients
+import com.music2ktv.engine.io.ContentRange
 import com.music2ktv.engine.io.RandomAccessSource
 import okhttp3.Call
 import okhttp3.HttpUrl
@@ -64,7 +66,6 @@ class WebDavFs internal constructor(
         onBytesRead = onBytesRead,
     )
 
-    private val ownsClient = controlClient == null && mediaClient == null
     private val baseUrl: HttpUrl = parseBaseUrl(config.baseUrl)
     private val auth: WebDavAuthenticator? =
         config.username?.takeIf { it.isNotEmpty() }?.let { user ->
@@ -74,7 +75,7 @@ class WebDavFs internal constructor(
     private val mediaClient: OkHttpClient
 
     init {
-        val rawControl = controlClient ?: OkHttpClient()
+        val rawControl = controlClient ?: HttpClients.shared()
         val rawMedia = mediaClient ?: rawControl
         this.controlClient = attachAuth(rawControl, auth)
         this.mediaClient = if (rawMedia === rawControl) this.controlClient else attachAuth(rawMedia, auth)
@@ -161,15 +162,7 @@ class WebDavFs internal constructor(
         )
     }
 
-    override fun close() {
-        if (!ownsClient) return
-        controlClient.dispatcher.executorService.shutdown()
-        controlClient.connectionPool.evictAll()
-        if (mediaClient !== controlClient) {
-            mediaClient.dispatcher.executorService.shutdown()
-            mediaClient.connectionPool.evictAll()
-        }
-    }
+    override fun close() = Unit
 
     private fun resolve(
         path: String,
@@ -248,7 +241,7 @@ class WebDavFs internal constructor(
             offset: Int,
             length: Int,
         ): Int {
-            require(position >= 0 && length >= 0) { "非法读取范围 position=$position length=$length" }
+            FsPaths.checkRead(position, buffer.size, offset, length)
             if (length == 0) return 0
             if (size in 0..position) return -1
             if (released) throw IOException("WebDAV 播放源已关闭：$path")
@@ -381,9 +374,10 @@ class WebDavFs internal constructor(
                 when (response.code) {
                     206 -> {
                         supportsRange = true
-                        val start = contentRangeStart(response.header("Content-Range")) ?: position
+                        val range = ContentRange.parse(response.header("Content-Range")) ?: throw IOException("WebDAV 范围响应无效：$path")
+                        val start = range.start
                         if (start > position) throw IOException("WebDAV 服务器返回的数据范围不正确：$path")
-                        val limit = contentRangeEnd(response.header("Content-Range"))?.plus(1) ?: Long.MAX_VALUE
+                        val limit = if (range.endInclusive == Long.MAX_VALUE) Long.MAX_VALUE else range.endInclusive + 1
                         val body = response.body.byteStream()
                         if (!skipFully(body, position - start, onBytesRead) || released) {
                             clearCall(call)
@@ -474,17 +468,13 @@ class WebDavFs internal constructor(
             <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>
             """.trimIndent()
 
-        private fun parseBaseUrl(raw: String): HttpUrl {
+        internal fun parseBaseUrl(raw: String): HttpUrl {
             val trimmed = raw.trim()
             val url = (if (trimmed.endsWith("/")) trimmed else "$trimmed/").toHttpUrlOrNull()
             return url ?: throw IOException("WebDAV 地址无效：$raw")
         }
 
-        private fun checkedPath(path: String): String {
-            val normalized = FsPaths.normalize(path)
-            require(normalized.split('/').none { it == ".." }) { "非法路径：$path" }
-            return normalized
-        }
+        private fun checkedPath(path: String): String = FsPaths.checked(path)
 
         private fun httpError(
             code: Int,
@@ -503,25 +493,6 @@ class WebDavFs internal constructor(
                 else -> WebDavHttpException(code, "WebDAV 请求失败（$code）：$shown")
             }
         }
-
-        /** 解析 `bytes a-b/c` 的起点；缺失或格式不符返回 null。 */
-        private fun contentRangeStart(header: String?): Long? =
-            header
-                ?.trim()
-                ?.removePrefix("bytes")
-                ?.trim()
-                ?.substringBefore('-')
-                ?.toLongOrNull()
-
-        /** 解析 `bytes a-b/c` 的终点（b）；缺失或格式不符返回 null。 */
-        private fun contentRangeEnd(header: String?): Long? =
-            header
-                ?.trim()
-                ?.removePrefix("bytes")
-                ?.trim()
-                ?.substringAfter('-')
-                ?.substringBefore('/')
-                ?.toLongOrNull()
 
         /** 消费并丢弃 [skip] 字节，真实消费字节全部计入 [onBytesRead]；跳过阶段即达末尾返回 false。 */
         fun skipFully(

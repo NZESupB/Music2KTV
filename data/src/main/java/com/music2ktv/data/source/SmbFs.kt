@@ -156,7 +156,7 @@ class SmbFs internal constructor(
             offset: Int,
             length: Int,
         ): Int {
-            require(position >= 0 && length >= 0) { "非法读取范围 position=$position length=$length" }
+            FsPaths.checkRead(position, buffer.size, offset, length)
             if (length == 0) return 0
             if (size in 0..position) return -1
             if (cancelled) return -1
@@ -386,8 +386,7 @@ internal fun smbPath(
     base: String,
     path: String,
 ): String {
-    val joined = FsPaths.normalize(FsPaths.child(FsPaths.normalize(base), FsPaths.normalize(path)))
-    require(joined.split('/').none { it == ".." }) { "非法路径：$path" }
+    val joined = FsPaths.checked(FsPaths.child(FsPaths.normalize(base), FsPaths.normalize(path)))
     return joined.replace('/', '\\')
 }
 

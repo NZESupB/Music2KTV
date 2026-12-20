@@ -18,6 +18,7 @@ import com.music2ktv.data.source.SourceInfo
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageVolumeInfo
 import com.music2ktv.data.update.UpdateState
+import com.music2ktv.engine.io.ByteFormat
 import com.music2ktv.engine.io.DiskCachePolicy
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.update.MirrorMode
@@ -465,9 +466,9 @@ class MainViewModel(
                     refreshCacheUsage()
                     toast(
                         if (outcome.droppedActive) {
-                            "上限已改为 ${DiskCachePolicy.formatBytes(normalized)}；当前播放曲目超过新上限，已停止缓存并改为直读"
+                            "上限已改为 ${ByteFormat.formatBytes(normalized)}；当前播放曲目超过新上限，已停止缓存并改为直读"
                         } else {
-                            "已自动保存，磁盘缓存上限 ${DiskCachePolicy.formatBytes(normalized)}"
+                            "已自动保存，磁盘缓存上限 ${ByteFormat.formatBytes(normalized)}"
                         },
                     )
                 }
@@ -480,7 +481,7 @@ class MainViewModel(
             try {
                 val freed = player.clearCache()
                 refreshCacheUsage()
-                toast("已清理磁盘缓存 ${DiskCachePolicy.formatBytes(freed)}（当前播放曲目保留）")
+                toast("已清理磁盘缓存 ${ByteFormat.formatBytes(freed)}（当前播放曲目保留）")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

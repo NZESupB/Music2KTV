@@ -39,8 +39,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.update.UpdateFailureStage
 import com.music2ktv.data.update.UpdateState
-import com.music2ktv.engine.io.BufferingSpeedTracker
-import com.music2ktv.engine.io.DiskCachePolicy
+import com.music2ktv.engine.io.ByteFormat
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
@@ -179,7 +178,7 @@ private fun UpdateDialogBadges(
         Badge("v$currentVersionName → ${release.tagName}", accent = true)
         asset?.abi?.let { Badge(it) }
         if (asset != null && asset.sizeBytes > 0L) {
-            Badge(DiskCachePolicy.formatBytes(asset.sizeBytes))
+            Badge(ByteFormat.formatBytes(asset.sizeBytes))
         }
     }
 }
@@ -209,12 +208,12 @@ private fun UpdateDialogBody(
                 label = "updateDownloadFraction",
             )
             val pct = (rawFraction * 100f).toInt()
-            val speedText = BufferingSpeedTracker.formatSpeedOrIdle(state.bytesPerSec).ifEmpty { "连接中…" }
+            val speedText = ByteFormat.formatSpeedOrIdle(state.bytesPerSec).ifEmpty { "连接中…" }
             val progressText =
                 if (state.totalBytes > 0L) {
-                    "${DiskCachePolicy.formatBytes(state.downloadedBytes)} / ${DiskCachePolicy.formatBytes(state.totalBytes)} ($pct%)"
+                    "${ByteFormat.formatBytes(state.downloadedBytes)} / ${ByteFormat.formatBytes(state.totalBytes)} ($pct%)"
                 } else {
-                    DiskCachePolicy.formatBytes(state.downloadedBytes)
+                    ByteFormat.formatBytes(state.downloadedBytes)
                 }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ProgressTrack(

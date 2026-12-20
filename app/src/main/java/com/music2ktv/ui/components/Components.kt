@@ -85,7 +85,7 @@ fun rememberFocusOn(
     requester: FocusRequester = remember { FocusRequester() },
 ): FocusRequester {
     val isTouch = LocalIsTouch.current
-    val active = LocalPageActive.current
+    val active = LocalPageActive.current && LocalModalInteractive.current
     val window = LocalWindowInfo.current
     LaunchedEffect(key, isTouch, active) {
         if (!isTouch && active) {
@@ -492,7 +492,7 @@ fun EmptyHint(
 }
 
 fun formatDuration(ms: Long?): String {
-    if (ms == null || ms <= 0) return "--:--"
+    if (ms == null || ms < 0) return "--:--"
     val s = ms / 1000
     return "%02d:%02d".format(s / 60, s % 60)
 }

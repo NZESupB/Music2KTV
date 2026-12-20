@@ -5,6 +5,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
+import com.music2ktv.engine.io.Digests
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
@@ -116,12 +117,7 @@ internal open class ApkVerifier(
     @Suppress("DEPRECATION")
     private fun readArchivePackageInfo(apkFile: File): PackageInfo? {
         val pm = context.packageManager
-        val flags =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else {
-                PackageManager.GET_SIGNATURES
-            }
+        val flags = signingFlags()
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
@@ -134,12 +130,7 @@ internal open class ApkVerifier(
     @Suppress("DEPRECATION")
     private fun readInstalledCertFingerprints(): Set<String> {
         val pm = context.packageManager
-        val flags =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else {
-                PackageManager.GET_SIGNATURES
-            }
+        val flags = signingFlags()
         val info =
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -150,6 +141,10 @@ internal open class ApkVerifier(
             }.getOrNull() ?: return emptySet()
         return extractCertFingerprints(info)
     }
+
+    @Suppress("DEPRECATION")
+    private fun signingFlags(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
 
     @Suppress("DEPRECATION")
     private fun extractCertFingerprints(info: PackageInfo): Set<String> {
@@ -177,21 +172,8 @@ internal open class ApkVerifier(
         }.getOrDefault(false)
 
     companion object {
-        fun sha256File(file: File): String {
-            val md = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(32 * 1024)
-            FileInputStream(file).use { input ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (n > 0) md.update(buf, 0, n)
-                }
-            }
-            return md.digest().toHex()
-        }
+        fun sha256File(file: File): String = Digests.sha256File(file)
 
-        fun sha256Bytes(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
-
-        private fun ByteArray.toHex(): String = joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        fun sha256Bytes(bytes: ByteArray): String = Digests.sha256Hex(bytes)
     }
 }

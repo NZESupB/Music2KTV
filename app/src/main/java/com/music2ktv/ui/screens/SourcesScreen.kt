@@ -40,7 +40,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.KeyboardType
@@ -55,6 +54,7 @@ import com.music2ktv.data.library.ScanState
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceInfo
 import com.music2ktv.data.source.SourceRepository
+import com.music2ktv.engine.io.PlaybackControlDefaults
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.SourceFormState
@@ -62,6 +62,7 @@ import com.music2ktv.ui.components.Badge
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
+import com.music2ktv.ui.components.ConfirmDialog
 import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassPageHeader
 import com.music2ktv.ui.components.GlassTextField
@@ -163,6 +164,7 @@ private fun SourcesListPanel(
     onOpenForm: (SourceInfo?) -> Unit,
 ) {
     val isTouch = LocalIsTouch.current
+    var deleting by remember { mutableStateOf<SourceInfo?>(null) }
     val addButton = rememberFocusOn(focusKey)
     val scans by vm.scans.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
@@ -193,13 +195,25 @@ private fun SourcesListPanel(
                         onEdit = { onOpenForm(source) },
                         onScan = { vm.scan(source.id) },
                         onDelete = {
-                            // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
-                            if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
-                            vm.deleteSource(source)
+                            deleting = source
                         },
                     )
                 }
             }
+        }
+    }
+    deleting?.let { source ->
+        ConfirmDialog(
+            visible = true,
+            title = "删除数据源？",
+            message = "将删除“${source.name}”及其扫描记录，歌曲文件不会被删除。",
+            action = "删除",
+            onDismissRequest = { deleting = null },
+        ) {
+            deleting = null
+            // 先把焦点交给相邻行，否则节点移除后焦点会落到侧栏
+            if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
+            vm.deleteSource(source)
         }
     }
 }
@@ -241,16 +255,14 @@ private fun SourceRow(
                 enabled = !running,
                 size = ButtonSize.Compact,
             )
-            var confirm by remember { mutableStateOf(false) }
             CapsuleButton(
-                label = if (confirm) "确认删除?" else "删除",
-                onClick = { if (confirm) onDelete() else confirm = true },
+                label = "删除",
+                onClick = onDelete,
                 modifier =
                     Modifier
-                        .widthIn(min = if (isTouch) 88.dp else 80.dp)
-                        .onFocusChanged { if (!it.hasFocus) confirm = false },
+                        .widthIn(min = if (isTouch) 88.dp else 80.dp),
                 size = ButtonSize.Compact,
-                tone = if (confirm) ButtonTone.Danger else ButtonTone.Default,
+                tone = ButtonTone.Default,
             )
         }
     }
@@ -544,7 +556,7 @@ private fun SmbForm(
 ) {
     var name by rememberSaveable(editing?.id) { mutableStateOf(editing?.name.orEmpty()) }
     var host by rememberSaveable(editing?.id) { mutableStateOf(editing?.location.orEmpty()) }
-    var port by rememberSaveable(editing?.id) { mutableStateOf((editing?.port ?: 445).toString()) }
+    var port by rememberSaveable(editing?.id) { mutableStateOf((editing?.port ?: PlaybackControlDefaults.SMB_DEFAULT_PORT).toString()) }
     var share by rememberSaveable(editing?.id) { mutableStateOf(editing?.share.orEmpty()) }
     var path by rememberSaveable(editing?.id) { mutableStateOf(editing?.subPath.orEmpty()) }
     var user by rememberSaveable(editing?.id) { mutableStateOf(editing?.username.orEmpty()) }
@@ -624,7 +636,7 @@ private fun SmbForm(
             val config =
                 SourceConfig.Smb(
                     host = host.trim(),
-                    port = port.toIntOrNull() ?: 445,
+                    port = if (port.isBlank()) PlaybackControlDefaults.SMB_DEFAULT_PORT else port.toIntOrNull() ?: 0,
                     share = share.trim().trim('/', '\\'),
                     path = path.trim(),
                     username = user.trim().ifEmpty { null },

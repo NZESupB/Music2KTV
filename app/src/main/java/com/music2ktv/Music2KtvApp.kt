@@ -6,6 +6,7 @@ import com.music2ktv.data.audio.MicrophoneMonitor
 import com.music2ktv.data.coordinator.SourceEditCoordinator
 import com.music2ktv.data.coordinator.SourceMaintenance
 import com.music2ktv.data.coordinator.StorageMonitor
+import com.music2ktv.data.core.HttpClients
 import com.music2ktv.data.db.MusicDatabase
 import com.music2ktv.data.lan.LanController
 import com.music2ktv.data.lan.LanOwner
@@ -30,15 +31,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 
 /** 手写依赖容器：进程内单例，生命周期与 Application 一致。 */
 class AppContainer(
     private val context: Context,
 ) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val sharedHttpClient: OkHttpClient = HttpClients.shared()
     private val db = MusicDatabase.create(context)
     val library = Library(db)
-    val sources = SourceRepository(db, KeystoreCredentialCipher(), context = context)
+    val sources = SourceRepository(db, KeystoreCredentialCipher(), context = context, sharedClient = sharedHttpClient)
     val scans =
         ScanManager(
             scope = appScope,
@@ -50,7 +53,7 @@ class AppContainer(
     val storage = StorageMonitor(context, appScope, sources, scans) { playback }
     val preferences = Preferences(context)
     val playbackCache by lazy { PlaybackCache(context, preferences) }
-    val playback by lazy { PlaybackEngine(context, appScope, library, sources, playbackCache, preferences) }
+    val playback by lazy { PlaybackEngine(context, appScope, library, sources, playbackCache, preferences, sharedHttpClient) }
 
     /** 源编辑/删除的提交后编排（G6）：验证可取消、提交后维护与重扫由门禁内受控收尾完成。 */
     val sourceEdits by lazy {
@@ -87,12 +90,16 @@ class AppContainer(
             sources,
             db.lyricsDao(),
             preferences,
-            online = OnlineLyrics(userAgent = "Music2KTV/${BuildConfig.VERSION_NAME}"),
+            online =
+                OnlineLyrics(
+                    client = sharedHttpClient.newBuilder().callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build(),
+                    userAgent = "Music2KTV/${BuildConfig.VERSION_NAME}",
+                ),
             playbackCache = playbackCache,
         )
     }
-    val artwork by lazy { ArtworkRepository(context, sources, playbackCache = playbackCache) }
-    val updates by lazy { UpdateManager(context, appScope, preferences) }
+    val artwork by lazy { ArtworkRepository(context, sources, playbackCache = playbackCache, sharedClient = sharedHttpClient) }
+    val updates by lazy { UpdateManager(context, appScope, preferences, sharedClient = sharedHttpClient) }
     private var microphoneCreated = false
     val microphone by lazy { MicrophoneMonitor(context, appScope).also { microphoneCreated = true } }
     val lan by lazy {

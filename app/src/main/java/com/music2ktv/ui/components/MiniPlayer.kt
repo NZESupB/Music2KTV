@@ -25,7 +25,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.playback.PlaybackState
-import com.music2ktv.engine.io.BufferingSpeedTracker
+import com.music2ktv.engine.io.ByteFormat
 import com.music2ktv.engine.io.DownloadProgress
 import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.glass.GlassPanel
@@ -207,9 +207,9 @@ private fun downloadText(download: DownloadProgress): String =
         DownloadProgress.Cached -> "已缓存"
         is DownloadProgress.Transferring ->
             if (download.fraction > 0f) {
-                "下载 ${BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)} · ${(download.fraction * 100).toInt()}%"
+                "下载 ${ByteFormat.formatSpeedOrIdle(download.bytesPerSec)} · ${(download.fraction * 100).toInt()}%"
             } else {
-                "下载 ${BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)}"
+                "下载 ${ByteFormat.formatSpeedOrIdle(download.bytesPerSec)}"
             }
         DownloadProgress.Idle -> ""
     }

@@ -23,17 +23,24 @@ internal object Id3Reader {
         val h = src.readUpTo(0, HEADER)
         if (h.size < HEADER || h[0] != 'I'.code.toByte() || h[1] != 'D'.code.toByte() || h[2] != '3'.code.toByte()) return 0
         val footer = if (h[5].toInt() and 0x10 != 0) HEADER else 0
-        return HEADER + synchsafe(h, 6).toLong() + footer
+        return HEADER + BinaryRead.synchsafe(h, 6).toLong() + footer
     }
 
     fun read(src: CachedSource): AudioTags {
         val h = src.readUpTo(0, HEADER)
-        val tagEnd = tagSize(src)
+        val hasHeader = h.size >= HEADER && h[0] == 'I'.code.toByte() && h[1] == 'D'.code.toByte() && h[2] == '3'.code.toByte()
+        val bodyEnd = if (hasHeader) HEADER + BinaryRead.synchsafe(h, 6).toLong() else 0L
+        val tagEnd =
+            if (hasHeader) {
+                val footer = if (h[5].toInt() and 0x10 != 0) HEADER else 0
+                bodyEnd + footer
+            } else {
+                0L
+            }
         var tags = AudioTags(AudioFormat.MP3)
         if (tagEnd > 0) {
             val major = h[3].toInt()
             val flags = h[5].toInt()
-            val bodyEnd = HEADER + synchsafe(h, 6).toLong()
             tags =
                 if (flags and 0x80 != 0 && major < 4) {
                     // v2.3 及以下的整标签反同步：整体读入后去除 0xFF00 填充
@@ -91,7 +98,7 @@ internal object Id3Reader {
             val ext = frames.bytes(pos, 4)
             if (ext.size < 4) return AudioTags(AudioFormat.MP3)
             // v2.4 扩展头大小含自身且为 synchsafe；v2.3 不含自身 4 字节
-            val extSize = if (major >= 4) synchsafe(ext, 0).toLong() else 4L + int32(ext, 0)
+            val extSize = if (major >= 4) BinaryRead.synchsafe(ext, 0).toLong() else 4L + BinaryRead.be32(ext, 0)
             if (extSize < 4 || pos + extSize > frames.end) return AudioTags(AudioFormat.MP3)
             pos += extSize
         }
@@ -112,22 +119,22 @@ internal object Id3Reader {
             if (!id.all { it in 'A'..'Z' || it in '0'..'9' }) break
             val size =
                 when (major) {
-                    2 -> (head[3].u() shl 16) or (head[4].u() shl 8) or head[5].u()
-                    3 -> int32(head, 4)
-                    else -> synchsafe(head, 4)
+                    2 -> BinaryRead.be24(head, 3)
+                    3 -> BinaryRead.be32(head, 4)
+                    else -> BinaryRead.synchsafe(head, 4)
                 }
             if (size <= 0 || pos + headLen + size > frames.end) break
-            val formatFlags = if (major >= 4) head[9].u() else 0
+            val formatFlags = if (major >= 4) BinaryRead.byte(head[9]) else 0
             val rawBodyPos = pos + headLen
             pos = rawBodyPos + size
 
             val key = if (major == 2) V22[id] ?: id else id
             if (key !in WANTED) continue
-            if (major == 3 && head[9].u() and 0xC0 != 0) continue // 压缩/加密帧不处理
+            if (major == 3 && BinaryRead.byte(head[9]) and 0xC0 != 0) continue // 压缩/加密帧不处理
             if (major >= 4 && formatFlags and 0x0C != 0) continue
 
             // 分组帧的正文前有 1 字节组 ID，需先于数据长度指示符跳过
-            val grouped = (major == 3 && head[9].u() and 0x20 != 0) || (major >= 4 && formatFlags and 0x40 != 0)
+            val grouped = (major == 3 && BinaryRead.byte(head[9]) and 0x20 != 0) || (major >= 4 && formatFlags and 0x40 != 0)
             val groupBytes = if (grouped) 1 else 0
             val bodyPos = rawBodyPos + groupBytes
             val bodySize = size - groupBytes
@@ -192,7 +199,7 @@ internal object Id3Reader {
             val text = decode(body, p, textEnd, enc)
             p = textEnd + terminatorLen(enc)
             if (p + 4 > body.size) break
-            segments += (int32(body, p).toLong() and 0xFFFFFFFFL) to text
+            segments += (BinaryRead.be32(body, p).toLong() and 0xFFFFFFFFL) to text
             p += 4
         }
         return LrcParser.fromTimedSegments(segments).takeIf { it.lines.isNotEmpty() }
@@ -309,18 +316,6 @@ internal object Id3Reader {
         return out.toByteArray()
     }
 
-    private fun synchsafe(
-        b: ByteArray,
-        o: Int,
-    ): Int = (b[o].u() and 0x7F shl 21) or (b[o + 1].u() and 0x7F shl 14) or (b[o + 2].u() and 0x7F shl 7) or (b[o + 3].u() and 0x7F)
-
-    private fun int32(
-        b: ByteArray,
-        o: Int,
-    ): Int = (b[o].u() shl 24) or (b[o + 1].u() shl 16) or (b[o + 2].u() shl 8) or b[o + 3].u()
-
-    private fun Byte.u() = toInt() and 0xFF
-
     private val WANTED = setOf("TIT2", "TPE1", "TALB", "TLEN", "USLT", "SYLT", "APIC")
     private val V22 =
         mapOf("TT2" to "TIT2", "TP1" to "TPE1", "TAL" to "TALB", "TLE" to "TLEN", "ULT" to "USLT", "SLT" to "SYLT", "PIC" to "APIC")
@@ -380,26 +375,19 @@ internal object Mp3Duration {
         if (xing + 12 <= w.size) {
             val tag = String(w, xing, 4, StandardCharsets.ISO_8859_1)
             if (tag == "Xing" || tag == "Info") {
-                val flags = int32(w, xing + 4)
+                val flags = BinaryRead.be32(w, xing + 4)
                 if (flags and 1 != 0) {
-                    val frames = int32(w, xing + 8).toLong() and 0xFFFFFFFFL
+                    val frames = BinaryRead.be32(w, xing + 8).toLong() and 0xFFFFFFFFL
                     if (frames > 0) return frames * samplesPerFrame * 1000 / sampleRate
                 }
             }
         }
         val vbri = o + 4 + 32
         if (vbri + 18 <= w.size && String(w, vbri, 4, StandardCharsets.ISO_8859_1) == "VBRI") {
-            val frames = int32(w, vbri + 14).toLong() and 0xFFFFFFFFL
+            val frames = BinaryRead.be32(w, vbri + 14).toLong() and 0xFFFFFFFFL
             if (frames > 0) return frames * samplesPerFrame * 1000 / sampleRate
         }
         if (audioBytes <= 0) return null
         return audioBytes * 8 * 1000 / bitrate
     }
-
-    private fun int32(
-        b: ByteArray,
-        o: Int,
-    ): Int =
-        ((b[o].toInt() and 0xFF) shl 24) or ((b[o + 1].toInt() and 0xFF) shl 16) or
-            ((b[o + 2].toInt() and 0xFF) shl 8) or (b[o + 3].toInt() and 0xFF)
 }

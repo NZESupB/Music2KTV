@@ -35,8 +35,7 @@ class LocalFs(
     override fun close() = Unit
 
     private fun resolve(path: String): File {
-        val normalized = FsPaths.normalize(path)
-        require(normalized.split('/').none { it == ".." }) { "非法路径：$path" }
+        val normalized = FsPaths.checked(path)
         return if (normalized.isEmpty()) root else File(root, normalized)
     }
 
@@ -50,11 +49,14 @@ class LocalFs(
             buffer: ByteArray,
             offset: Int,
             length: Int,
-        ): Int =
-            RandomAccessFile(file, "r").use {
+        ): Int {
+            FsPaths.checkRead(position, buffer.size, offset, length)
+            if (length == 0) return 0
+            return RandomAccessFile(file, "r").use {
                 if (position >= it.length()) return -1
                 it.seek(position)
                 it.read(buffer, offset, length)
             }
+        }
     }
 }

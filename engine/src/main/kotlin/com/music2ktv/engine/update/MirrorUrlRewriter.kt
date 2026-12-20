@@ -28,7 +28,7 @@ object MirrorUrlRewriter {
     /** 构造官方 `expanded_assets/<tag>` 兜底 URL；非法 tag 返回 null。 */
     fun expandedAssetsUrl(tagName: String): String? {
         val trimmed = tagName.trim()
-        if (!VALID_TAG_REGEX.matches(trimmed) || trimmed.contains("..")) return null
+        if (!isValidTag(trimmed)) return null
         return "https://github.com/$REPO_OWNER/$REPO_NAME/releases/expanded_assets/$trimmed"
     }
 
@@ -39,7 +39,7 @@ object MirrorUrlRewriter {
     ): String? {
         val tag = tagName.trim()
         val file = fileName.trim()
-        if (!VALID_TAG_REGEX.matches(tag) || tag.contains("..")) return null
+        if (!isValidTag(tag)) return null
         if (file.isEmpty() || file.contains('/') || file.contains('\\') || file.contains("..") || file.any { it.isWhitespace() }) {
             return null
         }
@@ -55,15 +55,10 @@ object MirrorUrlRewriter {
         rawUrl: String,
         allowAssetRedirectHosts: Boolean = false,
     ): Boolean {
-        val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty() || hasControlOrWhitespace(trimmed)) return false
-        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
-        if (!uri.scheme.equals("https", ignoreCase = true)) return false
-        if (uri.rawUserInfo != null || uri.rawFragment != null) return false
+        val uri = parseSafeHttpsUri(rawUrl) ?: return false
         if (uri.port != -1 && uri.port != 443) return false
         val host = uri.host?.lowercase() ?: return false
         val rawPath = uri.rawPath ?: return false
-        if (hasPathTraversal(rawPath)) return false
 
         val expectedApiPrefix = "/repos/${REPO_OWNER.lowercase()}/${REPO_NAME.lowercase()}/"
         val expectedWebPrefix = "/${REPO_OWNER.lowercase()}/${REPO_NAME.lowercase()}/releases/"
@@ -86,11 +81,7 @@ object MirrorUrlRewriter {
         val prefix = activeNode.prefix ?: return false
         val normalized = normalizeCustomMirrorPrefix(prefix) ?: return false
         val mirrorUri = runCatching { URI(normalized) }.getOrNull() ?: return false
-        val targetUri = runCatching { URI(redirectUrl.trim()) }.getOrNull() ?: return false
-        if (!targetUri.scheme.equals("https", ignoreCase = true)) return false
-        if (targetUri.rawUserInfo != null || hasControlOrWhitespace(redirectUrl)) return false
-        val targetPath = targetUri.rawPath ?: return false
-        if (hasPathTraversal(targetPath)) return false
+        val targetUri = parseSafeHttpsUri(redirectUrl) ?: return false
         return targetUri.host.equals(mirrorUri.host, ignoreCase = true) &&
             effectiveHttpsPort(targetUri) == effectiveHttpsPort(mirrorUri)
     }
@@ -102,12 +93,9 @@ object MirrorUrlRewriter {
      * - 自动补齐尾部 `/`。不合法返回 null。
      */
     fun normalizeCustomMirrorPrefix(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || hasControlOrWhitespace(trimmed)) return null
-        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
-        if (!uri.scheme.equals("https", ignoreCase = true)) return null
+        val uri = parseSafeHttpsUri(raw) ?: return null
         val host = uri.host?.takeIf { it.isNotEmpty() } ?: return null
-        if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
+        if (uri.rawQuery != null) return null
         val path = uri.rawPath.orEmpty()
         if (hasPathTraversal(path)) return null
         if (uri.port != -1 && uri.port !in 1..65535) return null
@@ -182,6 +170,17 @@ object MirrorUrlRewriter {
     }
 
     private fun hasControlOrWhitespace(s: String): Boolean = s.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+
+    private fun isValidTag(tag: String): Boolean = VALID_TAG_REGEX.matches(tag) && !tag.contains("..")
+
+    private fun parseSafeHttpsUri(raw: String): URI? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || hasControlOrWhitespace(trimmed)) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrEmpty()) return null
+        if (uri.rawUserInfo != null || uri.rawFragment != null || hasPathTraversal(uri.rawPath.orEmpty())) return null
+        return uri
+    }
 
     private fun hasPathTraversal(rawPath: String): Boolean {
         val decodedLike = rawPath.replace("%2e", ".", ignoreCase = true)

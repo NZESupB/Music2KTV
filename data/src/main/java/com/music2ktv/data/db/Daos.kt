@@ -142,7 +142,8 @@ interface QueueDao {
     suspend fun enqueueIfAbsent(
         songId: Long,
         now: Long,
-    ): Int? = if (containsSong(songId)) null else enqueue(songId, null, now)
+        singer: String? = null,
+    ): Int? = if (containsSong(songId)) null else enqueue(songId, singer, now)
 
     /** 追加到队尾，返回 1 起的排队位置。 */
     @Transaction

@@ -2,6 +2,7 @@ package com.music2ktv.engine.update
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -29,14 +30,7 @@ object GitHubReleaseParser {
      * 以便上层立即触发镜像故障转移。
      */
     fun parseApiReleases(rawText: String): List<UpdateRelease> {
-        val trimmed = rawText.trim()
-        require(trimmed.isNotEmpty() && !looksLikeHtml(trimmed)) { "Release 元数据响应非 JSON（疑似拦截页）" }
-        val root =
-            try {
-                json.parseToJsonElement(trimmed)
-            } catch (e: Exception) {
-                throw IllegalArgumentException("Release JSON 解析失败", e)
-            }
+        val root = parseJsonElement(rawText, "Release")
         val array = root as? JsonArray ?: throw IllegalArgumentException("Release 响应不是数组结构")
         val releases = ArrayList<UpdateRelease>(array.size)
         for (item in array) {
@@ -50,20 +44,26 @@ object GitHubReleaseParser {
      * 解析 Web 兜底 `GET /releases/latest` (`Accept: application/json`) 返回的 `tag_name`。
      */
     fun parseWebLatestTag(rawText: String): String {
-        val trimmed = rawText.trim()
-        require(trimmed.isNotEmpty() && !looksLikeHtml(trimmed)) { "Web Latest 响应非 JSON（疑似伪 200 拦截页）" }
-        val root =
-            try {
-                json.parseToJsonElement(trimmed)
-            } catch (e: Exception) {
-                throw IllegalArgumentException("Web Latest JSON 解析失败", e)
-            }
+        val root = parseJsonElement(rawText, "Web Latest")
         val obj = root as? JsonObject ?: throw IllegalArgumentException("Web Latest 响应不是 JSON 对象")
         val tag =
             obj.stringField("tag_name")?.trim()?.takeIf { it.isNotEmpty() }
                 ?: throw IllegalArgumentException("Web Latest 缺少 tag_name")
         require(AppVersion.parse(tag) != null) { "Web Latest tag_name 非法：$tag" }
         return tag
+    }
+
+    private fun parseJsonElement(
+        rawText: String,
+        label: String,
+    ): JsonElement {
+        val trimmed = rawText.trim()
+        require(trimmed.isNotEmpty() && !looksLikeHtml(trimmed)) { "$label 响应非 JSON（疑似拦截页）" }
+        return try {
+            json.parseToJsonElement(trimmed)
+        } catch (error: IllegalArgumentException) {
+            throw IllegalArgumentException("$label JSON 解析失败", error)
+        }
     }
 
     /**

@@ -34,7 +34,7 @@ import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
-import com.music2ktv.ui.components.ConfirmAction
+import com.music2ktv.ui.components.ConfirmDialog
 import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassPageHeader
 import com.music2ktv.ui.components.SongArt
@@ -178,7 +178,7 @@ fun QueueScreen(
     removing?.let { song ->
         val current = song.queueId == playback.queueId
         val detail = if (current) next?.let { "下一首是《${it.title}》。" } ?: "队列中没有下一首。" else ""
-        ConfirmAction("移除歌曲？", "将从队列移除《${song.title}》。$detail", "移除", { removing = null }) {
+        ConfirmDialog(true, "移除歌曲？", "将从队列移除《${song.title}》。$detail", "移除", { removing = null }) {
             removing = null
             val index = queue.indexOfFirst { it.queueId == song.queueId }
             if (index >= 0) {

@@ -3,6 +3,7 @@ package com.music2ktv.data.settings
 import android.content.Context
 import android.content.SharedPreferences
 import com.music2ktv.engine.io.DiskCachePolicy
+import com.music2ktv.engine.io.PlaybackControlDefaults
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.update.MirrorMode
@@ -60,7 +61,10 @@ class Preferences(
     fun vocalCut(enabled: Boolean) = update { putBoolean(KEY_VOCAL_CUT, enabled) }
 
     fun vocalCutStrength(strength: Float) {
-        require(strength == 0.75f || strength == 1f) { "消人声强度仅支持 0.75 或 1" }
+        require(
+            strength == PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH ||
+                strength == PlaybackControlDefaults.VOCAL_CUT_FULL_STRENGTH,
+        ) { "消人声强度无效" }
         update { putFloat(KEY_VOCAL_CUT_STRENGTH, strength) }
     }
 
@@ -155,7 +159,14 @@ class Preferences(
                 lyricFont = parseLyricFont(lyricFontRaw),
                 showTranslation = showTranslation,
                 vocalCut = vocalCut,
-                vocalCutStrength = if (vocalCutStrength == 0.75f) 0.75f else 1f,
+                vocalCutStrength =
+                    if (vocalCutStrength ==
+                        PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH
+                    ) {
+                        PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH
+                    } else {
+                        PlaybackControlDefaults.VOCAL_CUT_FULL_STRENGTH
+                    },
                 playbackCacheMaxBytes = DiskCachePolicy.normalizeMaxBytes(playbackCacheMaxBytes),
                 autoCheckUpdate = autoCheckUpdate,
                 updateMirrorMode = MirrorMode.parse(updateMirrorModeRaw),

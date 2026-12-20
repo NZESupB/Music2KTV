@@ -1,5 +1,7 @@
 package com.music2ktv.data.lyrics
 
+import com.music2ktv.data.core.HttpClients
+import com.music2ktv.data.core.readBytesLimited
 import com.music2ktv.engine.lyrics.LrcParser
 import com.music2ktv.engine.lyrics.LyricCandidate
 import com.music2ktv.engine.lyrics.LyricDocument
@@ -14,13 +16,17 @@ import kotlinx.serialization.json.contentOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** 三家接口彼此隔离，公开接口无需帐号；任何一家的协议变化不影响其余来源。 */
 class OnlineLyrics(
-    private val client: OkHttpClient = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).build(),
+    private val client: OkHttpClient =
+        HttpClients
+            .shared()
+            .newBuilder()
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build(),
     private val userAgent: String = "Music2KTV",
     private val netease: String = "https://music.163.com/",
     private val qq: String = "https://c.y.qq.com/",
@@ -203,17 +209,10 @@ class OnlineLyrics(
         val req = requestBuilder.build()
         client.newCall(req).execute().use { response ->
             if (!response.isSuccessful) throw HttpFailure(response.code)
-            val out = ByteArrayOutputStream()
             response.body.byteStream().use { stream ->
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val n = stream.read(buffer)
-                    if (n < 0) break
-                    if (out.size() + n > 2 * 1024 * 1024) throw IOException("歌词响应超过大小限制")
-                    out.write(buffer, 0, n)
-                }
+                val bytes = stream.readBytesLimited(2 * 1024 * 1024, "歌词响应超过大小限制")
+                return Json.parseToJsonElement(String(bytes, Charsets.UTF_8))
             }
-            return Json.parseToJsonElement(out.toString(Charsets.UTF_8.name()))
         }
     }
 

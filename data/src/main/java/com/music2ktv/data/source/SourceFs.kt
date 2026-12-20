@@ -1,8 +1,11 @@
 package com.music2ktv.data.source
 
+import com.music2ktv.engine.io.PlaybackControlDefaults
 import com.music2ktv.engine.io.RandomAccessSource
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.Closeable
 import java.io.IOException
+import java.net.URI
 
 /**
  * 目录项；[path] 为源内相对路径。
@@ -85,7 +88,7 @@ sealed interface SourceConfig {
     /** [path] 为共享内的起始目录（相对路径，可为空）。 */
     data class Smb(
         val host: String,
-        val port: Int = 445,
+        val port: Int = PlaybackControlDefaults.SMB_DEFAULT_PORT,
         val share: String,
         val path: String = "",
         val username: String?,
@@ -104,6 +107,15 @@ enum class SourceReadIntent {
 }
 
 object FsPaths {
+    fun checkRead(
+        position: Long,
+        bufferSize: Int,
+        offset: Int,
+        length: Int,
+    ) {
+        require(position >= 0 && length >= 0 && offset >= 0 && offset <= bufferSize - length) { "非法读取范围" }
+    }
+
     fun child(
         parent: String,
         name: String,
@@ -118,4 +130,58 @@ object FsPaths {
             .split('/')
             .filter { it.isNotEmpty() && it != "." }
             .joinToString("/")
+
+    fun checked(path: String): String {
+        val normalized = normalize(path)
+        require(normalized.split('/').none { it == ".." }) { "非法路径：$path" }
+        return normalized
+    }
+}
+
+object SourceConfigValidator {
+    fun name(
+        name: String,
+        config: SourceConfig,
+    ): String {
+        val normalized =
+            name.trim().ifBlank {
+                when (config) {
+                    is SourceConfig.Local -> "本地音乐"
+                    is SourceConfig.WebDav -> "WebDAV"
+                    is SourceConfig.Smb -> "SMB"
+                }
+            }
+        require(normalized.length <= PlaybackControlDefaults.MAX_SOURCE_NAME_LENGTH) {
+            "数据源名称不能超过 ${PlaybackControlDefaults.MAX_SOURCE_NAME_LENGTH} 字"
+        }
+        return normalized
+    }
+
+    fun validate(config: SourceConfig) {
+        when (config) {
+            is SourceConfig.Local -> require(config.rootPath.isNotBlank()) { "本地路径不能为空" }
+            is SourceConfig.WebDav -> {
+                require(URI(config.baseUrl.trim()).rawUserInfo == null) { "WebDAV 地址不得包含凭据" }
+                val url = config.baseUrl.trim().toHttpUrlOrNull()
+                require(
+                    url != null &&
+                        url.scheme in setOf("http", "https") &&
+                        url.host.isNotBlank() &&
+                        url.username.isEmpty() &&
+                        url.password.isEmpty() &&
+                        url.fragment == null,
+                ) { "WebDAV 地址无效" }
+            }
+            is SourceConfig.Smb -> {
+                require(
+                    config.host.isNotBlank() && config.host.none { it == '/' || it == '\\' || it.isWhitespace() || it == '@' },
+                ) { "SMB 主机无效" }
+                require(
+                    config.share.isNotBlank() && config.share !in setOf(".", "..") && config.share.none { it == '/' || it == '\\' },
+                ) { "SMB 共享名无效" }
+                require(config.port in 1..65535) { "SMB 端口无效" }
+                FsPaths.checked(config.path)
+            }
+        }
+    }
 }

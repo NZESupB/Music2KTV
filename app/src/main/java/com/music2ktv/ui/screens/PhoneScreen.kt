@@ -33,9 +33,9 @@ import com.music2ktv.ui.LocalIsTouch
 import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
-import com.music2ktv.ui.components.ConfirmAction
+import com.music2ktv.ui.components.ConfirmDialog
+import com.music2ktv.ui.components.GlassModalOverlay
 import com.music2ktv.ui.components.GlassPageHeader
-import com.music2ktv.ui.components.ModalSheet
 import com.music2ktv.ui.components.PairingQr
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.glass.GlassPanel
@@ -63,7 +63,7 @@ internal fun PairingSheet(
     val state by vm.lan.state.collectAsStateWithLifecycle()
     val url = state.urls.firstOrNull()?.takeIf { state.running }
     val settings by vm.settings.collectAsStateWithLifecycle()
-    ModalSheet(onDismiss, width = 660.dp) {
+    GlassModalOverlay(true, onDismiss, maxWidth = 660.dp) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
             GlassPanel(Modifier.size(234.dp), contentAlignment = Alignment.Center) {
                 if (url == null) {
@@ -222,11 +222,12 @@ fun PhoneScreen(
     }
     confirm?.let { action ->
         val stop = action == "关闭手机点歌"
-        ConfirmAction(
-            "$action？",
-            if (stop) "所有手机将断开连接，电视播放不受影响。" else "重置后，所有手机都需要重新扫码。",
-            if (stop) "关闭" else "重置",
-            { confirm = null },
+        ConfirmDialog(
+            visible = true,
+            title = "$action？",
+            message = if (stop) "所有手机将断开连接，电视播放不受影响。" else "重置后，所有手机都需要重新扫码。",
+            action = if (stop) "关闭" else "重置",
+            onDismissRequest = { confirm = null },
         ) {
             confirm = null
             if (stop) vm.lan.stop() else vm.lan.resetPairing()

@@ -1,7 +1,5 @@
 package com.music2ktv.engine.io
 
-import java.util.Locale
-
 /**
  * 播放磁盘缓存的纯策略：容量上限归一化、单曲可缓存判定与 LRU 淘汰选择。
  *
@@ -55,16 +53,6 @@ object DiskCachePolicy {
         overflowBytes: Long,
         entries: List<Entry>,
     ): List<Entry> = leastRecentlyUsedUntil(entries, overflowBytes)
-
-    fun formatBytes(bytes: Long): String {
-        if (bytes <= 0L) return "0 MB"
-        val mb = bytes / 1_048_576.0
-        return when {
-            bytes >= 1_073_741_824L -> String.format(Locale.US, "%.1f GB", bytes / 1_073_741_824.0)
-            mb >= 10.0 -> String.format(Locale.US, "%.0f MB", mb)
-            else -> String.format(Locale.US, "%.1f MB", mb)
-        }
-    }
 
     private fun leastRecentlyUsedUntil(
         entries: List<Entry>,

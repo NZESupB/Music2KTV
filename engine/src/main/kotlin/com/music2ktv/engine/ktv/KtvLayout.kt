@@ -360,22 +360,7 @@ object LyricDisplayBudget {
     fun syncedIndexAt(
         lyrics: Lyrics,
         positionMs: Long,
-    ): Int {
-        if (!lyrics.synced || lyrics.lines.isEmpty()) return -1
-        var lo = 0
-        var hi = minOf(lyrics.lines.size, MAX_SYNCED_LINES) - 1
-        var ans = -1
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (lyrics.lines[mid].startMs <= positionMs) {
-                ans = mid
-                lo = mid + 1
-            } else {
-                hi = mid - 1
-            }
-        }
-        return ans
-    }
+    ): Int = lyrics.indexAt(positionMs, MAX_SYNCED_LINES)
 
     /** 仅提取当前播放位置附近的 [currentIndex - 1 .. currentIndex + 2] 并就地限长，O(1) 视窗。 */
     fun prepareSyncedWindow(

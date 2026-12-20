@@ -63,8 +63,8 @@ import com.music2ktv.ui.ToastMessage
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
-import com.music2ktv.ui.components.ConfirmAction
-import com.music2ktv.ui.components.ModalSheet
+import com.music2ktv.ui.components.ConfirmDialog
+import com.music2ktv.ui.components.GlassModalOverlay
 import com.music2ktv.ui.components.PairingQr
 import com.music2ktv.ui.components.SongArt
 import com.music2ktv.ui.components.ToastHost
@@ -141,7 +141,7 @@ internal fun TvHeader(
         CapsuleButton(if (hasUpdate) "更多  •" else "更多", { more = true }, selected = !picker && current != AppScreen.QUEUE)
     }
     if (more) {
-        ModalSheet({ more = false }, width = 340.dp) {
+        GlassModalOverlay(true, { more = false }, maxWidth = 340.dp) {
             Text("更多功能", style = MaterialTheme.typography.titleLarge)
             val first = rememberFocusOn(Unit)
             Column(
@@ -673,11 +673,12 @@ private fun TvSongPage(
         }
         pendingRepeat?.let { song ->
             val position = positions[song.id]
-            ConfirmAction(
-                "再点一次？",
-                if (position != null) "《${song.title}》已经在第 $position 位。再次点歌会追加到队尾。" else "《${song.title}》的排位已变化，确认追加到队尾？",
-                "再点一次",
-                { pendingRepeat = null },
+            ConfirmDialog(
+                visible = true,
+                title = "再点一次？",
+                message = if (position != null) "《${song.title}》已经在第 $position 位。再次点歌会追加到队尾。" else "《${song.title}》的排位已变化，确认追加到队尾？",
+                action = "再点一次",
+                onDismissRequest = { pendingRepeat = null },
                 destructive = false,
             ) {
                 pendingRepeat = null
@@ -711,7 +712,7 @@ private fun SearchSheet(
     positions: Map<Long, Int>,
     onDismiss: () -> Unit,
 ) {
-    ModalSheet(onDismiss, width = 812.dp) {
+    GlassModalOverlay(true, onDismiss, maxWidth = 812.dp) {
         val isTouch = LocalIsTouch.current
         val focus = remember { TvPickerFocus() }
         var query by remember { mutableStateOf("") }

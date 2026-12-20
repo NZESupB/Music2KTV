@@ -5,25 +5,30 @@ import com.music2ktv.data.library.ScanManager
 import com.music2ktv.data.lyrics.LyricsRepository
 import com.music2ktv.data.playback.PlaybackEngine
 import com.music2ktv.data.source.SourceConfig
+import com.music2ktv.data.source.SourceConfigValidator
 import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageVolumeInfo
+import com.music2ktv.engine.io.ByteFormat
+import com.music2ktv.engine.io.DownloadProgress
+import com.music2ktv.engine.io.PlaybackControlDefaults
 import fi.iki.elonen.NanoHTTPD.Response.Status
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.floatOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
-import java.net.URI
+
+private val lanJson = Json { encodeDefaults = true }
 
 class RepositoryLanActions(
     private val library: Library,
@@ -76,40 +81,47 @@ class RepositoryLanActions(
             method == "POST" && path == "/api/queue" -> {
                 val id = body.long("songId")
                 if (library.song(id) == null) throw LanApiException(Status.NOT_FOUND, "歌曲已不存在")
-                return buildJsonObject {
-                    put(
-                        "position",
-                        library.enqueue(
-                            id,
-                            body
-                                .text("singer")
-                                .trim()
-                                .take(24)
-                                .ifBlank { null },
-                        ),
-                    )
-                }
+                val singer =
+                    body
+                        .text("singer")
+                        .trim()
+                        .take(PlaybackControlDefaults.MAX_NICKNAME_LENGTH)
+                        .ifBlank { null }
+                val position =
+                    if (body.boolean("allowDuplicate") == true) {
+                        library.enqueue(id, singer)
+                    } else {
+                        library.enqueueIfAbsent(id, singer)
+                            ?: throw LanApiException(Status.CONFLICT, "歌曲已在队列中", "duplicate_queue")
+                    }
+                return buildJsonObject { put("position", position) }
             }
             method == "GET" && path == "/api/state" -> return withContext(Dispatchers.Main.immediate) {
                 val state = playback.state.value
-                buildJsonObject {
-                    put("queueId", state.queueId)
-                    put("title", state.song?.title)
-                    put("artist", state.song?.artist)
-                    put("playing", state.playing)
-                    put("buffering", state.buffering)
-                    put("downloadBytesPerSec", state.downloadBytesPerSec)
-                    put("downloadError", state.downloadError)
-                    put("songBytes", state.song?.size ?: 0L)
-                    put("cachedBytes", state.cachedBytes)
-                    put("positionMs", state.positionMs)
-                    put("durationMs", state.durationMs)
-                    put("vocalCut", state.vocalCut)
-                    put("vocalStatus", state.vocalStatus)
-                    put("vocalStrength", state.vocalStrength)
-                    put("error", state.error)
-                    put("lyricOffsetMs", lyrics.state.value.offsetMs)
-                }
+                val download = DownloadProgress.describe(state.downloadBytesPerSec, state.cachedBytes, state.song?.size ?: 0L)
+                lanJson.encodeToJsonElement(
+                    LanStateDto(
+                        queueId = state.queueId,
+                        title = state.song?.title,
+                        artist = state.song?.artist,
+                        playing = state.playing,
+                        buffering = state.buffering,
+                        downloadBytesPerSec = state.downloadBytesPerSec,
+                        downloadError = state.downloadError,
+                        songBytes = state.song?.size ?: 0L,
+                        cachedBytes = state.cachedBytes,
+                        positionMs = state.positionMs,
+                        durationMs = state.durationMs,
+                        vocalCut = state.vocalCut,
+                        vocalStatus = state.vocalStatus,
+                        vocalStrength = state.vocalStrength,
+                        error = state.error,
+                        lyricOffsetMs = lyrics.state.value.offsetMs,
+                        downloadState = downloadState(download),
+                        downloadText = downloadText(download, state.downloadError),
+                        controls = LanControlsDto(),
+                    ),
+                )
             }
             path.startsWith("/api/queue/") -> {
                 val parts = path.removePrefix("/api/queue/").split('/')
@@ -133,12 +145,12 @@ class RepositoryLanActions(
                         }
                         "restart" -> playback.restart()
                         "seek" -> playback.seekBy(body.long("deltaMs").coerceIn(-30_000, 30_000))
-                        "vocal" -> playback.setVocalCut(body["enabled"]?.jsonPrimitive?.booleanOrNull ?: !playback.state.value.vocalCut)
+                        "vocal" -> playback.setVocalCut(body.boolean("enabled") ?: !playback.state.value.vocalCut)
                         "vocal_strength" -> {
                             val strength =
-                                (body["strength"] as? JsonPrimitive)?.floatOrNull
+                                body.primitive("strength")?.floatOrNull
                                     ?: throw IllegalArgumentException("缺少消人声强度")
-                            require(strength == 0.75f || strength == 1f) { "消人声强度仅支持 0.75 或 1" }
+                            require(strength in LanControlsDto().vocalStrengths) { "消人声强度无效" }
                             playback.setVocalCutStrength(strength)
                         }
                         "lyrics-next" -> lyrics.nextCandidate()
@@ -175,31 +187,29 @@ class RepositoryLanActions(
                 )
             }
             method == "POST" && path == "/api/sources" -> {
-                val name = body.text("name").trim().take(80)
-                require(name.isNotEmpty())
+                val name = body.text("name")
                 val user = body.text("username").ifBlank { null }
                 val password = body.text("password").ifEmpty { null }
                 val config =
                     when (body.text("type")) {
                         "webdav" -> {
                             val url = body.text("url").trim()
-                            val uri = URI(url)
-                            require(
-                                uri.scheme in listOf("http", "https") &&
-                                    !uri.host.isNullOrBlank() &&
-                                    uri.userInfo == null &&
-                                    uri.fragment == null,
-                            )
                             SourceConfig.WebDav(url, user, password)
                         }
                         "smb" -> {
                             val host = body.text("host").trim()
                             val share = body.text("share").trim()
-                            val port = body["port"]?.jsonPrimitive?.longOrNull?.toInt() ?: 445
-                            require(
-                                host.isNotBlank() && !host.contains('/') && share.isNotBlank() && !share.contains('/') && port in 1..65535,
+                            val port = if ("port" in body) body.long("port") else PlaybackControlDefaults.SMB_DEFAULT_PORT.toLong()
+                            require(port in 1L..65535L) { "SMB 端口无效" }
+                            SourceConfig.Smb(
+                                host,
+                                port.toInt(),
+                                share,
+                                body.text("path"),
+                                user,
+                                password,
+                                body.text("domain").ifBlank { null },
                             )
-                            SourceConfig.Smb(host, port, share, body.text("path"), user, password, body.text("domain").ifBlank { null })
                         }
                         "local" -> {
                             val root = File(body.text("path")).canonicalPath
@@ -208,7 +218,7 @@ class RepositoryLanActions(
                         }
                         else -> throw IllegalArgumentException("数据源类型无效")
                     }
-                withContext(Dispatchers.IO) { sources.openFs(config).use { it.list("") } }
+                SourceConfigValidator.validate(config)
                 val id = sources.add(name, config)
                 withContext(Dispatchers.Main.immediate) { scans.scan(id) }
                 return buildJsonObject { put("id", id) }
@@ -235,6 +245,37 @@ internal fun JsonObject.applyPause(
     }
 }
 
-private fun JsonObject.text(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+private fun JsonObject.text(key: String): String =
+    primitive(key)
+        ?.let {
+            require(it.isString) { "文本参数无效：$key" }
+            it.content
+        }.orEmpty()
 
-private fun JsonObject.long(key: String): Long = (this[key] as? JsonPrimitive)?.longOrNull ?: throw IllegalArgumentException("缺少数值参数")
+private fun JsonObject.long(key: String): Long = primitive(key)?.longOrNull ?: throw IllegalArgumentException("缺少数值参数：$key")
+
+private fun JsonObject.boolean(key: String): Boolean? = primitive(key)?.let { requireNotNull(it.booleanOrNull) { "布尔参数无效：$key" } }
+
+private fun JsonObject.primitive(key: String): JsonPrimitive? =
+    this[key]?.let {
+        it as? JsonPrimitive
+            ?: throw IllegalArgumentException("参数类型无效：$key")
+    }
+
+private fun downloadState(progress: DownloadProgress): String =
+    when (progress) {
+        DownloadProgress.Idle -> "idle"
+        DownloadProgress.Cached -> "cached"
+        is DownloadProgress.Transferring -> "transferring"
+    }
+
+private fun downloadText(
+    progress: DownloadProgress,
+    error: String?,
+): String =
+    when {
+        error != null -> "缓存未完成：$error"
+        progress == DownloadProgress.Cached -> "已缓存"
+        progress is DownloadProgress.Transferring -> "下载 ${ByteFormat.formatSpeedOrIdle(progress.bytesPerSec)}"
+        else -> ""
+    }

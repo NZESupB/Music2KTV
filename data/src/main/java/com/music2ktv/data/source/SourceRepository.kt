@@ -2,10 +2,12 @@ package com.music2ktv.data.source
 
 import android.content.Context
 import androidx.room.withTransaction
+import com.music2ktv.data.core.HttpClients
 import com.music2ktv.data.db.MusicDatabase
 import com.music2ktv.data.db.SourceEntity
 import com.music2ktv.data.db.SourceType
 import com.music2ktv.data.security.CredentialCipher
+import com.music2ktv.engine.io.Digests
 import com.music2ktv.engine.io.RemoteReadObserver
 import com.music2ktv.engine.io.SongCacheKey
 import com.music2ktv.engine.io.asRemoteReadObserver
@@ -16,13 +18,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.withContext
-import okhttp3.ConnectionPool
-import okhttp3.Dispatcher
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
-import okhttp3.Protocol
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -53,12 +50,12 @@ class SourceRepository(
     private val cipher: CredentialCipher,
     private val clock: () -> Long = System::currentTimeMillis,
     private val context: Context,
+    private val sharedClient: OkHttpClient = HttpClients.shared(),
 ) {
     /** WebDAV 控制面与元数据共享连接池（支持 H2/H1.1，供 PROPFIND 与封面/标签短读复用）。 */
     private val webDavControlClient: OkHttpClient by lazy {
-        OkHttpClient
-            .Builder()
-            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+        sharedClient
+            .newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
@@ -69,19 +66,7 @@ class SourceRepository(
      * 突破部分反代/网盘链路单 TCP 吞吐受限（实测 H2 多路复用会全部挤在单条 TCP 上）。
      */
     private val webDavMediaClient: OkHttpClient by lazy {
-        val dispatcher =
-            Dispatcher().apply {
-                maxRequests = 16
-                maxRequestsPerHost = 6
-            }
-        OkHttpClient
-            .Builder()
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-            .dispatcher(dispatcher)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .build()
+        HttpClients.webDavMedia(sharedClient)
     }
 
     private data class WebDavAuthKey(
@@ -120,9 +105,13 @@ class SourceRepository(
         name: String,
         config: SourceConfig,
     ): Long {
+        SourceConfigValidator.validate(config)
+        val validatedName = SourceConfigValidator.name(name, config)
         verify(config)
         val encryptedPassword = config.stringPassword()?.takeIf { it.isNotEmpty() }?.let(cipher::encrypt)
-        return db.sourceDao().insert(entity(name, config, createdAt = clock(), encryptedPassword = encryptedPassword))
+        return db.sourceDao().insert(
+            entity(validatedName, config, createdAt = clock(), encryptedPassword = encryptedPassword),
+        )
     }
 
     /**
@@ -137,6 +126,8 @@ class SourceRepository(
         config: SourceConfig,
         passwordChange: PasswordChange,
     ): EditCommit {
+        SourceConfigValidator.validate(config)
+        val validatedName = SourceConfigValidator.name(name, config)
         val existing = db.sourceDao().get(id) ?: throw IOException("数据源不存在：$id")
         val encryptedPassword =
             when (passwordChange) {
@@ -150,7 +141,14 @@ class SourceRepository(
         // 网络验证仍可取消；进入不可逆提交边界前再做最后一次主动取消检查：
         // 取消发生在验证完成、提交尚未开始时，必须不写库。
         currentCoroutineContext().ensureActive()
-        val candidate = entity(name, config, createdAt = existing.createdAt, id = id, encryptedPassword = encryptedPassword)
+        val candidate =
+            entity(
+                validatedName,
+                config,
+                createdAt = existing.createdAt,
+                id = id,
+                encryptedPassword = encryptedPassword,
+            )
         val identityChanged = !sameIdentity(existing, candidate)
         // 验证（网络）在可取消区；提交是短本地事务，放在 NonCancellable：一旦进入提交就不再被表单关闭
         // 取消，且 caller 恢复不会被“提交已完成但 continuation 被取消”分割（G6）。
@@ -372,14 +370,9 @@ class SourceRepository(
     }
 
     private fun normalizedOrigin(rawUrl: String): String? {
-        val trimmed = rawUrl.trim()
-        val url = (if (trimmed.endsWith("/")) trimmed else "$trimmed/").toHttpUrlOrNull() ?: return null
+        val url = WebDavFs.parseBaseUrl(rawUrl)
         return "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
     }
 
-    private fun sha256Hex(text: String): String =
-        MessageDigest
-            .getInstance("SHA-256")
-            .digest(text.toByteArray(Charsets.UTF_8))
-            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    private fun sha256Hex(text: String): String = Digests.sha256Hex(text)
 }

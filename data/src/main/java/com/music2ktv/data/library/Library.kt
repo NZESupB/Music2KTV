@@ -75,7 +75,10 @@ class Library(
 
     fun queue(): Flow<List<QueueRow>> = db.queueDao().observe()
 
-    suspend fun enqueueIfAbsent(songId: Long): Int? = db.queueDao().enqueueIfAbsent(songId, clock())
+    suspend fun enqueueIfAbsent(
+        songId: Long,
+        singer: String? = null,
+    ): Int? = db.queueDao().enqueueIfAbsent(songId, clock(), singer)
 
     /** 点歌，返回排队位置（1 起）。 */
     suspend fun enqueue(

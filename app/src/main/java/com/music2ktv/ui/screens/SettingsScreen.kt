@@ -35,7 +35,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.update.UpdateState
-import com.music2ktv.engine.io.DiskCachePolicy
+import com.music2ktv.engine.io.ByteFormat
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.update.MirrorMode
@@ -230,7 +230,7 @@ fun SettingsScreen(
         GlassSectionCard(title = "播放磁盘缓存") {
             GlassSettingRow(
                 label = "当前占用",
-                subtitle = "${DiskCachePolicy.formatBytes(cacheUsage)} / ${DiskCachePolicy.formatBytes(settings.playbackCacheMaxBytes)}",
+                subtitle = "${ByteFormat.formatBytes(cacheUsage)} / ${ByteFormat.formatBytes(settings.playbackCacheMaxBytes)}",
             ) {
                 CapsuleButton("清理缓存", vm::clearPlaybackCache, size = ButtonSize.Compact)
             }

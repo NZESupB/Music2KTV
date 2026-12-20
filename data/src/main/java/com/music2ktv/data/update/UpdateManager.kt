@@ -3,6 +3,8 @@ package com.music2ktv.data.update
 import android.content.Context
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
+import com.music2ktv.data.core.HttpClients
+import com.music2ktv.data.core.commitAtomically
 import com.music2ktv.data.settings.Preferences
 import com.music2ktv.engine.update.AppVersion
 import com.music2ktv.engine.update.MirrorMode
@@ -20,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 import java.io.File
 import java.io.IOException
 
@@ -111,11 +114,12 @@ class UpdateManager internal constructor(
         context: Context,
         scope: CoroutineScope,
         preferences: Preferences,
+        sharedClient: OkHttpClient = HttpClients.shared(),
     ) : this(
         context = context,
         scope = scope,
         preferences = preferences,
-        client = UpdateClient(),
+        client = UpdateClient(sharedClient),
     )
 
     private val appContext = context.applicationContext
@@ -504,11 +508,7 @@ class UpdateManager internal constructor(
             if (handle.isCancelled) throw CancellationException("下载已取消")
             when (check) {
                 is ApkVerifyResult.Verified -> {
-                    if (finalFile.exists()) finalFile.delete()
-                    if (!partFile.renameTo(finalFile)) {
-                        partFile.copyTo(finalFile, overwrite = true)
-                        partFile.delete()
-                    }
+                    commitAtomically(partFile, finalFile, "无法提交更新文件")
                     publishReady(operation, release, asset, finalFile, check)
                     return
                 }

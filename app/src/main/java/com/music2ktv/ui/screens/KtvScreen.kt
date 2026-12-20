@@ -59,8 +59,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.playback.PlaybackState
-import com.music2ktv.engine.io.BufferingSpeedTracker
+import com.music2ktv.engine.io.ByteFormat
 import com.music2ktv.engine.io.DownloadProgress
+import com.music2ktv.engine.io.PlaybackControlDefaults
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.ktv.PlainLyricPagingState
@@ -69,7 +70,7 @@ import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
-import com.music2ktv.ui.components.ConfirmAction
+import com.music2ktv.ui.components.ConfirmDialog
 import com.music2ktv.ui.components.GlassDialog
 import com.music2ktv.ui.components.PairingQr
 import com.music2ktv.ui.components.ProgressTrack
@@ -157,12 +158,12 @@ fun KtvScreen(
             runCatching { root.requestFocus() }
         }
     }
-    BackHandler(enabled = active) {
+    BackHandler(enabled = active && !skip) {
         overlay = if (overlay == PlaybackOverlay.NONE) PlaybackOverlay.HOME else PlaybackOverlay.NONE
     }
     val keys =
         Modifier.onPreviewKeyEvent { event ->
-            if (!active) return@onPreviewKeyEvent false
+            if (!active || skip || overlay == PlaybackOverlay.HOME) return@onPreviewKeyEvent false
             val code = event.nativeKeyEvent.keyCode
             val down = event.type == KeyEventType.KeyDown
             when {
@@ -196,7 +197,17 @@ fun KtvScreen(
                         AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
                     )
                 -> {
-                    if (down) vm.player.seekBy(if (code == AndroidKeyEvent.KEYCODE_DPAD_LEFT) -5_000 else 5_000)
+                    if (down) {
+                        vm.player.seekBy(
+                            if (code ==
+                                AndroidKeyEvent.KEYCODE_DPAD_LEFT
+                            ) {
+                                -PlaybackControlDefaults.SEEK_STEP_MS
+                            } else {
+                                PlaybackControlDefaults.SEEK_STEP_MS
+                            },
+                        )
+                    }
                     true
                 }
                 overlay == PlaybackOverlay.NONE &&
@@ -236,7 +247,7 @@ fun KtvScreen(
                 .then(keys)
                 .focusRequester(root)
                 // 仅在无浮层且处于激活态时允许根节点聚焦，避免嵌套焦点在浮层开启时消费首次返回键
-                .focusable(enabled = active && overlay == PlaybackOverlay.NONE),
+                .focusable(enabled = active && overlay == PlaybackOverlay.NONE && !skip),
         cover = artwork.cover,
         ambient = artwork.ambient,
         animate = animateScene,
@@ -366,7 +377,7 @@ fun KtvScreen(
                     when (download) {
                         DownloadProgress.Cached -> "已缓存"
                         is DownloadProgress.Transferring ->
-                            "下载 " + BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)
+                            "下载 " + ByteFormat.formatSpeedOrIdle(download.bytesPerSec)
                         DownloadProgress.Idle -> ""
                     }
                 // 合并单行状态槽位，避免状态横幅与下载速率交替出现造成底部 HUD 高度频繁抖动
@@ -504,7 +515,7 @@ fun KtvScreen(
                         ExitTransition.None
                     },
             ) {
-                val controlsActive = active && controlsVisible
+                val controlsActive = active && controlsVisible && !skip
                 CompositionLocalProvider(LocalPageActive provides controlsActive) {
                     val focus = rememberFocusOn(controlsVisible)
                     GlassPanel(
@@ -570,7 +581,7 @@ fun KtvScreen(
                         ExitTransition.None
                     },
             ) {
-                val quickActive = active && quickVisible
+                val quickActive = active && quickVisible && !skip
                 val stepperWidth = UiTokens.stepperButtonWidth(isTouch)
                 val offsetBtnWidth = if (isTouch) 76.dp else 68.dp
                 CompositionLocalProvider(LocalPageActive provides quickActive) {
@@ -623,15 +634,15 @@ fun KtvScreen(
                             ) {
                                 CapsuleButton(
                                     label = "轻度 · 75%",
-                                    onClick = { vm.player.setVocalCutStrength(0.75f) },
+                                    onClick = { vm.player.setVocalCutStrength(PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH) },
                                     modifier = Modifier.weight(1f),
-                                    selected = playback.vocalStrength == 0.75f,
+                                    selected = playback.vocalStrength == PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH,
                                 )
                                 CapsuleButton(
                                     label = "标准 · 100%",
-                                    onClick = { vm.player.setVocalCutStrength(1f) },
+                                    onClick = { vm.player.setVocalCutStrength(PlaybackControlDefaults.VOCAL_CUT_FULL_STRENGTH) },
                                     modifier = Modifier.weight(1f),
-                                    selected = playback.vocalStrength == 1f,
+                                    selected = playback.vocalStrength == PlaybackControlDefaults.VOCAL_CUT_FULL_STRENGTH,
                                 )
                             }
                             Row(
@@ -685,13 +696,13 @@ fun KtvScreen(
                                 )
                                 CapsuleButton(
                                     label = "−100ms",
-                                    onClick = { vm.lyricRepository.offsetBy(-100) },
+                                    onClick = { vm.lyricRepository.offsetBy(-PlaybackControlDefaults.LYRIC_OFFSET_STEP_MS) },
                                     modifier = Modifier.widthIn(min = offsetBtnWidth),
                                     size = ButtonSize.Compact,
                                 )
                                 CapsuleButton(
                                     label = "+100ms",
-                                    onClick = { vm.lyricRepository.offsetBy(100) },
+                                    onClick = { vm.lyricRepository.offsetBy(PlaybackControlDefaults.LYRIC_OFFSET_STEP_MS) },
                                     modifier = Modifier.widthIn(min = offsetBtnWidth),
                                     size = ButtonSize.Compact,
                                 )
@@ -724,7 +735,7 @@ fun KtvScreen(
             val current = playback.queueId
             val nextTitle = queue.firstOrNull { it.queueId != current }?.title
             val detail = if (nextTitle == null) "队列中没有下一首。" else "下一首是《$nextTitle》。"
-            ConfirmAction("切到下一首？", "即将切掉《$songTitle》。$detail", "切歌", { skip = false }) {
+            ConfirmDialog(true, "切到下一首？", "即将切掉《$songTitle》。$detail", "切歌", { skip = false }) {
                 skip = false
                 if (vm.playback.value.queueId == current) vm.player.next()
             }
@@ -789,7 +800,7 @@ internal fun resolveKtvStatusBanner(
     if (buffering) {
         val speed =
             when (download) {
-                is DownloadProgress.Transferring -> BufferingSpeedTracker.formatSpeedOrIdle(download.bytesPerSec)
+                is DownloadProgress.Transferring -> ByteFormat.formatSpeedOrIdle(download.bytesPerSec)
                 DownloadProgress.Cached -> "已缓存"
                 DownloadProgress.Idle -> ""
             }
