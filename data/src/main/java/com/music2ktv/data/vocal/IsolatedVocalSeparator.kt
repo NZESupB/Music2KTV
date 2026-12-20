@@ -63,8 +63,6 @@ internal class IsolatedVocalSeparator internal constructor(
         }
 
     /** 幂等且不等待 Binder 计算；工作进程收到 SIGKILL 后同步推理同时退出。 */
-    fun cancel() = close()
-
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         val retirementSignalled = AtomicBoolean()

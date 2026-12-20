@@ -18,6 +18,7 @@ object UpdateDecision {
         currentVersion: AppVersion,
         currentVersionCode: Long,
         supportedAbis: List<String>,
+        isAllowedDownloadUrl: (String) -> Boolean,
         includePrerelease: Boolean = false,
         ignoredTag: String? = null,
         manualCheck: Boolean = false,
@@ -41,7 +42,7 @@ object UpdateDecision {
         if (!manualCheck && !ignoredTag.isNullOrBlank() && candidate.tagName == ignoredTag) {
             return UpdateCheckResult.Ignored(candidate)
         }
-        return when (val match = AbiSelector.select(supportedAbis, candidate.assets)) {
+        return when (val match = AbiSelector.select(supportedAbis, candidate.assets, isAllowedDownloadUrl)) {
             is AbiMatchResult.Matched -> UpdateCheckResult.UpdateAvailable(candidate, match.asset, match.matchedAbi)
             is AbiMatchResult.Unsupported ->
                 UpdateCheckResult.UnsupportedAbi(

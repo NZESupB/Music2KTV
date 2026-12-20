@@ -34,41 +34,44 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.music2ktv.data.update.UpdateState
 import com.music2ktv.ui.components.GlassModalHost
-import com.music2ktv.ui.components.MiniPlayer
-import com.music2ktv.ui.components.UpdateDialog
-import com.music2ktv.ui.components.isDialogState
-import com.music2ktv.ui.glass.BackdropSource
-import com.music2ktv.ui.glass.Blob
 import com.music2ktv.ui.glass.GlassBackdrop
+import com.music2ktv.ui.ktv.CoverRequest
+import com.music2ktv.ui.ktv.KtvTrackUiState
+import com.music2ktv.ui.ktv.KtvUiState
+import com.music2ktv.ui.ktv.rememberArtwork
+import com.music2ktv.ui.microphone.MicrophoneUiState
 import com.music2ktv.ui.motion.LocalMotionEnabled
 import com.music2ktv.ui.motion.LocalPageActive
 import com.music2ktv.ui.motion.MotionTokens
 import com.music2ktv.ui.motion.blockFocusWhen
+import com.music2ktv.ui.motion.collectWhileActive
 import com.music2ktv.ui.motion.rememberSystemMotionAllowed
+import com.music2ktv.ui.phone.PhoneUiState
+import com.music2ktv.ui.queue.QueueUiState
 import com.music2ktv.ui.screens.KtvScreen
 import com.music2ktv.ui.screens.MicrophoneScreen
 import com.music2ktv.ui.screens.PhoneScreen
 import com.music2ktv.ui.screens.QueueScreen
 import com.music2ktv.ui.screens.SettingsScreen
 import com.music2ktv.ui.screens.SourcesScreen
-import com.music2ktv.ui.screens.TvHeader
-import com.music2ktv.ui.screens.TvPickerFocus
 import com.music2ktv.ui.screens.TvPickerScreen
+import com.music2ktv.ui.shell.AppBackdrop
+import com.music2ktv.ui.shell.LightBackdrop
+import com.music2ktv.ui.shell.MiniPlayer
+import com.music2ktv.ui.shell.TvHeader
+import com.music2ktv.ui.shell.TvPickerFocus
 import com.music2ktv.ui.theme.Music2KtvTheme
-import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
+import com.music2ktv.ui.update.UpdateDialog
 import kotlinx.coroutines.delay
 
 enum class AppScreen(
@@ -115,19 +118,8 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
         delay(3_000)
         vm.checkForUpdates(manual = false)
     }
-    // Android 8+ 从系统未知来源授权页返回时自动继续安装
-    LifecycleResumeEffect(Unit) {
-        vm.onUpdateResume()
-        onPauseOrDispose { }
-    }
-
-    val hasUpdateBadge =
-        updateState is UpdateState.Available ||
-            updateState is UpdateState.Downloading ||
-            updateState is UpdateState.Verifying ||
-            updateState is UpdateState.NeedsInstallPermission ||
-            updateState is UpdateState.ReadyToInstall
-    val showUpdateDialog = updateDialogRequested && updateState.isDialogState()
+    val hasUpdateBadge = updateState.hasUpdateBadge
+    val showUpdateDialog = updateDialogRequested && updateState.isDialogState
 
     BackHandler(enabled = screen != AppScreen.PICKER && screen != AppScreen.KTV) { backToPicker() }
 
@@ -173,12 +165,34 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
             Box(Modifier.fillMaxSize().blockFocusWhen(!shellActive)) {
                 if (inKtv) {
                     CompositionLocalProvider(LocalPageActive provides shellActive) {
-                        KtvScreen(
-                            vm = vm,
-                            active = shellActive,
-                            onExit = backToPicker,
-                            onPhone = { navigate(AppScreen.PHONE) },
-                        )
+                        val lyric by vm.ktv.lyrics.collectAsStateWithLifecycle()
+                        val lan by vm.lanState.collectAsStateWithLifecycle()
+                        val levels by vm.ktv.levels.collectWhileActive(shellActive && motionEnabled && playback.playing, List(32) { 0f })
+                        val song = playback.song
+                        val coverRequest =
+                            song
+                                ?.takeIf { it.coverOffset != null && it.coverLength != null && it.coverMime != null }
+                                ?.let { CoverRequest(it.id, it.modifiedMs) }
+                        val artwork by rememberArtwork(coverRequest, vm.ktv::loadArtwork)
+                        Music2KtvTheme {
+                            KtvScreen(
+                                state =
+                                    KtvUiState(
+                                        playback,
+                                        song?.let { KtvTrackUiState(it.id, it.title, it.artist) },
+                                        lyric,
+                                        settings,
+                                        queue,
+                                        lan,
+                                        levels,
+                                    ),
+                                actions = vm.ktv.actions,
+                                active = shellActive,
+                                onExit = backToPicker,
+                                onPhone = { navigate(AppScreen.PHONE) },
+                                artwork = artwork,
+                            )
+                        }
                     }
                 } else {
                     val light = settings.lightTheme
@@ -199,7 +213,29 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                             visible = pickerVisible,
                                             active = pickerVisible && shellActive && !showUpdateDialog,
                                         ) {
-                                            TvPickerScreen(vm, focusToken, pickerFocus, queue, playback.queueId, navigate)
+                                            val pickerState by vm.picker.state.collectWhileActive(
+                                                pickerVisible && shellActive && !showUpdateDialog,
+                                                com.music2ktv.ui.picker
+                                                    .PickerUiState(),
+                                            )
+                                            val lan by vm.lanState.collectWhileActive(
+                                                pickerVisible && shellActive,
+                                                com.music2ktv.data.lan
+                                                    .LanState(),
+                                            )
+                                            TvPickerScreen(
+                                                pickerState.copy(
+                                                    queue = queue,
+                                                    currentId = playback.queueId,
+                                                    lan = lan,
+                                                    lanAutoStart = settings.lanAutoStart,
+                                                    toast = toast,
+                                                ),
+                                                vm.picker.actions,
+                                                focusToken,
+                                                pickerFocus,
+                                                navigate,
+                                            )
                                         }
                                         AnimatedContent(
                                             targetState = lastShellScreen,
@@ -238,7 +274,8 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                                         AppScreen.PICKER -> Unit
                                                         AppScreen.QUEUE ->
                                                             QueueScreen(
-                                                                vm,
+                                                                QueueUiState(queue, playback),
+                                                                vm.queueActions,
                                                                 focusToken,
                                                                 onBack = backToPicker,
                                                                 onPickSongs = backToPicker,
@@ -247,17 +284,60 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                                                     navigate(AppScreen.KTV)
                                                                 },
                                                             )
-                                                        AppScreen.SOURCES -> SourcesScreen(vm, focusToken, onBack = backToPicker)
+                                                        AppScreen.SOURCES -> {
+                                                            val sourcesState by vm.sourcesDomain.state.collectWhileActive(
+                                                                pageActive,
+                                                                com.music2ktv.ui.sources
+                                                                    .SourcesUiState(),
+                                                            )
+                                                            SourcesScreen(
+                                                                sourcesState,
+                                                                vm.sourcesDomain.actions,
+                                                                focusToken,
+                                                                onBack = backToPicker,
+                                                            )
+                                                        }
                                                         AppScreen.KTV -> Unit
-                                                        AppScreen.PHONE -> PhoneScreen(vm, focusToken, onBack = backToPicker)
-                                                        AppScreen.MICROPHONE -> MicrophoneScreen(vm, focusToken, onBack = backToPicker)
-                                                        AppScreen.SETTINGS ->
+                                                        AppScreen.PHONE -> {
+                                                            val lan by vm.lanState.collectWhileActive(
+                                                                pageActive,
+                                                                com.music2ktv.data.lan
+                                                                    .LanState(),
+                                                            )
+                                                            PhoneScreen(
+                                                                PhoneUiState(lan, settings.lanAutoStart),
+                                                                vm.phoneActions,
+                                                                focusToken,
+                                                                onBack = backToPicker,
+                                                            )
+                                                        }
+                                                        AppScreen.MICROPHONE -> {
+                                                            val microphone by vm.microphoneState.collectWhileActive(
+                                                                pageActive,
+                                                                com.music2ktv.data.audio
+                                                                    .MicrophoneState(),
+                                                            )
+                                                            MicrophoneScreen(
+                                                                MicrophoneUiState(microphone),
+                                                                vm.microphoneActions,
+                                                                focusToken,
+                                                                onBack = backToPicker,
+                                                            )
+                                                        }
+                                                        AppScreen.SETTINGS -> {
+                                                            val settingsState by vm.settingsDomain.state.collectWhileActive(
+                                                                pageActive,
+                                                                com.music2ktv.ui.settings
+                                                                    .SettingsUiState(),
+                                                            )
                                                             SettingsScreen(
-                                                                vm,
+                                                                settingsState,
+                                                                vm.settingsDomain.actions,
                                                                 focusToken,
                                                                 onBack = backToPicker,
                                                                 onMicrophone = { navigate(AppScreen.MICROPHONE) },
                                                             )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -266,7 +346,7 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                     MiniPlayer(
                                         playback = playback,
                                         queueSize = queue.size,
-                                        onTogglePlay = vm.player::togglePause,
+                                        onTogglePlay = vm::togglePause,
                                         onOpenKtv = { navigate(AppScreen.KTV) },
                                         onOpenQueue = { navigate(AppScreen.QUEUE) },
                                         onOpenPicker = { navigate(AppScreen.PICKER) },
@@ -278,7 +358,7 @@ fun AppShell(vm: MainViewModel = viewModel(factory = MainViewModel.Factory)) {
                                 UpdateDialog(
                                     visible = shellActive && showUpdateDialog,
                                     state = updateState,
-                                    currentVersionName = vm.updates.currentVersionName,
+                                    currentVersionName = vm.currentVersionName,
                                     onStartDownload = vm::startUpdateDownload,
                                     onCancelDownload = {
                                         vm.cancelUpdateDownload()
@@ -352,26 +432,3 @@ private fun PickerLayer(
         }
     }
 }
-
-/** 全局背景：深色渐变 + 品牌色大光晕，供玻璃层模糊。 */
-internal val AppBackdrop =
-    BackdropSource.Gradient(
-        colors = listOf(Palette.BgTop, Palette.BgBottom, Color(0xFF12324A)),
-        blobs =
-            listOf(
-                Blob(0.18f, 0.30f, 0.30f, Palette.Magenta.copy(alpha = 0.50f)),
-                Blob(0.82f, 0.72f, 0.34f, Palette.NeonCyan.copy(alpha = 0.36f)),
-                Blob(0.56f, 0.12f, 0.22f, Palette.Violet.copy(alpha = 0.50f)),
-                Blob(0.10f, 0.88f, 0.16f, Palette.NeonAmber.copy(alpha = 0.40f)),
-            ),
-    )
-
-internal val LightBackdrop =
-    BackdropSource.Gradient(
-        colors = listOf(Palette.Paper, Color(0xFFE8E3FF), Palette.Paper),
-        blobs =
-            listOf(
-                Blob(0.04f, 0.05f, 0.52f, Palette.Magenta.copy(alpha = 0.18f)),
-                Blob(0.98f, 0.94f, 0.48f, Palette.NeonCyan.copy(alpha = 0.28f)),
-            ),
-    )

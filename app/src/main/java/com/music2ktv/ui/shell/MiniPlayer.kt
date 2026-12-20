@@ -1,4 +1,4 @@
-package com.music2ktv.ui.components
+package com.music2ktv.ui.shell
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
@@ -25,9 +25,15 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.playback.PlaybackState
-import com.music2ktv.engine.io.ByteFormat
-import com.music2ktv.engine.io.DownloadProgress
 import com.music2ktv.ui.LocalIsTouch
+import com.music2ktv.ui.components.ButtonSize
+import com.music2ktv.ui.components.ButtonTone
+import com.music2ktv.ui.components.CapsuleButton
+import com.music2ktv.ui.components.ProgressTrack
+import com.music2ktv.ui.components.SongArt
+import com.music2ktv.ui.formatDownloadStatus
+import com.music2ktv.ui.formatDuration
+import com.music2ktv.ui.formatSongSubtitle
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.motion.LocalMotionEnabled
@@ -57,12 +63,7 @@ fun MiniPlayer(
     val song = playback.song
     val playerModifier = if (playerFocus != null) Modifier.focusRequester(playerFocus) else Modifier
     val preview = upcoming?.takeIf { song == null }
-    val download =
-        DownloadProgress.describe(
-            bytesPerSec = playback.downloadBytesPerSec,
-            cachedBytes = playback.cachedBytes,
-            contentBytes = song?.size ?: 0L,
-        )
+    val download = playback.downloadProgress
     GlassPanel(
         modifier = modifier.fillMaxWidth().height(UiTokens.miniPlayerHeight(isTouch)),
         style = GlassStyles.Card,
@@ -77,8 +78,8 @@ fun MiniPlayer(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 val trackMeta =
                     song?.let {
-                        val artist = it.artist ?: "未知歌手"
-                        val detail = playback.singer?.let { name -> "$artist · $name 点" } ?: artist
+                        val artist = formatSongSubtitle(it.artist)
+                        val detail = formatSongSubtitle(it.artist, playback.singer)
                         MiniTrackMeta(it.id, it.title, if (isTouch) artist else detail)
                     } ?: preview?.let { MiniTrackMeta(it.songId, it.title, "待播放 · ${it.artist ?: "未知歌手"}") }
                 AnimatedContent(
@@ -133,7 +134,7 @@ fun MiniPlayer(
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                             } else if (meta != null) {
-                                val dlText = downloadText(download)
+                                val dlText = formatDownloadStatus(download)
                                 if (dlText.isNotEmpty()) {
                                     Text(
                                         text = dlText,
@@ -198,18 +199,6 @@ private fun playbackTimeText(playback: PlaybackState): String =
     if (playback.song == null) {
         ""
     } else {
-        val elapsed = if (playback.positionMs == 0L) "00:00" else formatDuration(playback.positionMs)
+        val elapsed = formatDuration(playback.positionMs)
         "$elapsed / ${formatDuration(playback.durationMs)}"
-    }
-
-private fun downloadText(download: DownloadProgress): String =
-    when (download) {
-        DownloadProgress.Cached -> "已缓存"
-        is DownloadProgress.Transferring ->
-            if (download.fraction > 0f) {
-                "下载 ${ByteFormat.formatSpeedOrIdle(download.bytesPerSec)} · ${(download.fraction * 100).toInt()}%"
-            } else {
-                "下载 ${ByteFormat.formatSpeedOrIdle(download.bytesPerSec)}"
-            }
-        DownloadProgress.Idle -> ""
     }

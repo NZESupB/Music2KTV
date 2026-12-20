@@ -6,30 +6,30 @@ import java.net.URI
  * 官方仓库 URL 白名单校验、自定义 HTTPS 镜像规范化与多节点候选序列生成器。
  *
  * 安全红线：
- * 1. 所有原始目标 URL 必须精确命中 `NZESupB/Music2KTV` 官方路径，显式拒绝 `user@host`、`..`、非 HTTPS 及第三方仓库；
+ * 1. 所有原始目标 URL 必须精确命中配置的官方仓库路径，显式拒绝 `user@host`、`..`、非 HTTPS 及第三方仓库；
  * 2. 自定义镜像前缀必须为合法 `https://` URL，禁止查询参数、fragment、凭据与控制字符。
  */
-object MirrorUrlRewriter {
-    const val REPO_OWNER = "NZESupB"
-    const val REPO_NAME = "Music2KTV"
+class MirrorUrlRewriter(
+    val config: MirrorConfig,
+) {
+    private val repositoryPath = "${config.repositoryOwner}/${config.repositoryName}"
+    val apiReleasesUrl = "https://api.github.com/repos/$repositoryPath/releases?per_page=10"
+    val webLatestReleaseUrl = "https://github.com/$repositoryPath/releases/latest"
 
-    const val API_RELEASES_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=10"
-    const val WEB_LATEST_RELEASE_URL = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/latest"
-
-    private const val API_HOST = "api.github.com"
-    private const val WEB_HOST = "github.com"
-    private val OFFICIAL_ASSET_CDN_HOSTS =
+    private val apiHost = "api.github.com"
+    private val webHost = "github.com"
+    private val officialAssetCdnHosts =
         setOf(
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com",
         )
-    private val VALID_TAG_REGEX = Regex("""^[A-Za-z0-9._+-]{1,64}$""")
+    private val validTagRegex = Regex("""^[A-Za-z0-9._+-]{1,64}$""")
 
     /** 构造官方 `expanded_assets/<tag>` 兜底 URL；非法 tag 返回 null。 */
     fun expandedAssetsUrl(tagName: String): String? {
         val trimmed = tagName.trim()
         if (!isValidTag(trimmed)) return null
-        return "https://github.com/$REPO_OWNER/$REPO_NAME/releases/expanded_assets/$trimmed"
+        return "https://github.com/$repositoryPath/releases/expanded_assets/$trimmed"
     }
 
     /** 构造官方 Release 资产下载 URL；非法 tag 或文件名返回 null。 */
@@ -43,7 +43,7 @@ object MirrorUrlRewriter {
         if (file.isEmpty() || file.contains('/') || file.contains('\\') || file.contains("..") || file.any { it.isWhitespace() }) {
             return null
         }
-        return "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/$tag/$file"
+        return "https://github.com/$repositoryPath/releases/download/$tag/$file"
     }
 
     /**
@@ -60,13 +60,13 @@ object MirrorUrlRewriter {
         val host = uri.host?.lowercase() ?: return false
         val rawPath = uri.rawPath ?: return false
 
-        val expectedApiPrefix = "/repos/${REPO_OWNER.lowercase()}/${REPO_NAME.lowercase()}/"
-        val expectedWebPrefix = "/${REPO_OWNER.lowercase()}/${REPO_NAME.lowercase()}/releases/"
+        val expectedApiPrefix = "/repos/${repositoryPath.lowercase()}/"
+        val expectedWebPrefix = "/${repositoryPath.lowercase()}/releases/"
         val normalizedPath = rawPath.lowercase()
         return when (host) {
-            API_HOST -> normalizedPath.startsWith(expectedApiPrefix)
-            WEB_HOST -> normalizedPath.startsWith(expectedWebPrefix)
-            else -> allowAssetRedirectHosts && host in OFFICIAL_ASSET_CDN_HOSTS
+            apiHost -> normalizedPath.startsWith(expectedApiPrefix)
+            webHost -> normalizedPath.startsWith(expectedWebPrefix)
+            else -> allowAssetRedirectHosts && host in officialAssetCdnHosts
         }
     }
 
@@ -84,29 +84,6 @@ object MirrorUrlRewriter {
         val targetUri = parseSafeHttpsUri(redirectUrl) ?: return false
         return targetUri.host.equals(mirrorUri.host, ignoreCase = true) &&
             effectiveHttpsPort(targetUri) == effectiveHttpsPort(mirrorUri)
-    }
-
-    /**
-     * 规范化用户输入的自定义镜像前缀：
-     * - 必须为合法 `https://` URL；
-     * - 禁止 userinfo (`user@host`)、query (`?`)、fragment (`#`)、路径穿越 (`..`) 与空白/控制字符；
-     * - 自动补齐尾部 `/`。不合法返回 null。
-     */
-    fun normalizeCustomMirrorPrefix(raw: String): String? {
-        val uri = parseSafeHttpsUri(raw) ?: return null
-        val host = uri.host?.takeIf { it.isNotEmpty() } ?: return null
-        if (uri.rawQuery != null) return null
-        val path = uri.rawPath.orEmpty()
-        if (hasPathTraversal(path)) return null
-        if (uri.port != -1 && uri.port !in 1..65535) return null
-        val portSuffix = if (uri.port != -1 && uri.port != 443) ":${uri.port}" else ""
-        val cleanPath =
-            when {
-                path.isEmpty() || path == "/" -> "/"
-                path.endsWith("/") -> path
-                else -> "$path/"
-            }
-        return "https://${host.lowercase()}$portSuffix$cleanPath"
     }
 
     /** 将通过白名单校验的官方目标 URL 改写为指定镜像节点地址；非法目标返回 null。 */
@@ -133,17 +110,19 @@ object MirrorUrlRewriter {
         stickyNodeId: String? = null,
         cooledDownNodeIds: Set<String> = emptySet(),
     ): List<MirrorNode> {
-        if (mode == MirrorMode.DIRECT_ONLY) return listOf(MirrorCatalog.DIRECT)
+        if (mode == MirrorMode.DIRECT_ONLY) return listOf(config.directNode)
 
         val baseOrder =
             when (purpose) {
-                RequestPurpose.API_METADATA -> MirrorCatalog.apiPriorityNodes
-                RequestPurpose.WEB_FALLBACK -> MirrorCatalog.webFallbackNodes
-                RequestPurpose.APK_DOWNLOAD -> MirrorCatalog.downloadPriorityNodes
+                RequestPurpose.API_METADATA -> config.apiPriorityNodes
+                RequestPurpose.WEB_FALLBACK -> config.webFallbackNodes
+                RequestPurpose.APK_DOWNLOAD -> config.downloadPriorityNodes
             }
         val custom =
             if (mode == MirrorMode.CUSTOM) {
-                customMirrorPrefix?.let(::normalizeCustomMirrorPrefix)?.let(MirrorCatalog::customNode)
+                customMirrorPrefix?.let(::normalizeCustomMirrorPrefix)?.let { prefix ->
+                    MirrorNode("custom", config.customNodeLabel, prefix, true, true, true)
+                }
             } else {
                 null
             }
@@ -169,23 +148,42 @@ object MirrorUrlRewriter {
         return healthy + cooled
     }
 
-    private fun hasControlOrWhitespace(s: String): Boolean = s.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+    private fun isValidTag(tag: String): Boolean = validTagRegex.matches(tag) && !tag.contains("..")
 
-    private fun isValidTag(tag: String): Boolean = VALID_TAG_REGEX.matches(tag) && !tag.contains("..")
+    companion object {
+        fun normalizeCustomMirrorPrefix(raw: String): String? {
+            val uri = parseSafeHttpsUri(raw) ?: return null
+            val host = uri.host?.takeIf { it.isNotEmpty() } ?: return null
+            if (uri.rawQuery != null) return null
+            val path = uri.rawPath.orEmpty()
+            if (hasPathTraversal(path)) return null
+            if (uri.port != -1 && uri.port !in 1..65535) return null
+            val portSuffix = if (uri.port != -1 && uri.port != 443) ":${uri.port}" else ""
+            val cleanPath =
+                when {
+                    path.isEmpty() || path == "/" -> "/"
+                    path.endsWith("/") -> path
+                    else -> "$path/"
+                }
+            return "https://${host.lowercase()}$portSuffix$cleanPath"
+        }
 
-    private fun parseSafeHttpsUri(raw: String): URI? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || hasControlOrWhitespace(trimmed)) return null
-        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
-        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrEmpty()) return null
-        if (uri.rawUserInfo != null || uri.rawFragment != null || hasPathTraversal(uri.rawPath.orEmpty())) return null
-        return uri
+        private fun hasControlOrWhitespace(text: String): Boolean = text.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+
+        private fun parseSafeHttpsUri(raw: String): URI? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || hasControlOrWhitespace(trimmed)) return null
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrEmpty()) return null
+            if (uri.rawUserInfo != null || uri.rawFragment != null || hasPathTraversal(uri.rawPath.orEmpty())) return null
+            return uri
+        }
+
+        private fun hasPathTraversal(rawPath: String): Boolean {
+            val decodedLike = rawPath.replace("%2e", ".", ignoreCase = true)
+            return decodedLike.split('/').any { it == ".." }
+        }
+
+        private fun effectiveHttpsPort(uri: URI): Int = if (uri.port == -1) 443 else uri.port
     }
-
-    private fun hasPathTraversal(rawPath: String): Boolean {
-        val decodedLike = rawPath.replace("%2e", ".", ignoreCase = true)
-        return decodedLike.split('/').any { it == ".." }
-    }
-
-    private fun effectiveHttpsPort(uri: URI): Int = if (uri.port == -1) 443 else uri.port
 }

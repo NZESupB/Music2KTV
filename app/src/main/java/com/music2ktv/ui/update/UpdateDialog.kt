@@ -1,38 +1,21 @@
-package com.music2ktv.ui.components
+package com.music2ktv.ui.update
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.border
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
@@ -41,25 +24,17 @@ import com.music2ktv.data.update.UpdateFailureStage
 import com.music2ktv.data.update.UpdateState
 import com.music2ktv.engine.io.ByteFormat
 import com.music2ktv.ui.LocalIsTouch
-import com.music2ktv.ui.glass.GlassPanel
-import com.music2ktv.ui.glass.GlassStyles
+import com.music2ktv.ui.components.Badge
+import com.music2ktv.ui.components.ButtonTone
+import com.music2ktv.ui.components.CapsuleButton
+import com.music2ktv.ui.components.GlassDialog
+import com.music2ktv.ui.components.ProgressTrack
 import com.music2ktv.ui.motion.LocalMotionEnabled
 import com.music2ktv.ui.motion.LocalPageActive
 import com.music2ktv.ui.motion.MotionTokens
+import com.music2ktv.ui.motion.rememberLastNonNull
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.tabularNumbers
-import kotlinx.coroutines.launch
-
-private const val MAX_NOTES_LENGTH = 2_000
-
-/** 判断当前 [UpdateState] 是否对应需要展示弹窗的状态。 */
-fun UpdateState.isDialogState(): Boolean =
-    this is UpdateState.Available ||
-        this is UpdateState.Downloading ||
-        this is UpdateState.Verifying ||
-        this is UpdateState.NeedsInstallPermission ||
-        this is UpdateState.ReadyToInstall ||
-        this is UpdateState.Failed
 
 /**
  * 应用更新玻璃弹窗（复用 [GlassDialog] 与共享圆头 [ProgressTrack]，TV D-pad 与手机横屏触屏双端适配）。
@@ -77,13 +52,8 @@ fun UpdateDialog(
     onInstallReady: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val isShown = visible && state.isDialogState()
-    // 退场动画期间缓存最后一次可展示状态，防止文字在淡出瞬间骤空
-    var cachedState by remember { mutableStateOf<UpdateState?>(null) }
-    if (state.isDialogState()) {
-        cachedState = state
-    }
-    val displayState = (if (state.isDialogState()) state else cachedState) ?: return
+    val isShown = visible && state.isDialogState
+    val displayState = rememberLastNonNull(state.takeIf { it.isDialogState }) ?: return
     val isTouch = LocalIsTouch.current
     val primaryFocus = remember { FocusRequester() }
     val notesFocus = remember { FocusRequester() }
@@ -150,26 +120,8 @@ private fun UpdateDialogBadges(
     state: UpdateState,
     currentVersionName: String,
 ) {
-    val release =
-        when (state) {
-            is UpdateState.Available -> state.release
-            is UpdateState.Downloading -> state.release
-            is UpdateState.Verifying -> state.release
-            is UpdateState.NeedsInstallPermission -> state.release
-            is UpdateState.ReadyToInstall -> state.release
-            is UpdateState.Failed -> state.release
-            else -> null
-        } ?: return
-    val asset =
-        when (state) {
-            is UpdateState.Available -> state.asset
-            is UpdateState.Downloading -> state.asset
-            is UpdateState.Verifying -> state.asset
-            is UpdateState.NeedsInstallPermission -> state.asset
-            is UpdateState.ReadyToInstall -> state.asset
-            is UpdateState.Failed -> state.asset
-            else -> null
-        }
+    val release = state.releaseOrNull ?: return
+    val asset = state.assetOrNull
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -196,18 +148,13 @@ private fun UpdateDialogBody(
         }
 
         is UpdateState.Downloading -> {
-            val rawFraction =
-                if (state.totalBytes > 0L) {
-                    (state.downloadedBytes.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
+            val rawFraction = state.downloadFraction
             val animatedFraction by animateFloatAsState(
                 targetValue = rawFraction,
                 animationSpec = MotionTokens.tweenSpec(120, LinearEasing, motionEnabled),
                 label = "updateDownloadFraction",
             )
-            val pct = (rawFraction * 100f).toInt()
+            val pct = state.downloadPercent
             val speedText = ByteFormat.formatSpeedOrIdle(state.bytesPerSec).ifEmpty { "连接中…" }
             val progressText =
                 if (state.totalBytes > 0L) {
@@ -286,78 +233,6 @@ private fun UpdateDialogBody(
         }
 
         else -> Unit
-    }
-}
-
-@Composable
-private fun UpdateReleaseNotes(
-    body: String,
-    notesFocus: FocusRequester,
-    primaryFocus: FocusRequester,
-) {
-    val isTouch = LocalIsTouch.current
-    val active = LocalPageActive.current
-    val scroll = rememberScrollState()
-    val scope = rememberCoroutineScope()
-    var focused by remember { mutableStateOf(false) }
-
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        GlassPanel(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .focusRequester(notesFocus)
-                    .focusProperties {
-                        up = FocusRequester.Cancel
-                        down = primaryFocus
-                        left = primaryFocus
-                        right = primaryFocus
-                    }.onFocusChanged { focused = it.hasFocus }
-                    .onPreviewKeyEvent { event ->
-                        if (isTouch || !active || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                        val step = (scroll.viewportSize * 0.8f).coerceAtLeast(1f)
-                        when (event.key) {
-                            Key.DirectionUp -> {
-                                if (scroll.canScrollBackward) scope.launch { scroll.scrollBy(-step) }
-                                // 顶部继续按上保持焦点，避免跳出弹窗。
-                                true
-                            }
-                            Key.DirectionDown -> {
-                                if (scroll.canScrollForward) {
-                                    scope.launch { scroll.scrollBy(step) }
-                                    true
-                                } else {
-                                    // 底部下键沿 focusProperties 回到主操作；短说明同样可退出。
-                                    false
-                                }
-                            }
-                            else -> false
-                        }
-                    }.focusable(enabled = !isTouch && active)
-                    .then(if (focused && !isTouch) Modifier.border(2.dp, Palette.Ink, GlassStyles.Card.shape) else Modifier),
-            style = GlassStyles.Card,
-        ) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp, max = 160.dp)
-                    .verticalScroll(scroll)
-                    .padding(8.dp),
-            ) {
-                Text(
-                    text = formatReleaseNotes(body),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Palette.InkDim,
-                )
-            }
-        }
-        if (!isTouch) {
-            Text(
-                text = if (focused) "↑↓ 滚动说明 · 底部按 ↓ 或按 ←/→ 返回按钮" else "按 ↑ 阅读更新说明",
-                style = MaterialTheme.typography.labelMedium,
-                color = Palette.InkDim,
-            )
-        }
     }
 }
 
@@ -479,19 +354,5 @@ private fun RowScope.UpdateDialogActions(
         }
 
         else -> Unit
-    }
-}
-
-private fun formatReleaseNotes(raw: String): String {
-    val cleaned =
-        raw
-            .replace(Regex("""\[([^]]+)]\([^)]+\)"""), "$1")
-            .replace(Regex("""#{1,6}\s*"""), "")
-            .trim()
-    if (cleaned.isEmpty()) return "本次发布包含体验与稳定性优化，建议升级体验。"
-    return if (cleaned.length > MAX_NOTES_LENGTH) {
-        cleaned.take(MAX_NOTES_LENGTH).trimEnd() + "…"
-    } else {
-        cleaned
     }
 }

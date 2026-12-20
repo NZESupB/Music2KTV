@@ -3,17 +3,15 @@ package com.music2ktv
 import android.app.Application
 import android.content.Context
 import com.music2ktv.data.audio.MicrophoneMonitor
+import com.music2ktv.data.coordinator.DataStore
 import com.music2ktv.data.coordinator.SourceEditCoordinator
 import com.music2ktv.data.coordinator.SourceMaintenance
 import com.music2ktv.data.coordinator.StorageMonitor
 import com.music2ktv.data.core.HttpClients
-import com.music2ktv.data.db.MusicDatabase
 import com.music2ktv.data.lan.LanController
 import com.music2ktv.data.lan.LanOwner
 import com.music2ktv.data.lan.RepositoryLanActions
 import com.music2ktv.data.library.ArtworkRepository
-import com.music2ktv.data.library.Library
-import com.music2ktv.data.library.RoomSongStore
 import com.music2ktv.data.library.ScanManager
 import com.music2ktv.data.lyrics.LyricsRepository
 import com.music2ktv.data.lyrics.OnlineLyrics
@@ -22,7 +20,6 @@ import com.music2ktv.data.playback.PlaybackEngine
 import com.music2ktv.data.playback.PlaybackOwner
 import com.music2ktv.data.security.KeystoreCredentialCipher
 import com.music2ktv.data.settings.Preferences
-import com.music2ktv.data.source.SourceRepository
 import com.music2ktv.data.source.StorageVolumeInfo
 import com.music2ktv.data.source.StorageVolumes
 import com.music2ktv.data.update.UpdateManager
@@ -39,20 +36,20 @@ class AppContainer(
 ) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val sharedHttpClient: OkHttpClient = HttpClients.shared()
-    private val db = MusicDatabase.create(context)
-    val library = Library(db)
-    val sources = SourceRepository(db, KeystoreCredentialCipher(), context = context, sharedClient = sharedHttpClient)
+    private val store = DataStore(context)
+    val library = store.library
+    val sources = store.sources(KeystoreCredentialCipher(), sharedHttpClient)
     val scans =
         ScanManager(
             scope = appScope,
-            store = RoomSongStore(db),
+            store = store.songStore,
             loadConfig = sources::config,
             openFs = { config -> sources.openFs(config) },
             recordScan = sources::recordScan,
         )
     val storage = StorageMonitor(context, appScope, sources, scans) { playback }
     val preferences = Preferences(context)
-    val playbackCache by lazy { PlaybackCache(context, preferences) }
+    val playbackCache = PlaybackCache(context, preferences)
     val playback by lazy { PlaybackEngine(context, appScope, library, sources, playbackCache, preferences, sharedHttpClient) }
 
     /** 源编辑/删除的提交后编排（G6）：验证可取消、提交后维护与重扫由门禁内受控收尾完成。 */
@@ -88,7 +85,7 @@ class AppContainer(
             appScope,
             playback,
             sources,
-            db.lyricsDao(),
+            store.lyrics,
             preferences,
             online =
                 OnlineLyrics(
@@ -99,7 +96,7 @@ class AppContainer(
         )
     }
     val artwork by lazy { ArtworkRepository(context, sources, playbackCache = playbackCache, sharedClient = sharedHttpClient) }
-    val updates by lazy { UpdateManager(context, appScope, preferences, sharedClient = sharedHttpClient) }
+    val updates = UpdateManager(context, appScope, preferences, sharedClient = sharedHttpClient)
     private var microphoneCreated = false
     val microphone by lazy { MicrophoneMonitor(context, appScope).also { microphoneCreated = true } }
     val lan by lazy {
@@ -113,6 +110,10 @@ class AppContainer(
     }
 
     fun storageVolumes(): List<StorageVolumeInfo> = StorageVolumes.list(context)
+
+    fun stopMicrophoneIfCreated() {
+        if (microphoneCreated) microphone.stop()
+    }
 
     init {
         // SimpleCache 首次创建要读盘重建索引，预热到 IO 线程，避免首次播放阻塞主线程

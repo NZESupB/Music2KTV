@@ -12,6 +12,7 @@ internal class UpdateCheckCoordinator(
     private val currentVersionCode: Long,
     private val supportedAbis: List<String>,
     private val clockMs: () -> Long,
+    private val isAllowedDownloadUrl: (String) -> Boolean,
 ) {
     fun check(
         manual: Boolean,
@@ -38,6 +39,7 @@ internal class UpdateCheckCoordinator(
                     currentVersion = currentVersion,
                     currentVersionCode = currentVersionCode,
                     supportedAbis = supportedAbis,
+                    isAllowedDownloadUrl = isAllowedDownloadUrl,
                     includePrerelease = false,
                     ignoredTag = settings.ignoredUpdateTag,
                     manualCheck = manual,

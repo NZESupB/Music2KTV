@@ -7,13 +7,6 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,53 +15,44 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
-import com.music2ktv.ui.LocalIsTouch
-import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
-import com.music2ktv.ui.components.GlassPageHeader
+import com.music2ktv.ui.components.GlassScrollPage
 import com.music2ktv.ui.components.GlassSectionCard
 import com.music2ktv.ui.components.GlassSettingRow
+import com.music2ktv.ui.components.GlassStepper
+import com.music2ktv.ui.components.ToggleCapsuleButton
 import com.music2ktv.ui.components.rememberFocusOn
+import com.music2ktv.ui.microphone.MicrophoneActions
+import com.music2ktv.ui.microphone.MicrophoneUiState
+import com.music2ktv.ui.theme.Music2KtvTheme
 import com.music2ktv.ui.theme.Palette
-import com.music2ktv.ui.theme.UiTokens
-import com.music2ktv.ui.theme.tabularNumbers
 
 @Composable
 fun MicrophoneScreen(
-    vm: MainViewModel,
+    uiState: MicrophoneUiState,
+    actions: MicrophoneActions,
     focusToken: Int,
     onBack: () -> Unit,
 ) {
-    val isTouch = LocalIsTouch.current
     val context = LocalContext.current
-    val monitor = vm.microphone
-    val state by monitor.state.collectAsStateWithLifecycle()
+    val state = uiState.microphone
     val first = rememberFocusOn(focusToken)
     var permissionDenied by remember { mutableStateOf(false) }
     var settingsError by remember { mutableStateOf(false) }
     val permission =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
             permissionDenied = !it
-            if (it) monitor.start()
+            if (it) actions.start()
         }
     val selected = state.devices.firstOrNull { it.id == state.selectedId }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch)),
-    ) {
-        GlassPageHeader(title = "外接麦克风", onBack = onBack)
-
+    GlassScrollPage(title = "外接麦克风", onBack = onBack) {
         GlassSectionCard(title = "推荐接法：话筒 → K 歌音箱") {
             Text(
                 text = "电视 / 盒子通过 HDMI 或音频线接音箱，由音箱混合伴奏和话筒，延迟更低。应用只需播放音乐。",
@@ -90,12 +74,12 @@ fun MicrophoneScreen(
                     label = if (state.running) "关闭实验返听" else "开启实验返听",
                     onClick = {
                         if (state.running) {
-                            monitor.stop()
+                            actions.stop()
                         } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                             PackageManager.PERMISSION_GRANTED
                         ) {
                             permissionDenied = false
-                            monitor.start()
+                            actions.start()
                         } else {
                             permission.launch(Manifest.permission.RECORD_AUDIO)
                         }
@@ -113,7 +97,7 @@ fun MicrophoneScreen(
                         label = "切换设备（${state.devices.size} 个）",
                         onClick = {
                             val next = (state.devices.indexOfFirst { it.id == state.selectedId } + 1) % state.devices.size
-                            monitor.select(state.devices[next].id)
+                            actions.select(state.devices[next].id)
                         },
                         size = ButtonSize.Compact,
                     )
@@ -121,20 +105,19 @@ fun MicrophoneScreen(
             }
 
             GlassSettingRow(label = "返听音量与混响") {
-                CapsuleButton("音量 −", { monitor.gain(state.gain - 0.1f) }, size = ButtonSize.Compact)
-                Text(
-                    text = "返听 ${(state.gain * 100).toInt()}%",
-                    style = MaterialTheme.typography.bodyMedium.tabularNumbers(),
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    modifier = Modifier.widthIn(min = 76.dp),
+                GlassStepper(
+                    value = "返听 ${(state.gain * 100).toInt()}%",
+                    onDecrease = { actions.gain(state.gain - 0.1f) },
+                    onIncrease = { actions.gain(state.gain + 0.1f) },
+                    decreaseLabel = "音量 −",
+                    increaseLabel = "音量 +",
+                    buttonWidth = 86.dp,
                 )
-                CapsuleButton("音量 +", { monitor.gain(state.gain + 0.1f) }, size = ButtonSize.Compact)
-                CapsuleButton(
-                    label = "轻混响 · ${if (state.reverb) "开" else "关"}",
-                    onClick = { monitor.reverb(!state.reverb) },
-                    selected = state.reverb,
-                    size = ButtonSize.Compact,
+                ToggleCapsuleButton(
+                    checked = state.reverb,
+                    onCheckedChange = actions.reverb,
+                    enabledLabel = "轻混响 · 开",
+                    disabledLabel = "轻混响 · 关",
                 )
             }
 
@@ -176,4 +159,10 @@ fun MicrophoneScreen(
             }
         }
     }
+}
+
+@Preview(widthDp = 960, heightDp = 540)
+@Composable
+private fun MicrophoneScreenPreview() {
+    Music2KtvTheme { MicrophoneScreen(MicrophoneUiState(), MicrophoneActions(), 0, {}) }
 }

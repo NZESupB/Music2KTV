@@ -5,6 +5,8 @@ import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
 import com.music2ktv.data.core.HttpClients
 import com.music2ktv.data.settings.SettingsStore
+import com.music2ktv.engine.update.MirrorConfig
+import com.music2ktv.engine.update.MirrorUrlRewriter
 import com.music2ktv.engine.update.UpdateAsset
 import com.music2ktv.engine.update.UpdateRelease
 import kotlinx.coroutines.CancellationException
@@ -29,7 +31,8 @@ class UpdateManager internal constructor(
     private val context: Context,
     private val scope: CoroutineScope,
     private val preferences: SettingsStore,
-    private val client: UpdateDownloader = UpdateClient(),
+    mirrorConfig: MirrorConfig = UpdateMirrorConfig.create(),
+    private val client: UpdateDownloader = UpdateClient(mirrorConfig = mirrorConfig),
     verifier: ApkSignatureVerifier = ApkVerifier(context),
     private val installer: AppInstaller = ApkInstaller(context),
     private val clockMs: () -> Long = System::currentTimeMillis,
@@ -42,11 +45,13 @@ class UpdateManager internal constructor(
         scope: CoroutineScope,
         preferences: SettingsStore,
         sharedClient: OkHttpClient = HttpClients.shared(),
+        mirrorConfig: MirrorConfig = UpdateMirrorConfig.create(),
     ) : this(
         context = context,
         scope = scope,
         preferences = preferences,
-        client = UpdateClient(sharedClient),
+        mirrorConfig = mirrorConfig,
+        client = UpdateClient(sharedClient, mirrorConfig),
     )
 
     private val appContext = context.applicationContext
@@ -80,7 +85,17 @@ class UpdateManager internal constructor(
     private val downloads by lazy {
         UpdateDownloadCoordinator(client, verifier, preferences, packages, currentVersionName, currentVersionCode)
     }
-    private val checks = UpdateCheckCoordinator(client, preferences, currentVersionName, currentVersionCode, supportedAbis, clockMs)
+    private val officialUrls = MirrorUrlRewriter(mirrorConfig)
+    private val checks =
+        UpdateCheckCoordinator(
+            client,
+            preferences,
+            currentVersionName,
+            currentVersionCode,
+            supportedAbis,
+            clockMs,
+            isAllowedDownloadUrl = { officialUrls.isAllowedOfficialUrl(it) },
+        )
 
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()

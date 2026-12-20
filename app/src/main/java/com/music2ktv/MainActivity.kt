@@ -24,11 +24,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.music2ktv.ui.AppShell
 import com.music2ktv.ui.LocalIsTouch
-import com.music2ktv.ui.theme.Music2KtvTheme
 import kotlinx.coroutines.delay
 
 /** 唯一 Activity；界面全部在 [AppShell] 内用 Compose 切换。 */
 class MainActivity : ComponentActivity() {
+    private val lifecycleCoordinator by lazy { AppLifecycleCoordinator((application as Music2KtvApp).container) }
     private val isTouchDevice: Boolean by lazy {
         val uiMode = getSystemService(UiModeManager::class.java)?.currentModeType
         val isTv =
@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             CompositionLocalProvider(LocalIsTouch provides isTouchDevice) {
-                Music2KtvTheme { AppShell() }
+                AppShell()
             }
         }
     }
@@ -70,12 +70,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         applyImmersiveFullscreen()
-        val container = (application as Music2KtvApp).container
-        container.storage.refresh()
-        // 仅在 Activity 回到前台后按设置拉起，遵守 Android 12+ 后台禁止启动前台服务的限制
-        if (container.preferences.state.value.lanAutoStart) {
-            container.lan.start()
-        }
+        lifecycleCoordinator.onResume()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -84,7 +79,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        (application as Music2KtvApp).container.microphone.stop()
+        lifecycleCoordinator.onStop()
         super.onStop()
     }
 

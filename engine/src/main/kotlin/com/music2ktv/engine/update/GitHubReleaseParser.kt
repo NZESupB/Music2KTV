@@ -14,13 +14,17 @@ import kotlinx.serialization.json.longOrNull
  *
  * 同时防护“伪 200 HTML 拦截页”（实测部分公益镜像对网页路由返回 HTTP 200 HTML 首页）。
  */
-object GitHubReleaseParser {
+class GitHubReleaseParser(
+    private val urls: MirrorUrlRewriter,
+) {
     private val json = Json { ignoreUnknownKeys = true }
-    private val SHA256_REGEX = Regex("""(?i)sha256:([0-9a-f]{64})""")
-    private val VERSION_CODE_HINT_REGEX = Regex("""(?i)\bversionCode\s*[:=\s]\s*(\d{1,9})\b""")
-    private val EXPANDED_APK_HREF_REGEX =
+    private val sha256Regex = Regex("""(?i)sha256:([0-9a-f]{64})""")
+    private val versionCodeHintRegex = Regex("""(?i)\bversionCode\s*[:=\s]\s*(\d{1,9})\b""")
+    private val expandedApkHrefRegex =
         Regex(
-            """href=["']/(?:${MirrorUrlRewriter.REPO_OWNER}/${MirrorUrlRewriter.REPO_NAME})/releases/download/([^/"'\s]+)/([^/"'\s]+\.apk)["']""",
+            """href=["']/(?:${Regex.escape(
+                urls.config.repositoryOwner,
+            )}/${Regex.escape(urls.config.repositoryName)})/releases/download/([^/"'\s]+)/([^/"'\s]+\.apk)["']""",
             RegexOption.IGNORE_CASE,
         )
 
@@ -74,7 +78,7 @@ object GitHubReleaseParser {
         html: String,
     ): UpdateRelease {
         val version = AppVersion.parse(tagName) ?: throw IllegalArgumentException("无效版本标签：$tagName")
-        val matches = EXPANDED_APK_HREF_REGEX.findAll(html).toList()
+        val matches = expandedApkHrefRegex.findAll(html).toList()
         require(matches.isNotEmpty()) { "expanded_assets 未包含官方 APK 资产（疑似拦截页）" }
 
         val assets = ArrayList<UpdateAsset>(matches.size)
@@ -85,13 +89,13 @@ object GitHubReleaseParser {
             if (!matchedTag.equals(tagName, ignoreCase = false)) continue
             val fileName = match.groupValues[2]
             if (!seenNames.add(fileName)) continue
-            val url = MirrorUrlRewriter.officialDownloadUrl(tagName, fileName) ?: continue
+            val url = urls.officialDownloadUrl(tagName, fileName) ?: continue
             // 仅在当前资产条目到下一条资产之间查找 sha256 摘要，避免错配给相邻 APK
             val sliceStart = match.range.last + 1
             val sliceEnd = if (i + 1 < matches.size) matches[i + 1].range.first else minOf(html.length, sliceStart + 4_000)
             val window = if (sliceStart < sliceEnd) html.substring(sliceStart, sliceEnd) else ""
             val sha256 =
-                SHA256_REGEX
+                sha256Regex
                     .find(window)
                     ?.groupValues
                     ?.get(1)
@@ -111,7 +115,7 @@ object GitHubReleaseParser {
             version = version,
             title = tagName,
             body = "",
-            htmlUrl = "https://github.com/${MirrorUrlRewriter.REPO_OWNER}/${MirrorUrlRewriter.REPO_NAME}/releases/tag/$tagName",
+            htmlUrl = "https://github.com/${urls.config.repositoryOwner}/${urls.config.repositoryName}/releases/tag/$tagName",
             publishedAt = null,
             prerelease = version.prerelease != null,
             draft = false,
@@ -122,7 +126,7 @@ object GitHubReleaseParser {
 
     internal fun extractSha256(digest: String?): String? {
         if (digest.isNullOrBlank()) return null
-        return SHA256_REGEX
+        return sha256Regex
             .matchEntire(digest.trim())
             ?.groupValues
             ?.get(1)
@@ -131,7 +135,7 @@ object GitHubReleaseParser {
 
     internal fun extractVersionCodeHint(body: String?): Long? {
         if (body.isNullOrBlank()) return null
-        return VERSION_CODE_HINT_REGEX
+        return versionCodeHintRegex
             .find(body)
             ?.groupValues
             ?.get(1)
@@ -146,7 +150,7 @@ object GitHubReleaseParser {
         val prerelease = obj.booleanField("prerelease") ?: false
         val title = obj.stringField("name")?.trim().takeUnless { it.isNullOrEmpty() } ?: tagName
         val body = obj.stringField("body").orEmpty()
-        val htmlUrl = obj.stringField("html_url")?.takeIf { MirrorUrlRewriter.isAllowedOfficialUrl(it) }
+        val htmlUrl = obj.stringField("html_url")?.takeIf { urls.isAllowedOfficialUrl(it) }
         val publishedAt = obj.stringField("published_at")?.trim()?.takeIf { it.isNotEmpty() }
         val assetsArray = obj["assets"] as? JsonArray
         val assets =
@@ -172,7 +176,7 @@ object GitHubReleaseParser {
     private fun parseAsset(obj: JsonObject): UpdateAsset? {
         val name = obj.stringField("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val url = obj.stringField("browser_download_url")?.trim() ?: return null
-        if (!MirrorUrlRewriter.isAllowedOfficialUrl(url)) return null
+        if (!urls.isAllowedOfficialUrl(url)) return null
         val size = obj.longField("size") ?: -1L
         val sha256 = extractSha256(obj.stringField("digest"))
         return UpdateAsset(

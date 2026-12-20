@@ -75,7 +75,7 @@ dependencies {
     api(project(":engine"))
     implementation(libs.androidx.core.ktx)
     api(libs.kotlinx.coroutines.android)
-    api(libs.room.runtime)
+    implementation(libs.room.runtime)
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
     implementation(libs.okhttp)

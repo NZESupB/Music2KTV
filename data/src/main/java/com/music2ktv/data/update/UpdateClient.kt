@@ -4,6 +4,7 @@ import com.music2ktv.data.core.HttpClients
 import com.music2ktv.engine.io.BufferingSpeedTracker
 import com.music2ktv.engine.io.ContentRange
 import com.music2ktv.engine.update.GitHubReleaseParser
+import com.music2ktv.engine.update.MirrorConfig
 import com.music2ktv.engine.update.MirrorMode
 import com.music2ktv.engine.update.MirrorNode
 import com.music2ktv.engine.update.MirrorUrlRewriter
@@ -24,17 +25,20 @@ import java.util.concurrent.TimeUnit
  */
 internal class UpdateClient(
     baseClient: OkHttpClient = defaultClient(),
+    mirrorConfig: MirrorConfig = UpdateMirrorConfig.create(),
+    private val officialUrls: MirrorUrlRewriter = MirrorUrlRewriter(mirrorConfig),
     clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val clockNs: () -> Long = System::nanoTime,
     /** 允许测试注入自定义 URL 改写与重定向校验（连接本地 MockWebServer）；生产默认严格官方白名单。 */
-    private val urlRewriter: (String, MirrorNode) -> String? = MirrorUrlRewriter::rewrite,
-    redirectAllowed: (String, MirrorNode) -> Boolean = MirrorUrlRewriter::isAllowedRedirectUrl,
+    private val urlRewriter: (String, MirrorNode) -> String? = officialUrls::rewrite,
+    redirectAllowed: (String, MirrorNode) -> Boolean = officialUrls::isAllowedRedirectUrl,
     nodesProvider: (RequestPurpose, MirrorMode, String?, String?, Set<String>) -> List<MirrorNode> =
-        MirrorUrlRewriter::candidateNodes,
+        officialUrls::candidateNodes,
     private val metadataBudgetMs: Long = METADATA_TOTAL_BUDGET_MS,
     private val stallNoBytesMs: Long = STALL_NO_BYTES_MS,
     private val stallLowSpeedMs: Long = STALL_LOW_SPEED_MS,
 ) : UpdateDownloader {
+    private val releaseParser = GitHubReleaseParser(officialUrls)
     private val scheduler = MirrorFailoverScheduler(clockMs, nodesProvider)
     private val redirects = SafeRedirectExecutor(redirectAllowed)
     private val metadataClient: OkHttpClient =
@@ -89,7 +93,7 @@ internal class UpdateClient(
         for ((index, node) in apiNodes.withIndex()) {
             if (handle.isCancelled) throw CancellationException("更新检查已取消")
             val window = budget.beginAttempt(index) ?: continue
-            val url = urlRewriter(MirrorUrlRewriter.API_RELEASES_URL, node) ?: continue
+            val url = urlRewriter(officialUrls.apiReleasesUrl, node) ?: continue
             try {
                 val body =
                     redirects.fetchText(
@@ -102,7 +106,7 @@ internal class UpdateClient(
                         handle = handle,
                         window = window,
                     )
-                val releases = GitHubReleaseParser.parseApiReleases(body)
+                val releases = releaseParser.parseApiReleases(body)
                 SafeRedirectExecutor.requireRemainingNanos(window)
                 scheduler.recordSuccess(node, RequestPurpose.API_METADATA)
                 return ReleaseFetchOutcome(releases, node)
@@ -120,7 +124,7 @@ internal class UpdateClient(
             for ((index, node) in webNodes.withIndex()) {
                 if (handle.isCancelled) throw CancellationException("更新检查已取消")
                 val window = budget.beginAttempt(apiNodes.size + index) ?: continue
-                val latestUrl = urlRewriter(MirrorUrlRewriter.WEB_LATEST_RELEASE_URL, node) ?: continue
+                val latestUrl = urlRewriter(officialUrls.webLatestReleaseUrl, node) ?: continue
                 try {
                     val latestJson =
                         redirects.fetchText(
@@ -133,8 +137,8 @@ internal class UpdateClient(
                             handle = handle,
                             window = window,
                         )
-                    val tag = GitHubReleaseParser.parseWebLatestTag(latestJson)
-                    val officialExpanded = MirrorUrlRewriter.expandedAssetsUrl(tag) ?: throw IOException("非法版本标签：$tag")
+                    val tag = releaseParser.parseWebLatestTag(latestJson)
+                    val officialExpanded = officialUrls.expandedAssetsUrl(tag) ?: throw IOException("非法版本标签：$tag")
                     val expandedUrl = urlRewriter(officialExpanded, node) ?: throw IOException("镜像地址非法")
                     val expandedHtml =
                         redirects.fetchText(
@@ -147,7 +151,7 @@ internal class UpdateClient(
                             handle = handle,
                             window = window,
                         )
-                    val release = GitHubReleaseParser.parseExpandedAssetsHtml(tag, expandedHtml)
+                    val release = releaseParser.parseExpandedAssetsHtml(tag, expandedHtml)
                     SafeRedirectExecutor.requireRemainingNanos(window)
                     scheduler.recordSuccess(node, RequestPurpose.WEB_FALLBACK)
                     return ReleaseFetchOutcome(listOf(release), node)

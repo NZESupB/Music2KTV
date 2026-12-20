@@ -53,13 +53,13 @@ object TagReader {
     private const val COVER_CHUNK_BYTES = 64 * 1024
 }
 
-data class ParsedName(
+internal data class ParsedName(
     val title: String,
     val artist: String?,
 )
 
 /** 文件名规则：`歌手 - 歌名`，去掉序号前缀和扩展名。 */
-object FileNameParser {
+internal object FileNameParser {
     private val trackNo = Regex("""^\s*\d{1,3}\s*[.\-_、]\s*""")
     private val separators = listOf(" - ", " – ", " — ", "-", "_")
 

@@ -27,24 +27,6 @@ object DiskCachePolicy {
         maxBytes: Long,
     ): Boolean = songBytes > 0L && maxBytes > 0L && songBytes <= maxBytes
 
-    /** 为 [incomingBytes] 新写入腾出空间；返回需要删除的条目，空表示无需淘汰。 */
-    fun planForIncoming(
-        usedBytes: Long,
-        maxBytes: Long,
-        incomingBytes: Long,
-        entries: List<Entry>,
-    ): List<Entry> {
-        if (!isCacheable(incomingBytes, maxBytes)) return emptyList()
-        return leastRecentlyUsedUntil(entries, usedBytes + incomingBytes - maxBytes)
-    }
-
-    /** 占用量收缩到 [maxBytes] 以内（缩小上限、启动自检、手动清理使用）。 */
-    fun planTrim(
-        usedBytes: Long,
-        maxBytes: Long,
-        entries: List<Entry>,
-    ): List<Entry> = leastRecentlyUsedUntil(entries, usedBytes - maxBytes)
-
     /**
      * 按**需要释放的字节数**挑选条目；回收执行点（含在途片段预算）只按最新占用调用它，
      * 不再复用过期的候选列表。

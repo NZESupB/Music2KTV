@@ -40,7 +40,6 @@ class VocalChunkPlanner(
             index = index,
             startFrame = start,
             frameCount = count,
-            fadeInFrames = if (index == 0L) 0 else minOf(overlapFrames, count),
             fadeOutFrames = if (isLast) 0 else minOf(overlapFrames, count),
         )
     }
@@ -67,6 +66,5 @@ data class VocalChunk(
     val index: Long,
     val startFrame: Long,
     val frameCount: Int,
-    val fadeInFrames: Int,
     val fadeOutFrames: Int,
 )

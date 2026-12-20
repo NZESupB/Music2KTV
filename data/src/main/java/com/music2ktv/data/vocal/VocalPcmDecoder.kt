@@ -39,14 +39,6 @@ object VocalPcmDecoder {
     private const val MAX_CODEC_GAP_FRAMES = 4_096
     private const val MAX_SAMPLE_RATE = 192_000
 
-    fun decode(
-        factory: DataSource.Factory,
-        uri: String,
-        startUs: Long,
-        endUs: Long,
-        isCancelled: () -> Boolean = { false },
-    ): DecodedPcm = Session(factory, uri, isCancelled).use { it.decode(startUs, endUs) }
-
     internal class Session(
         private val factory: DataSource.Factory,
         private val uri: String,

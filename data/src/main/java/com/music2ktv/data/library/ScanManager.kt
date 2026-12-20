@@ -173,14 +173,6 @@ class ScanManager(
             }
         }
 
-    /** 取消失败或不关心的扫描（不进入编辑语义时使用）。 */
-    suspend fun cancelAndJoin(sourceId: Long) {
-        val gate = gateFor(sourceId)
-        val job = synchronized(gate) { gate.job }
-        job?.cancelAndJoin()
-        _states.update { it - sourceId }
-    }
-
     fun cancel(sourceId: Long) {
         val gate = gateFor(sourceId)
         synchronized(gate) { gate.job }?.cancel()

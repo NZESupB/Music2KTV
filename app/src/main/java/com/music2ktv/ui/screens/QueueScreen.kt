@@ -24,13 +24,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.music2ktv.data.db.QueueRow
 import com.music2ktv.ui.LocalIsTouch
-import com.music2ktv.ui.MainViewModel
 import com.music2ktv.ui.components.ButtonSize
 import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
@@ -38,19 +37,24 @@ import com.music2ktv.ui.components.ConfirmDialog
 import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassPageHeader
 import com.music2ktv.ui.components.SongArt
-import com.music2ktv.ui.components.formatDuration
 import com.music2ktv.ui.components.rememberFocusOn
+import com.music2ktv.ui.formatDuration
+import com.music2ktv.ui.formatSongSubtitle
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.motion.LocalMotionEnabled
 import com.music2ktv.ui.motion.MotionTokens
+import com.music2ktv.ui.queue.QueueActions
+import com.music2ktv.ui.queue.QueueUiState
+import com.music2ktv.ui.theme.Music2KtvTheme
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import com.music2ktv.ui.theme.tabularNumbers
 
 @Composable
 fun QueueScreen(
-    vm: MainViewModel,
+    uiState: QueueUiState,
+    actions: QueueActions,
     focusToken: Int,
     onBack: () -> Unit,
     onPickSongs: () -> Unit,
@@ -60,11 +64,11 @@ fun QueueScreen(
     val motionEnabled = LocalMotionEnabled.current
     val primary = rememberFocusOn(focusToken)
     val focusManager = LocalFocusManager.current
-    val queue by vm.queue.collectAsStateWithLifecycle()
-    val playback by vm.playback.collectAsStateWithLifecycle()
+    val queue = uiState.queue
+    val playback = uiState.playback
     val pinButtonWidth = if (isTouch) 68.dp else 60.dp
     var removing by remember { mutableStateOf<QueueRow?>(null) }
-    val next = queue.firstOrNull { it.queueId != playback.queueId }
+    val next = uiState.nextSong
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch))) {
         GlassPageHeader(
@@ -132,9 +136,8 @@ fun QueueScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                val by = item.singer?.let { " · $it 点" }.orEmpty()
                                 Text(
-                                    text = "${item.artist ?: "未知歌手"}$by",
+                                    text = formatSongSubtitle(item.artist, item.singer),
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -156,7 +159,7 @@ fun QueueScreen(
                                     onClick = {
                                         // 首行没有「置顶」：先把焦点移到本行「移除」，随该行一起移到顶部
                                         if (!isTouch) focusManager.moveFocus(FocusDirection.Right)
-                                        vm.moveToTop(item)
+                                        actions.moveToTop(item)
                                     },
                                     modifier = Modifier.width(pinButtonWidth),
                                     size = ButtonSize.Compact,
@@ -189,8 +192,23 @@ fun QueueScreen(
                         else -> focusManager.moveFocus(FocusDirection.Down)
                     }
                 }
-                vm.removeFromQueue(song)
+                actions.removeFromQueue(song)
             }
         }
+    }
+}
+
+@Preview(widthDp = 960, heightDp = 540)
+@Composable
+private fun QueueScreenPreview() {
+    Music2KtvTheme {
+        QueueScreen(
+            QueueUiState(queue = listOf(QueueRow(1, 1, "海阔天空", "Beyond", 326_000, "客人"))),
+            QueueActions(),
+            0,
+            {},
+            {},
+            {},
+        )
     }
 }

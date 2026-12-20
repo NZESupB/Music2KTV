@@ -211,9 +211,6 @@ internal class PlaybackDemand(
         }
     }
 
-    /** 当前等待者总数（诊断/测试用）。 */
-    fun waiterCount(): Int = synchronized(lock) { needs.size }
-
     private companion object {
         const val POLL_MS = 50L
     }

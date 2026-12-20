@@ -1,4 +1,4 @@
-package com.music2ktv.ui.components
+package com.music2ktv.ui.sources
 
 import android.Manifest
 import android.content.ActivityNotFoundException
