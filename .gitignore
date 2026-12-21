@@ -2,6 +2,8 @@
 .gradle/
 build/
 !gradle/wrapper/gradle-wrapper.jar
+# buildSrc 的 build 包名不是构建产物
+!buildSrc/src/**/build/
 .kotlin/
 captures/
 .externalNativeBuild/
