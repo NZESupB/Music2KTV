@@ -8,16 +8,17 @@ import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
 import android.os.RemoteException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import java.io.Closeable
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.io.IOException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -29,6 +30,7 @@ internal class IsolatedVocalSeparator internal constructor(
     private val remote: IBinder,
     private val remotePid: Int,
     private val workDirectory: File,
+    private val onRetired: () -> Unit,
 ) : Closeable {
     private val closed = AtomicBoolean()
 
@@ -42,56 +44,78 @@ internal class IsolatedVocalSeparator internal constructor(
             val request = File(workDirectory, "request-${System.nanoTime()}")
             check(request.mkdirs()) { "无法创建隔离推理目录" }
             try {
-                writeFloatFile(File(request, "left.f32"), left)
-                writeFloatFile(File(request, "right.f32"), right)
+                VocalFloatIpcIo.write(File(request, "left.f32"), left)
+                VocalFloatIpcIo.write(File(request, "right.f32"), right)
                 transact(VocalInferenceService.SEPARATE) {
                     writeString(request.absolutePath)
                     writeInt(left.size)
                     writeInt(sampleRate)
                 }
                 Array(2) { channel ->
-                    val output = readFloatFile(File(request, "accompaniment-$channel.f32"))
+                    val output = VocalFloatIpcIo.read(File(request, "accompaniment-$channel.f32"))
                     check(output.size == left.size) { "隔离推理输出未覆盖输入分块" }
                     output
                 }
             } finally {
-                check(request.deleteRecursively()) { "无法清理隔离推理分块" }
+                if (!request.deleteRecursively() && request.exists()) {
+                    android.util.Log.w("VocalIpc", "failed to remove request directory")
+                }
             }
         }
 
     /** 幂等且不等待 Binder 计算；工作进程收到 SIGKILL 后同步推理同时退出。 */
-    fun cancel() = close()
-
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        val retired = CompletableDeferred<Unit>()
-        retirement = retired
+        val retirementSignalled = AtomicBoolean()
+
+        fun signalRetired() {
+            if (retirementSignalled.compareAndSet(false, true)) {
+                onRetired()
+            }
+        }
+        val deathRecipient = IBinder.DeathRecipient { signalRetired() }
         try {
-            remote.linkToDeath({ retired.complete(Unit) }, 0)
+            remote.linkToDeath(deathRecipient, 0)
             Process.killProcess(remotePid)
         } catch (_: RemoteException) {
-            retired.complete(Unit)
-        }
-        try {
-            context.unbindService(connection)
-        } catch (_: IllegalArgumentException) {
-            // 连接建立与取消竞速时，connect 的取消处理可能已先解绑。
+            signalRetired()
         } finally {
-            workDirectory.deleteRecursively()
+            try {
+                context.unbindService(connection)
+            } catch (_: IllegalArgumentException) {
+            } finally {
+                retirementFallback.schedule(
+                    {
+                        if (!retirementSignalled.get()) {
+                            runCatching { remote.unlinkToDeath(deathRecipient, 0) }
+                            signalRetired()
+                        }
+                    },
+                    RETIREMENT_CALLBACK_TIMEOUT_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+                if (!workDirectory.deleteRecursively() && workDirectory.exists()) {
+                    android.util.Log.w("VocalIpc", "failed to remove work directory")
+                }
+            }
         }
     }
 
     private suspend fun <T> execute(operation: () -> T): T =
         suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { close() }
-            executor.execute {
-                try {
-                    check(!closed.get()) { "隔离推理器已关闭" }
-                    val result = operation()
-                    if (continuation.isActive) continuation.resume(result)
-                } catch (error: Throwable) {
-                    if (continuation.isActive) continuation.resumeWithException(error)
+            try {
+                executor.execute {
+                    try {
+                        check(!closed.get()) { "隔离推理器已关闭" }
+                        val result = operation()
+                        if (continuation.isActive) continuation.resume(result)
+                    } catch (error: Throwable) {
+                        if (continuation.isActive) continuation.resumeWithException(error)
+                    }
                 }
+            } catch (error: RejectedExecutionException) {
+                if (continuation.isActive) continuation.resumeWithException(error)
             }
         }
 
@@ -114,11 +138,23 @@ internal class IsolatedVocalSeparator internal constructor(
     }
 
     companion object {
-        private val executor = Executors.newCachedThreadPool { runnable -> Thread(runnable, "vocal-ipc").apply { isDaemon = true } }
+        private val executor =
+            ThreadPoolExecutor(
+                2,
+                2,
+                30L,
+                TimeUnit.SECONDS,
+                ArrayBlockingQueue(8),
+                { runnable -> Thread(runnable, "vocal-ipc").apply { isDaemon = true } },
+                ThreadPoolExecutor.AbortPolicy(),
+            ).apply { allowCoreThreadTimeOut(true) }
+        private val retirementFallback =
+            Executors.newSingleThreadScheduledExecutor { task ->
+                Thread(task, "vocal-ipc-retirement").apply { isDaemon = true }
+            }
         private val connectionMutex = Mutex()
 
-        @Volatile
-        private var retirement = CompletableDeferred<Unit>().apply { complete(Unit) }
+        private const val RETIREMENT_CALLBACK_TIMEOUT_MS = 1_000L
 
         suspend fun create(
             context: Context,
@@ -130,12 +166,21 @@ internal class IsolatedVocalSeparator internal constructor(
             context: Context,
             modelDirectory: File,
             threads: Int = 2,
-        ): IsolatedVocalSeparator =
-            connectionMutex.withLock {
-                // 旧 Binder 已死亡后才建新连接，避免快速切歌重绑到正在退出的旧进程。
-                withTimeout(15_000) { retirement.await() }
-                val result = withTimeout(15_000) { connect(context.applicationContext) }
-                try {
+        ): IsolatedVocalSeparator {
+            withTimeout(15_000) { connectionMutex.lock() }
+            val retirementSignalled = AtomicBoolean()
+            val releaseConnection = {
+                if (retirementSignalled.compareAndSet(false, true)) connectionMutex.unlock()
+            }
+            var retainedLock = false
+            try {
+                cleanupOrphanWorkDirectories(context.applicationContext.cacheDir)
+                val result =
+                    withTimeout(15_000) {
+                        connect(context.applicationContext, releaseConnection)
+                    }
+                retainedLock = true
+                return try {
                     result.execute {
                         result.transact(VocalInferenceService.INITIALIZE) {
                             writeString(modelDirectory.absolutePath)
@@ -147,9 +192,24 @@ internal class IsolatedVocalSeparator internal constructor(
                     result.close()
                     throw error
                 }
+            } finally {
+                if (!retainedLock) releaseConnection()
             }
+        }
 
-        private suspend fun connect(context: Context): IsolatedVocalSeparator =
+        private fun cleanupOrphanWorkDirectories(cacheDir: File) {
+            val entries = cacheDir.listFiles() ?: throw IOException("无法读取隔离推理缓存目录")
+            entries.filter { it.isDirectory && it.name.startsWith("vocal-ipc-") }.forEach { directory ->
+                if (!directory.deleteRecursively() && directory.exists()) {
+                    throw IOException("无法清理孤立的隔离推理目录：${directory.name}")
+                }
+            }
+        }
+
+        private suspend fun connect(
+            context: Context,
+            onRetired: () -> Unit,
+        ): IsolatedVocalSeparator =
             suspendCancellableCoroutine { continuation ->
                 val work = File(context.cacheDir, "vocal-ipc-${System.nanoTime()}")
                 if (!work.mkdirs()) {
@@ -162,6 +222,7 @@ internal class IsolatedVocalSeparator internal constructor(
                 fun unbind() {
                     if (bound.compareAndSet(true, false)) context.unbindService(connection)
                     work.deleteRecursively()
+                    onRetired()
                 }
                 connection =
                     object : ServiceConnection {
@@ -172,7 +233,7 @@ internal class IsolatedVocalSeparator internal constructor(
                             try {
                                 val pid = remotePid(service)
                                 check(pid > 0 && pid != Process.myPid()) { "推理服务必须运行于独立进程" }
-                                val result = IsolatedVocalSeparator(context, connection, service, pid, work)
+                                val result = IsolatedVocalSeparator(context, connection, service, pid, work, onRetired)
                                 if (continuation.isActive) {
                                     continuation.resume(result) { _, value, _ -> value.close() }
                                 } else {
@@ -223,24 +284,6 @@ internal class IsolatedVocalSeparator internal constructor(
                 response.recycle()
                 request.recycle()
             }
-        }
-
-        private fun writeFloatFile(
-            file: File,
-            samples: FloatArray,
-        ) {
-            val bytes = ByteBuffer.allocate(samples.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-            samples.forEach { sample ->
-                require(sample.isFinite()) { "隔离推理输入包含无效采样" }
-                bytes.putFloat(sample)
-            }
-            file.writeBytes(bytes.array())
-        }
-
-        private fun readFloatFile(file: File): FloatArray {
-            check(file.length() in 4..SherpaSeparator.MAX_SAMPLES * 4L && file.length() % 4 == 0L) { "隔离推理输出损坏" }
-            val bytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-            return FloatArray(bytes.remaining() / 4) { bytes.float }
         }
     }
 }

@@ -2,7 +2,6 @@ package com.music2ktv.engine.io
 
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
-import java.io.EOFException
 
 /**
  * 可随机读取的字节源；本地文件、SMB、WebDAV(Range) 都实现它，供标签解析按需读取文件头。
@@ -32,24 +31,6 @@ interface RandomAccessSource : Closeable {
     override fun close() = Unit
 }
 
-class ByteArraySource(
-    private val bytes: ByteArray,
-) : RandomAccessSource {
-    override val length: Long get() = bytes.size.toLong()
-
-    override fun read(
-        position: Long,
-        buffer: ByteArray,
-        offset: Int,
-        length: Int,
-    ): Int {
-        if (position >= bytes.size) return -1
-        val n = minOf(length.toLong(), bytes.size - position).toInt()
-        System.arraycopy(bytes, position.toInt(), buffer, offset, n)
-        return n
-    }
-}
-
 /**
  * 按块缓存的读取器：远程源每次请求代价高，解析器又需要大量零散小读，
  * 这里把读请求对齐到 [blockSize] 并保留最近 [maxBlocks] 块。
@@ -65,16 +46,6 @@ class CachedSource(
         object : LinkedHashMap<Long, ByteArray>(maxBlocks, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean = size > maxBlocks
         }
-
-    /** 读取恰好 [size] 字节，不足时抛出 [EOFException]。 */
-    fun readFully(
-        position: Long,
-        size: Int,
-    ): ByteArray {
-        val out = readUpTo(position, size)
-        if (out.size < size) throw EOFException("读取越界：position=$position size=$size 实得=${out.size}")
-        return out
-    }
 
     /** 读取至多 [size] 字节，到达末尾时返回较短数组。 */
     fun readUpTo(

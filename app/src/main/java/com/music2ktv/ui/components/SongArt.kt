@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.music2ktv.ui.glass.GlassStyles
 
+// 六组占位色板与 assets/phone/style.css 同步维护。
 private val skies =
     listOf(
         listOf(Color(0xFF182565), Color(0xFFC05990), Color(0xFFFFB890)),

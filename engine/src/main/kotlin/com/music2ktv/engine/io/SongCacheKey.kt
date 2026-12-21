@@ -13,6 +13,7 @@ object SongCacheKey {
     data class Descriptor(
         val key: String,
         val contentBytes: Long,
+        val versionTag: String = key.substringAfter('@', ""),
     )
 
     /** 由文件大小与修改时间生成内容版本标签。 */
@@ -55,11 +56,6 @@ object SongCacheKey {
     ): Boolean {
         if (!uri.startsWith(SCHEME_PREFIX)) return true
         val descriptor = describe(uri) ?: return true
-        val expectedTag =
-            uri.substringAfter('?', "").split('&').firstNotNullOfOrNull { param ->
-                val idx = param.indexOf('=')
-                if (idx > 0 && param.substring(0, idx) == "v") param.substring(idx + 1) else null
-            } ?: return true
-        return descriptor.contentBytes == size && expectedTag == version(size, modifiedMs)
+        return descriptor.contentBytes == size && descriptor.versionTag == version(size, modifiedMs)
     }
 }

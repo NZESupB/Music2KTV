@@ -1,7 +1,5 @@
 package com.music2ktv.engine.io
 
-import java.util.Locale
-
 /**
  * 播放磁盘缓存的纯策略：容量上限归一化、单曲可缓存判定与 LRU 淘汰选择。
  *
@@ -29,24 +27,6 @@ object DiskCachePolicy {
         maxBytes: Long,
     ): Boolean = songBytes > 0L && maxBytes > 0L && songBytes <= maxBytes
 
-    /** 为 [incomingBytes] 新写入腾出空间；返回需要删除的条目，空表示无需淘汰。 */
-    fun planForIncoming(
-        usedBytes: Long,
-        maxBytes: Long,
-        incomingBytes: Long,
-        entries: List<Entry>,
-    ): List<Entry> {
-        if (!isCacheable(incomingBytes, maxBytes)) return emptyList()
-        return leastRecentlyUsedUntil(entries, usedBytes + incomingBytes - maxBytes)
-    }
-
-    /** 占用量收缩到 [maxBytes] 以内（缩小上限、启动自检、手动清理使用）。 */
-    fun planTrim(
-        usedBytes: Long,
-        maxBytes: Long,
-        entries: List<Entry>,
-    ): List<Entry> = leastRecentlyUsedUntil(entries, usedBytes - maxBytes)
-
     /**
      * 按**需要释放的字节数**挑选条目；回收执行点（含在途片段预算）只按最新占用调用它，
      * 不再复用过期的候选列表。
@@ -55,16 +35,6 @@ object DiskCachePolicy {
         overflowBytes: Long,
         entries: List<Entry>,
     ): List<Entry> = leastRecentlyUsedUntil(entries, overflowBytes)
-
-    fun formatBytes(bytes: Long): String {
-        if (bytes <= 0L) return "0 MB"
-        val mb = bytes / 1_048_576.0
-        return when {
-            bytes >= 1_073_741_824L -> String.format(Locale.US, "%.1f GB", bytes / 1_073_741_824.0)
-            mb >= 10.0 -> String.format(Locale.US, "%.0f MB", mb)
-            else -> String.format(Locale.US, "%.1f MB", mb)
-        }
-    }
 
     private fun leastRecentlyUsedUntil(
         entries: List<Entry>,

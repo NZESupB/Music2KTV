@@ -1,8 +1,5 @@
 package com.music2ktv.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -66,7 +63,9 @@ import com.music2ktv.ui.glass.GlassSurface
 import com.music2ktv.ui.glass.glass
 import com.music2ktv.ui.motion.LocalMotionEnabled
 import com.music2ktv.ui.motion.LocalPageActive
+import com.music2ktv.ui.motion.MotionAnimatedVisibility
 import com.music2ktv.ui.motion.MotionTokens
+import com.music2ktv.ui.motion.rememberLastNonNull
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 import kotlinx.coroutines.delay
@@ -83,16 +82,19 @@ enum class ButtonTone { Default, Accent, Danger }
 fun rememberFocusOn(
     key: Any,
     requester: FocusRequester = remember { FocusRequester() },
+    enabled: Boolean = true,
+    onFocused: () -> Unit = {},
 ): FocusRequester {
     val isTouch = LocalIsTouch.current
-    val active = LocalPageActive.current
+    val active = LocalPageActive.current && LocalModalInteractive.current
     val window = LocalWindowInfo.current
-    LaunchedEffect(key, isTouch, active) {
-        if (!isTouch && active) {
+    LaunchedEffect(key, isTouch, active, enabled) {
+        if (!isTouch && active && enabled) {
             // 等待 BoxWithConstraints 等完成子组合与放置，只交接一次，避免抢回用户刚移走的焦点。
             snapshotFlow { window.isWindowFocused }.first { it }
             withFrameNanos { }
             requester.requestFocus()
+            onFocused()
         }
     }
     return requester
@@ -316,42 +318,29 @@ fun ToastHost(
     message: ToastMessage?,
     modifier: Modifier = Modifier,
 ) {
-    val motionEnabled = LocalMotionEnabled.current
     var visible by remember { mutableStateOf<ToastMessage?>(null) }
-    var lastMessage by remember { mutableStateOf<ToastMessage?>(null) }
+    val lastMessage = rememberLastNonNull(visible)
     LaunchedEffect(message?.id) {
         if (message == null) return@LaunchedEffect
         val remaining = 2_400L - (System.nanoTime() - message.id) / 1_000_000L
         if (remaining <= 0) return@LaunchedEffect
-        lastMessage = message
         visible = message
         delay(remaining)
         visible = null
     }
 
-    val enter =
-        if (motionEnabled) {
-            fadeIn(MotionTokens.tweenSpec(160, MotionTokens.Decelerate, enabled = true)) +
-                slideInVertically(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, enabled = true)) { it / 2 } +
-                scaleIn(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, enabled = true), initialScale = 0.96f)
-        } else {
-            EnterTransition.None
-        }
-    val exit =
-        if (motionEnabled) {
-            fadeOut(MotionTokens.tweenSpec(140, MotionTokens.Accelerate, enabled = true)) +
-                slideOutVertically(MotionTokens.tweenSpec(140, MotionTokens.Accelerate, enabled = true)) { it / 3 }
-        } else {
-            ExitTransition.None
-        }
-
-    AnimatedVisibility(
+    MotionAnimatedVisibility(
         visible = visible != null,
         modifier = modifier,
-        enter = enter,
-        exit = exit,
+        enter =
+            fadeIn(MotionTokens.tweenSpec(160, MotionTokens.Decelerate, enabled = true)) +
+                slideInVertically(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, enabled = true)) { it / 2 } +
+                scaleIn(MotionTokens.tweenSpec(180, MotionTokens.Decelerate, enabled = true), initialScale = 0.96f),
+        exit =
+            fadeOut(MotionTokens.tweenSpec(140, MotionTokens.Accelerate, enabled = true)) +
+                slideOutVertically(MotionTokens.tweenSpec(140, MotionTokens.Accelerate, enabled = true)) { it / 3 },
     ) {
-        val shown = visible ?: lastMessage ?: return@AnimatedVisibility
+        val shown = lastMessage ?: return@MotionAnimatedVisibility
         GlassPanel(style = GlassStyles.Capsule) {
             Text(
                 text = shown.text,
@@ -489,10 +478,4 @@ fun EmptyHint(
             }
         }
     }
-}
-
-fun formatDuration(ms: Long?): String {
-    if (ms == null || ms <= 0) return "--:--"
-    val s = ms / 1000
-    return "%02d:%02d".format(s / 60, s % 60)
 }

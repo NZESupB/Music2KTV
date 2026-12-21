@@ -1,8 +1,12 @@
 package com.music2ktv.data.source
 
+import com.music2ktv.engine.io.PlaybackControlDefaults
 import com.music2ktv.engine.io.RandomAccessSource
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.Closeable
 import java.io.IOException
+import java.net.URI
+import java.net.URISyntaxException
 
 /**
  * 目录项；[path] 为源内相对路径。
@@ -19,13 +23,30 @@ data class FsEntry(
     val accessible: Boolean = true,
 )
 
+interface SourceCapabilities {
+    val isRemote: Boolean
+    val supportsParallelRange: Boolean
+    val needsBlockCache: Boolean
+}
+
+class SourceHttpException(
+    val statusCode: Int,
+    message: String,
+) : IOException(message)
+
+internal interface RangeSupportAware {
+    val supportsRange: Boolean?
+}
+
 /**
  * 数据源文件系统（本地/U 盘、WebDAV、SMB 统一抽象）。
  *
  * 路径约定：源内相对路径，`/` 分隔，无前导与结尾斜杠，根目录为 `""`。
  * 所有方法为阻塞调用，须在 IO 线程执行；实现须线程安全（扫描与播放可能并发访问）。
  */
-interface SourceFs : Closeable {
+interface SourceFs :
+    Closeable,
+    SourceCapabilities {
     /**
      * 列出目录的直接子项（不含自身、`.`、`..`）；失败抛 [IOException]，消息可直接展示给用户。
      * 被拒绝访问的子项必须以 [FsEntry.accessible] = false 返回，不得静默丢弃（扫描器据此保留其下已有歌曲）。
@@ -69,29 +90,41 @@ interface SourceFs : Closeable {
 }
 
 /** 数据源连接参数。密码只在内存中以明文存在，落库前经 [com.music2ktv.data.security.CredentialCipher] 加密。 */
-sealed interface SourceConfig {
+sealed interface SourceConfig : SourceCapabilities {
     /** 本地存储或 U 盘；[rootPath] 为卷内要扫描的绝对路径。 */
     data class Local(
         val rootPath: String,
-    ) : SourceConfig
+    ) : SourceConfig {
+        override val isRemote: Boolean get() = false
+        override val supportsParallelRange: Boolean get() = false
+        override val needsBlockCache: Boolean get() = false
+    }
 
     /** [baseUrl] 指向要扫描的目录，如 `https://dav.jianguoyun.com/dav/音乐/`。 */
     data class WebDav(
         val baseUrl: String,
         val username: String?,
         val password: String?,
-    ) : SourceConfig
+    ) : SourceConfig {
+        override val isRemote: Boolean get() = true
+        override val supportsParallelRange: Boolean get() = true
+        override val needsBlockCache: Boolean get() = false
+    }
 
     /** [path] 为共享内的起始目录（相对路径，可为空）。 */
     data class Smb(
         val host: String,
-        val port: Int = 445,
+        val port: Int = PlaybackControlDefaults.SMB_DEFAULT_PORT,
         val share: String,
         val path: String = "",
         val username: String?,
         val password: String?,
         val domain: String?,
-    ) : SourceConfig
+    ) : SourceConfig {
+        override val isRemote: Boolean get() = true
+        override val supportsParallelRange: Boolean get() = false
+        override val needsBlockCache: Boolean get() = true
+    }
 }
 
 /** 随机读的用途，供远程源决定单次请求的范围预算。 */
@@ -104,6 +137,15 @@ enum class SourceReadIntent {
 }
 
 object FsPaths {
+    fun checkRead(
+        position: Long,
+        bufferSize: Int,
+        offset: Int,
+        length: Int,
+    ) {
+        require(position >= 0 && length >= 0 && offset >= 0 && offset <= bufferSize - length) { "非法读取范围" }
+    }
+
     fun child(
         parent: String,
         name: String,
@@ -118,4 +160,64 @@ object FsPaths {
             .split('/')
             .filter { it.isNotEmpty() && it != "." }
             .joinToString("/")
+
+    fun checked(path: String): String {
+        val normalized = normalize(path)
+        require(normalized.split('/').none { it == ".." }) { "非法路径：$path" }
+        return normalized
+    }
+}
+
+object SourceConfigValidator {
+    fun name(
+        name: String,
+        config: SourceConfig,
+    ): String {
+        val normalized =
+            name.trim().ifBlank {
+                when (config) {
+                    is SourceConfig.Local -> "本地音乐"
+                    is SourceConfig.WebDav -> "WebDAV"
+                    is SourceConfig.Smb -> "SMB"
+                }
+            }
+        require(normalized.length <= PlaybackControlDefaults.MAX_SOURCE_NAME_LENGTH) {
+            "数据源名称不能超过 ${PlaybackControlDefaults.MAX_SOURCE_NAME_LENGTH} 字"
+        }
+        return normalized
+    }
+
+    fun validate(config: SourceConfig) {
+        when (config) {
+            is SourceConfig.Local -> require(config.rootPath.isNotBlank()) { "本地路径不能为空" }
+            is SourceConfig.WebDav -> {
+                val uri =
+                    try {
+                        URI(config.baseUrl.trim())
+                    } catch (error: URISyntaxException) {
+                        throw IllegalArgumentException("WebDAV 地址无效", error)
+                    }
+                require(uri.rawUserInfo == null) { "WebDAV 地址不得包含凭据" }
+                val url = config.baseUrl.trim().toHttpUrlOrNull()
+                require(
+                    url != null &&
+                        url.scheme in setOf("http", "https") &&
+                        url.host.isNotBlank() &&
+                        url.username.isEmpty() &&
+                        url.password.isEmpty() &&
+                        url.fragment == null,
+                ) { "WebDAV 地址无效" }
+            }
+            is SourceConfig.Smb -> {
+                require(
+                    config.host.isNotBlank() && config.host.none { it == '/' || it == '\\' || it.isWhitespace() || it == '@' },
+                ) { "SMB 主机无效" }
+                require(
+                    config.share.isNotBlank() && config.share !in setOf(".", "..") && config.share.none { it == '/' || it == '\\' },
+                ) { "SMB 共享名无效" }
+                require(config.port in 1..65535) { "SMB 端口无效" }
+                FsPaths.checked(config.path)
+            }
+        }
+    }
 }

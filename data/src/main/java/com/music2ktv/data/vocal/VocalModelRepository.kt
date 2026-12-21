@@ -1,6 +1,10 @@
 package com.music2ktv.data.vocal
 
 import android.content.Context
+import com.music2ktv.data.core.HttpClients
+import com.music2ktv.data.core.commitAtomically
+import com.music2ktv.data.core.executeCancellable
+import com.music2ktv.engine.io.Digests
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -16,7 +20,6 @@ import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.File
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /** 模型与音频缓存分开存放；仅校验完整的模型目录对推理任务可见。 */
@@ -25,10 +28,10 @@ class VocalModelRepository internal constructor(
     private val client: OkHttpClient,
     private val modelUrl: String = MODEL_URL,
 ) {
-    constructor(context: Context) : this(
+    constructor(context: Context, sharedClient: OkHttpClient = HttpClients.shared()) : this(
         File(context.filesDir, "vocal-models"),
-        OkHttpClient
-            .Builder()
+        sharedClient
+            .newBuilder()
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build(),
@@ -56,7 +59,7 @@ class VocalModelRepository internal constructor(
                         check(validModels(staging)) { "AI 模型文件校验失败" }
                         currentCoroutineContext().ensureActive()
                         check(!modelDir.exists() || modelDir.deleteRecursively()) { "无法替换损坏的 AI 模型" }
-                        check(staging.renameTo(modelDir)) { "无法提交 AI 模型文件" }
+                        commitAtomically(staging, modelDir, "无法提交 AI 模型文件")
                         modelDir
                     } finally {
                         archive.delete()
@@ -82,7 +85,7 @@ class VocalModelRepository internal constructor(
             }
         try {
             currentCoroutineContext().ensureActive()
-            call.execute().use { response ->
+            executeCancellable(call).use { response ->
                 check(response.isSuccessful) { "AI 模型下载失败（HTTP ${response.code}）" }
                 val body = checkNotNull(response.body) { "AI 模型下载响应为空" }
                 val total = body.contentLength()
@@ -153,17 +156,9 @@ class VocalModelRepository internal constructor(
         }
 
     private suspend fun sha256(file: File): String {
-        val hash = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val count = input.read(buffer)
-                if (count < 0) break
-                hash.update(buffer, 0, count)
-            }
-        }
-        return hash.digest().joinToString("") { "%02x".format(it) }
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        return Digests.sha256File(file) { context.ensureActive() }
     }
 
     companion object {

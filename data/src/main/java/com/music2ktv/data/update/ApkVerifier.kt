@@ -5,6 +5,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
+import com.music2ktv.engine.io.Digests
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
@@ -39,8 +40,8 @@ sealed interface ApkVerifyResult {
  */
 internal open class ApkVerifier(
     private val context: Context,
-) {
-    open fun verify(
+) : ApkSignatureVerifier {
+    override fun verify(
         apkFile: File,
         expectedSizeBytes: Long,
         expectedSha256: String?,
@@ -50,7 +51,7 @@ internal open class ApkVerifier(
             return ApkVerifyResult.DigestOrFileCorrupted("安装包文件不存在")
         }
         val length = apkFile.length()
-        if (length <= 0L || length > UpdateClient.MAX_APK_BYTES) {
+        if (length <= 0L || length > MAX_UPDATE_APK_BYTES) {
             return ApkVerifyResult.DigestOrFileCorrupted("安装包体积异常（$length 字节）")
         }
         if (expectedSizeBytes > 0L && length != expectedSizeBytes) {
@@ -107,7 +108,7 @@ internal open class ApkVerifier(
     }
 
     /** 仅读取本地 APK 的 versionCode，供冷启动缓存清理判断旧版安装包。 */
-    open fun readArchiveVersionCode(apkFile: File): Long? {
+    override fun readArchiveVersionCode(apkFile: File): Long? {
         val info = readArchivePackageInfo(apkFile) ?: return null
         if (info.packageName != context.packageName) return null
         return PackageInfoCompat.getLongVersionCode(info)
@@ -116,12 +117,7 @@ internal open class ApkVerifier(
     @Suppress("DEPRECATION")
     private fun readArchivePackageInfo(apkFile: File): PackageInfo? {
         val pm = context.packageManager
-        val flags =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else {
-                PackageManager.GET_SIGNATURES
-            }
+        val flags = signingFlags()
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
@@ -134,12 +130,7 @@ internal open class ApkVerifier(
     @Suppress("DEPRECATION")
     private fun readInstalledCertFingerprints(): Set<String> {
         val pm = context.packageManager
-        val flags =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else {
-                PackageManager.GET_SIGNATURES
-            }
+        val flags = signingFlags()
         val info =
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -150,6 +141,10 @@ internal open class ApkVerifier(
             }.getOrNull() ?: return emptySet()
         return extractCertFingerprints(info)
     }
+
+    @Suppress("DEPRECATION")
+    private fun signingFlags(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
 
     @Suppress("DEPRECATION")
     private fun extractCertFingerprints(info: PackageInfo): Set<String> {
@@ -177,21 +172,8 @@ internal open class ApkVerifier(
         }.getOrDefault(false)
 
     companion object {
-        fun sha256File(file: File): String {
-            val md = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(32 * 1024)
-            FileInputStream(file).use { input ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (n > 0) md.update(buf, 0, n)
-                }
-            }
-            return md.digest().toHex()
-        }
+        fun sha256File(file: File): String = Digests.sha256File(file)
 
-        fun sha256Bytes(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
-
-        private fun ByteArray.toHex(): String = joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        fun sha256Bytes(bytes: ByteArray): String = Digests.sha256Hex(bytes)
     }
 }

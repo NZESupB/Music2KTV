@@ -1,5 +1,6 @@
 package com.music2ktv.data.library
 
+import com.music2ktv.data.db.KnownSong
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.source.FsEntry
 import com.music2ktv.data.source.SourceFs
@@ -10,15 +11,6 @@ import com.music2ktv.engine.text.Pinyin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.IOException
-
-/** 扫描比对所需的已入库信息。 */
-data class KnownSong(
-    val id: Long,
-    val path: String,
-    val size: Long,
-    val modifiedMs: Long,
-    val addedAt: Long,
-)
 
 /** 扫描器写库接口；生产实现为 Room，测试用内存实现。 */
 interface SongStore {

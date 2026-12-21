@@ -36,6 +36,10 @@ class SmbFs internal constructor(
     /** 仅在测试中替换 socket 工厂（默认由 [SmbTransportAbort] 生成）；用于注入可控握手栅栏。 */
     private val socketFactoryOverride: ((SmbTransportAbort) -> javax.net.SocketFactory)? = null,
 ) : SourceFs {
+    override val isRemote: Boolean get() = config.isRemote
+    override val supportsParallelRange: Boolean get() = config.supportsParallelRange
+    override val needsBlockCache: Boolean get() = config.needsBlockCache
+
     constructor(
         config: SourceConfig.Smb,
         onBytesRead: ((Int) -> Unit)? = null,
@@ -156,7 +160,7 @@ class SmbFs internal constructor(
             offset: Int,
             length: Int,
         ): Int {
-            require(position >= 0 && length >= 0) { "非法读取范围 position=$position length=$length" }
+            FsPaths.checkRead(position, buffer.size, offset, length)
             if (length == 0) return 0
             if (size in 0..position) return -1
             if (cancelled) return -1
@@ -241,7 +245,7 @@ class SmbFs internal constructor(
         lock.lock()
         try {
             if (cancelRequested || synchronized(abortLock) { closed }) throw IOException("SMB 数据源已关闭")
-            if (isCancelled()) throw IOException("[已脱敏]B 读取已取消")
+            if (isCancelled()) throw IOException("SMB 读取已取消")
             return share?.takeIf { it.isConnected } ?: connectLocked(isCancelled)
         } finally {
             lock.unlock()
@@ -262,19 +266,19 @@ class SmbFs internal constructor(
         val handle =
             synchronized(abortLock) {
                 if (cancelRequested || closed) throw IOException("SMB 数据源已关闭")
-                if (isCancelled()) throw IOException("[已脱敏]B 读取已取消")
+                if (isCancelled()) throw IOException("SMB 读取已取消")
                 // 上一次取消留下的句柄已作废：本次是新的传输，换一个干净句柄（取消不会永久禁用该 fs）
                 val reusable = abort?.takeIf { !it.isCancelled }
                 val created = reusable ?: SmbTransportAbort().also { abort = it }
                 // 发布后重验：已取消就拒绝继续连接（其后再登记的 socket 会被该取消位立即关闭）
-                if (created.isCancelled) throw IOException("[已脱敏]B 读取已取消")
+                if (created.isCancelled) throw IOException("SMB 读取已取消")
                 created
             }
         if (isCancelled()) {
             // 取消可能发生在句柄发布之后、本行之前：由本处主动撤销，
             // 避免"已取消的请求"建出一条不会被取消的连接。
             handle.cancel()
-            throw IOException("[已脱敏]B 读取已取消")
+            throw IOException("SMB 读取已取消")
         }
         // Android 没有桌面 JGSS/Kerberos；本应用使用用户名、密码和可选域名进行 NTLM 认证。
         // socket 工厂绑定到可取消句柄：连接尚未发布时也能被 cancel 打断。
@@ -386,8 +390,7 @@ internal fun smbPath(
     base: String,
     path: String,
 ): String {
-    val joined = FsPaths.normalize(FsPaths.child(FsPaths.normalize(base), FsPaths.normalize(path)))
-    require(joined.split('/').none { it == ".." }) { "非法路径：$path" }
+    val joined = FsPaths.checked(FsPaths.child(FsPaths.normalize(base), FsPaths.normalize(path)))
     return joined.replace('/', '\\')
 }
 

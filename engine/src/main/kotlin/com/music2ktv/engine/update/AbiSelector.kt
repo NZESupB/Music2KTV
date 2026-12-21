@@ -26,11 +26,12 @@ object AbiSelector {
     fun select(
         supportedAbis: List<String>,
         assets: List<UpdateAsset>,
+        isAllowedDownloadUrl: (String) -> Boolean,
     ): AbiMatchResult {
         val normalizedSupported = supportedAbis.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
         val validApks =
             assets
-                .filter { it.name.endsWith(".apk", ignoreCase = true) && MirrorUrlRewriter.isAllowedOfficialUrl(it.downloadUrl) }
+                .filter { it.name.endsWith(".apk", ignoreCase = true) && isAllowedDownloadUrl(it.downloadUrl) }
                 .mapNotNull { asset ->
                     val abi = (asset.abi ?: extractAbi(asset.name))?.lowercase() ?: return@mapNotNull null
                     asset.copy(abi = abi)

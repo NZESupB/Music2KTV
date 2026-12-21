@@ -211,17 +211,8 @@ internal class PlaybackDemand(
         }
     }
 
-    /** 当前等待者总数（诊断/测试用）。 */
-    fun waiterCount(): Int = synchronized(lock) { needs.size }
-
     private companion object {
         const val POLL_MS = 50L
-
-        /**
-         * 让出窗口：顺序播放时读者需求总在写入前沿附近（只差一个分片），小于该距离不算"别处等待"；
-         * 更远（或向后）的需求视为 seek，立刻让出当前响应，使 seek 不等整段顺序下载。
-         */
-        const val YIELD_LOOKAHEAD_BYTES = 256L * 1024L
     }
 }
 

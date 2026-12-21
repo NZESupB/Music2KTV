@@ -27,13 +27,14 @@ data class Lyrics(
     val synced: Boolean,
     val metadata: Map<String, String> = emptyMap(),
 ) {
-    val wordLevel: Boolean get() = synced && lines.any { it.words.isNotEmpty() }
-
     /** 播放位置 [positionMs] 所在行的下标；首行开始前返回 -1。 */
-    fun indexAt(positionMs: Long): Int {
+    fun indexAt(
+        positionMs: Long,
+        maxLines: Int = lines.size,
+    ): Int {
         if (!synced || lines.isEmpty()) return -1
         var lo = 0
-        var hi = lines.size - 1
+        var hi = minOf(lines.size, maxLines.coerceAtLeast(0)) - 1
         var ans = -1
         while (lo <= hi) {
             val mid = (lo + hi) ushr 1
@@ -75,7 +76,7 @@ data class Lyrics(
 /** 卡拉OK 染色进度计算。 */
 object KaraokeProgress {
     /** 行级进度 0..1，按行时长线性推进（UI 再乘以行宽即可，等价于按字符宽度估算）。 */
-    fun lineFraction(
+    private fun lineFraction(
         line: LyricLine,
         positionMs: Long,
     ): Float {

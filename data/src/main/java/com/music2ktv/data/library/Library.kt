@@ -1,6 +1,8 @@
 package com.music2ktv.data.library
 
+import android.database.sqlite.SQLiteException
 import com.music2ktv.data.db.ArtistRow
+import com.music2ktv.data.db.KnownSong
 import com.music2ktv.data.db.MusicDatabase
 import com.music2ktv.data.db.QueueRow
 import com.music2ktv.data.db.SongEntity
@@ -9,6 +11,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
+
+class LibraryStorageException(
+    cause: Throwable,
+) : Exception("曲库存储操作失败", cause)
 
 /** Room 实现的扫描写库接口。 */
 class RoomSongStore(
@@ -70,21 +76,29 @@ class Library(
 
     suspend fun song(id: Long): SongEntity? = db.songDao().get(id)
 
-    suspend fun knownSongs(sourceId: Long): List<KnownSong> = db.songDao().known(sourceId)
-
     fun queue(): Flow<List<QueueRow>> = db.queueDao().observe()
 
-    suspend fun enqueueIfAbsent(songId: Long): Int? = db.queueDao().enqueueIfAbsent(songId, clock())
+    suspend fun enqueueIfAbsent(
+        songId: Long,
+        singer: String? = null,
+    ): Int? = withStorageErrors { db.queueDao().enqueueIfAbsent(songId, clock(), singer) }
 
     /** 点歌，返回排队位置（1 起）。 */
     suspend fun enqueue(
         songId: Long,
         singer: String? = null,
-    ): Int = db.queueDao().enqueue(songId, singer, clock())
+    ): Int = withStorageErrors { db.queueDao().enqueue(songId, singer, clock()) }
 
-    suspend fun moveToTop(queueId: Long) = db.queueDao().moveToTop(queueId)
+    suspend fun moveToTop(queueId: Long) = withStorageErrors { db.queueDao().moveToTop(queueId) }
 
-    suspend fun removeFromQueue(queueId: Long) = db.queueDao().delete(queueId)
+    suspend fun removeFromQueue(queueId: Long) = withStorageErrors { db.queueDao().delete(queueId) }
+
+    private suspend fun <T> withStorageErrors(action: suspend () -> T): T =
+        try {
+            action()
+        } catch (error: SQLiteException) {
+            throw LibraryStorageException(error)
+        }
 
     companion object {
         fun normalizeQuery(query: String): String = query.filter { it.isLetterOrDigit() && it.code < 128 }.uppercase()

@@ -1,13 +1,13 @@
 package com.music2ktv.data.lan
 
+import com.music2ktv.engine.io.toHexString
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.json.encodeToJsonElement
 import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -21,11 +21,6 @@ fun interface LanActions {
         body: JsonObject,
     ): JsonElement
 }
-
-class LanApiException(
-    val status: NanoHTTPD.Response.Status,
-    message: String,
-) : IllegalArgumentException(message)
 
 /** 不依赖 Android 的 HTTP 协议层，便于用真实 socket 验证认证、边界和响应。 */
 class LanHttpServer(
@@ -57,7 +52,7 @@ class LanHttpServer(
             if (!session.uri.startsWith("/api/")) return error(Response.Status.NOT_FOUND, "接口不存在")
             val supplied = session.headers["authorization"].orEmpty().removePrefix("Bearer ")
             if (supplied.length != token.length || !MessageDigest.isEqual(supplied.toByteArray(), token.toByteArray())) {
-                return error(Response.Status.UNAUTHORIZED, "配对已失效，请重新扫描电视二维码")
+                return error(Response.Status.UNAUTHORIZED, "配对已失效，请重新扫描电视二维码", "pairing_expired")
             }
             val origin = session.headers["origin"]
             if (origin != null && origin != "http://${session.headers["host"]}") return error(Response.Status.FORBIDDEN, "不允许跨站请求")
@@ -90,15 +85,15 @@ class LanHttpServer(
                 }
             return json(Response.Status.OK, result)
         } catch (e: LanApiException) {
-            return error(e.status, e.message ?: "请求失败")
+            return error(Response.Status.lookup(e.status.code), e.message ?: "请求失败", e.code)
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            return error(Response.Status.REQUEST_TIMEOUT, "操作超时，请检查电视状态")
+            return error(Response.Status.REQUEST_TIMEOUT, "操作超时，请检查电视状态", "timeout")
         } catch (e: IllegalArgumentException) {
-            return error(Response.Status.BAD_REQUEST, "请求参数无效，请检查填写内容")
+            return error(Response.Status.BAD_REQUEST, "请求参数无效，请检查填写内容", "invalid_request")
         } catch (e: IOException) {
-            return error(Response.Status.INTERNAL_ERROR, "连接或读取失败，请检查数据源与电视网络")
+            return error(Response.Status.INTERNAL_ERROR, "连接或读取失败，请检查数据源与电视网络", "io_error")
         } catch (e: Exception) {
-            return error(Response.Status.INTERNAL_ERROR, "操作失败，请在电视端检查状态")
+            return error(Response.Status.INTERNAL_ERROR, "操作失败，请在电视端检查状态", "internal_error")
         } finally {
             slots.release()
         }
@@ -112,7 +107,20 @@ class LanHttpServer(
     private fun error(
         status: Response.Status,
         message: String,
-    ): Response = json(status, buildJsonObject { put("error", message) })
+        code: String =
+            when (status) {
+                Response.Status.SERVICE_UNAVAILABLE -> "busy"
+                Response.Status.NOT_FOUND -> "not_found"
+                Response.Status.FORBIDDEN -> "forbidden"
+                Response.Status.PAYLOAD_TOO_LARGE -> "payload_too_large"
+                Response.Status.BAD_REQUEST -> "invalid_request"
+                else -> "request_failed"
+            },
+    ): Response =
+        json(
+            status,
+            Json.encodeToJsonElement(LanErrorDto(message, code)),
+        )
 
     private fun secure(response: Response): Response =
         response.apply {
@@ -130,6 +138,6 @@ class LanHttpServer(
         private const val MAX_BODY = 128L * 1024
         private val ASSETS = mapOf("/" to "index.html", "/app.js" to "app.js", "/style.css" to "style.css")
 
-        fun newToken(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+        fun newToken(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHexString()
     }
 }

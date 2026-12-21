@@ -4,6 +4,8 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val supportedAbis = rootProject.extra["supportedAbis"] as List<*>
+
 android {
     namespace = "com.music2ktv"
     compileSdk = 36
@@ -26,15 +28,15 @@ android {
         minSdk = 24
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 11
-        versionName = "0.6.1"
+        versionCode = 12
+        versionName = "0.6.2"
     }
 
     splits {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
+            include(*supportedAbis.map { it as String }.toTypedArray())
             isUniversalApk = false
         }
     }
@@ -55,6 +57,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     if (providers.gradleProperty("tvBenchmark").isPresent) {
@@ -74,12 +77,16 @@ kotlin {
 }
 
 dependencies {
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
+    coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
     implementation(project(":data"))
+    implementation(project(":engine"))
+    implementation(libs.okhttp)
+    implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
+    implementation(libs.compose.ui.tooling.preview)
     implementation(libs.compose.foundation)
     implementation(libs.tv.material)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
@@ -90,6 +97,6 @@ dependencies {
     if (providers.gradleProperty("tvBenchmark").isPresent) {
         testImplementation(libs.robolectric)
     }
-    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.junit)
 }

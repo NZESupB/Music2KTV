@@ -75,11 +75,6 @@ object LyricMatcher {
 
     private fun versionTag(title: String): String? = versionWord.find(title)?.value?.lowercase()
 
-    fun best(
-        query: SongQuery,
-        candidates: List<LyricCandidate>,
-    ): LyricCandidate? = rank(query, candidates).firstOrNull()
-
     /** 按得分降序返回达到阈值的候选，供「换一个歌词」轮换。 */
     fun rank(
         query: SongQuery,

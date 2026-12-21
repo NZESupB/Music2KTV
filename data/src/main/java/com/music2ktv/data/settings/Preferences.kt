@@ -3,6 +3,7 @@ package com.music2ktv.data.settings
 import android.content.Context
 import android.content.SharedPreferences
 import com.music2ktv.engine.io.DiskCachePolicy
+import com.music2ktv.engine.io.PlaybackControlDefaults
 import com.music2ktv.engine.ktv.LyricFont
 import com.music2ktv.engine.ktv.LyricLayoutMetrics
 import com.music2ktv.engine.update.MirrorMode
@@ -40,43 +41,47 @@ data class SettingsState(
 /** 轻量设置；歌词偏移属于领域数据，另存 Room。返听开关不持久化。 */
 class Preferences(
     context: Context,
-) {
+) : SettingsStore {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val _state = MutableStateFlow(read())
-    val state = _state.asStateFlow()
+    override val state = _state.asStateFlow()
 
-    fun animations(enabled: Boolean) = update { putBoolean(KEY_ANIMATIONS, enabled) }
+    override fun animations(enabled: Boolean) = update { putBoolean(KEY_ANIMATIONS, enabled) }
 
-    fun lightTheme(enabled: Boolean) = update { putBoolean(KEY_LIGHT_THEME, enabled) }
+    override fun lightTheme(enabled: Boolean) = update { putBoolean(KEY_LIGHT_THEME, enabled) }
 
-    fun lanAutoStart(enabled: Boolean) = update { putBoolean(KEY_LAN_AUTO_START, enabled) }
+    override fun lanAutoStart(enabled: Boolean) = update { putBoolean(KEY_LAN_AUTO_START, enabled) }
 
-    fun lyricFontSize(sizeSp: Int) = update { putInt(KEY_LYRIC_FONT_SIZE, LyricLayoutMetrics.clampFontSizeSp(sizeSp)) }
+    override fun lyricFontSize(sizeSp: Int) = update { putInt(KEY_LYRIC_FONT_SIZE, LyricLayoutMetrics.clampFontSizeSp(sizeSp)) }
 
-    fun lyricFont(font: LyricFont) = update { putString(KEY_LYRIC_FONT, font.name) }
+    override fun lyricFont(font: LyricFont) = update { putString(KEY_LYRIC_FONT, font.name) }
 
-    fun showTranslation(enabled: Boolean) = update { putBoolean(KEY_SHOW_TRANSLATION, enabled) }
+    override fun showTranslation(enabled: Boolean) = update { putBoolean(KEY_SHOW_TRANSLATION, enabled) }
 
-    fun vocalCut(enabled: Boolean) = update { putBoolean(KEY_VOCAL_CUT, enabled) }
+    override fun vocalCut(enabled: Boolean) = update { putBoolean(KEY_VOCAL_CUT, enabled) }
 
-    fun vocalCutStrength(strength: Float) {
-        require(strength == 0.75f || strength == 1f) { "消人声强度仅支持 0.75 或 1" }
+    override fun vocalCutStrength(strength: Float) {
+        require(
+            strength == PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH ||
+                strength == PlaybackControlDefaults.VOCAL_CUT_FULL_STRENGTH,
+        ) { "消人声强度无效" }
         update { putFloat(KEY_VOCAL_CUT_STRENGTH, strength) }
     }
 
-    fun playbackCacheMaxBytes(bytes: Long) = update { putLong(KEY_PLAYBACK_CACHE_MAX_BYTES, DiskCachePolicy.normalizeMaxBytes(bytes)) }
+    override fun playbackCacheMaxBytes(bytes: Long) =
+        update { putLong(KEY_PLAYBACK_CACHE_MAX_BYTES, DiskCachePolicy.normalizeMaxBytes(bytes)) }
 
-    fun autoCheckUpdate(enabled: Boolean) = update { putBoolean(KEY_AUTO_CHECK_UPDATE, enabled) }
+    override fun autoCheckUpdate(enabled: Boolean) = update { putBoolean(KEY_AUTO_CHECK_UPDATE, enabled) }
 
-    fun updateMirrorMode(mode: MirrorMode) = update { putString(KEY_UPDATE_MIRROR_MODE, mode.name) }
+    override fun updateMirrorMode(mode: MirrorMode) = update { putString(KEY_UPDATE_MIRROR_MODE, mode.name) }
 
-    fun updateCustomMirror(prefix: String) = update { putString(KEY_UPDATE_CUSTOM_MIRROR, prefix.trim()) }
+    override fun updateCustomMirror(prefix: String) = update { putString(KEY_UPDATE_CUSTOM_MIRROR, prefix.trim()) }
 
-    fun ignoredUpdateTag(tag: String) = update { putString(KEY_IGNORED_UPDATE_TAG, tag.trim()) }
+    override fun ignoredUpdateTag(tag: String) = update { putString(KEY_IGNORED_UPDATE_TAG, tag.trim()) }
 
-    fun lastUpdateCheckAt(timestampMs: Long) = update { putLong(KEY_LAST_UPDATE_CHECK_AT, timestampMs.coerceAtLeast(0L)) }
+    override fun lastUpdateCheckAt(timestampMs: Long) = update { putLong(KEY_LAST_UPDATE_CHECK_AT, timestampMs.coerceAtLeast(0L)) }
 
-    fun providerEnabled(
+    override fun providerEnabled(
         id: String,
         enabled: Boolean,
     ) {
@@ -86,7 +91,7 @@ class Preferences(
         update { putStringSet(KEY_PROVIDERS, set) }
     }
 
-    fun providerFirst(id: String): Boolean {
+    override fun providerFirst(id: String): Boolean {
         val updated = reorderProviderFirst(_state.value.providerOrder, id) ?: return false
         update { putString(KEY_ORDER, updated.joinToString(",")) }
         return true
@@ -155,7 +160,14 @@ class Preferences(
                 lyricFont = parseLyricFont(lyricFontRaw),
                 showTranslation = showTranslation,
                 vocalCut = vocalCut,
-                vocalCutStrength = if (vocalCutStrength == 0.75f) 0.75f else 1f,
+                vocalCutStrength =
+                    if (vocalCutStrength ==
+                        PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH
+                    ) {
+                        PlaybackControlDefaults.VOCAL_CUT_ATTENUATED_STRENGTH
+                    } else {
+                        PlaybackControlDefaults.VOCAL_CUT_FULL_STRENGTH
+                    },
                 playbackCacheMaxBytes = DiskCachePolicy.normalizeMaxBytes(playbackCacheMaxBytes),
                 autoCheckUpdate = autoCheckUpdate,
                 updateMirrorMode = MirrorMode.parse(updateMirrorModeRaw),

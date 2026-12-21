@@ -7,8 +7,6 @@ import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /** 仅本应用可绑定的推理进程；同步 C API 在 Binder 线程运行，主线程可随时结束进程。 */
 internal class VocalInferenceService : Service() {
@@ -61,9 +59,7 @@ internal class VocalInferenceService : Service() {
                                 checkNotNull(separator) { "隔离推理器未初始化" }.separate(left, right, sampleRate)
                             }
                         output.forEachIndexed { channel, samples ->
-                            val bytes = ByteBuffer.allocate(samples.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-                            samples.forEach { bytes.putFloat(it) }
-                            File(directory, "accompaniment-$channel.f32").writeBytes(bytes.array())
+                            VocalFloatIpcIo.write(File(directory, "accompaniment-$channel.f32"), samples)
                         }
                         reply.writeNoException()
                     }
@@ -92,10 +88,6 @@ internal class VocalInferenceService : Service() {
         private fun readFloatFile(
             file: File,
             frames: Int,
-        ): FloatArray {
-            require(file.length() == frames * 4L) { "隔离推理输入损坏" }
-            val bytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-            return FloatArray(frames) { bytes.float }
-        }
+        ): FloatArray = VocalFloatIpcIo.read(file, frames)
     }
 }

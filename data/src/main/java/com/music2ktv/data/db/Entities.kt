@@ -58,6 +58,14 @@ data class SongEntity(
     val addedAt: Long,
 )
 
+data class KnownSong(
+    val id: Long,
+    val path: String,
+    val size: Long,
+    val modifiedMs: Long,
+    val addedAt: Long,
+)
+
 @Entity(
     tableName = "queue_item",
     foreignKeys = [ForeignKey(SongEntity::class, ["id"], ["songId"], onDelete = ForeignKey.CASCADE)],

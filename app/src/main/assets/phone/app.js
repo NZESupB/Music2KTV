@@ -13,7 +13,7 @@ if (fragmentToken) {
 
 const pages = { songs: "手机点歌", queue: "演唱队列", tools: "播放控制", more: "更多", sources: "数据源" };
 const pageSize = 100;
-let nickname = readStorage("localStorage", "ktv-nickname").slice(0, 24);
+let nickname = readStorage("localStorage", "ktv-nickname");
 let page = "songs", connected = false, busy = false;
 let state = {}, queue = [], queueSnapshot = "", positions = new Map();
 let toastTimer, queryTimer, pollTimer, refreshGeneration = 0, searchGeneration = 0;
@@ -69,7 +69,11 @@ async function api(path, method = "GET", body) {
       throw new Error(message);
     }
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "请求失败，请稍后重试");
+    if (!response.ok) {
+      const error = new Error(result.error || "请求失败，请稍后重试");
+      error.code = result.code || "request_failed";
+      throw error;
+    }
     return result;
   } catch (error) {
     if (error.name === "AbortError" || error instanceof TypeError || error instanceof SyntaxError) {
@@ -137,23 +141,9 @@ $("theme").addEventListener("click", () => {
 $("help").addEventListener("click", () => sheet("连接帮助", "手机和电视请连接同一局域网。换网后如果无法连接，请在电视上打开「手机点歌」，确认服务已开启，再扫描当前二维码。", "知道了", false, true));
 
 function time(ms) {
+  if (ms == null || ms < 0) return "--:--";
   const seconds = Math.floor(Math.max(0, ms || 0) / 1000);
   return String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
-}
-
-function formatSpeed(bps) {
-  if (bps === null || bps === undefined) return "";
-  if (bps <= 0) return "0 KB/s";
-  if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + " MB/s";
-  if (bps >= 10 * 1024) return Math.round(bps / 1024) + " KB/s";
-  return Math.max(0.1, bps / 1024).toFixed(1) + " KB/s";
-}
-
-function downloadStatus(state) {
-  if (state.downloadError) return "缓存未完成 · " + state.downloadError;
-  if (state.songBytes > 0 && state.cachedBytes >= state.songBytes) return "已缓存";
-  const speed = formatSpeed(state.downloadBytesPerSec);
-  return speed ? "下载 " + speed : "";
 }
 
 function setCover(node, id) {
@@ -188,8 +178,17 @@ async function addSong(song, node) {
   await refresh();
   if (!connected) return;
   const position = positions.get(song.id);
+  let allowDuplicate = false;
   if (position && !await sheet("再点一次？", `《${song.title}》已经在第 ${position} 位。再次点歌会追加到队尾。`, "再点一次")) return;
-  const result = await api("queue", "POST", { songId: song.id, singer: nickname });
+  if (position) allowDuplicate = true;
+  let result;
+  try {
+    result = await api("queue", "POST", { songId: song.id, singer: nickname, allowDuplicate });
+  } catch (error) {
+    if (!(error?.code === "duplicate_queue" || error?.duplicate_queue)) throw error;
+    if (!await sheet("再点一次？", `《${song.title}》已在队列中。确认追加到队尾？`, "再点一次")) return;
+    result = await api("queue", "POST", { songId: song.id, singer: nickname, allowDuplicate: true });
+  }
   markSong(node, result.position);
   notify(`已点《${song.title}》 · 第 ${result.position} 位`);
   await refresh();
@@ -344,7 +343,7 @@ function renderPlayer() {
   const active = state.playing || state.buffering;
   const status = state.error || (state.buffering ? "正在缓冲…" : !current ? "将播放" : state.playing ? "正在唱" : "已暂停");
   const duration = time(state.positionMs) + " / " + time(state.durationMs);
-  const download = downloadStatus(state);
+  const download = state.downloadText || "";
   const artist = song.artist || "未知歌手";
   setCover($("bar-cover"), song.songId);
   setCover($("now-cover"), song.songId);
@@ -364,11 +363,11 @@ function renderPlayer() {
   $("play-state").textContent = status;
   $("play-state").classList.toggle("error", Boolean(state.error));
   all("progress").forEach((node) => { node.value = state.durationMs > 0 ? state.positionMs / state.durationMs : 0; });
-  const strength = state.vocalStrength === 0.75 ? 75 : 100;
+  const strength = Math.round(state.vocalStrength * 100);
   $("mode").textContent = (state.vocalStatus || (state.vocalCut ? "消人声准备中" : "原唱")) + (state.vocalCut ? ` · ${strength}%` : "");
   $("vocal-strength").textContent = `消人声 · ${strength === 75 ? "轻度" : "标准"} ${strength}%`;
   $("vocal-strength").title = "切换为" + (strength === 75 ? "标准 100%" : "轻度 75%");
-  $("offset").textContent = `偏移 ${state.lyricOffsetMs} ms · 正值提前`;
+  $("offset").textContent = `偏移 ${state.lyricOffsetMs > 0 ? "+" : ""}${state.lyricOffsetMs} ms · 正值提前`;
 }
 
 async function refresh() {
@@ -377,6 +376,21 @@ async function refresh() {
     const snapshot = await Promise.all([api("state"), api("queue")]);
     if (generation !== refreshGeneration || !token) return;
     [state, queue] = snapshot;
+    const controls = state.controls;
+    if (!controls || !Array.isArray(controls.vocalStrengths) || controls.vocalStrengths.length !== 2) throw new Error("电视控制参数无效，请更新后重试");
+    $("nickname").maxLength = controls.maxNicknameLength;
+    nickname = nickname.slice(0, controls.maxNicknameLength);
+    $("source-form").elements.name.maxLength = controls.maxSourceNameLength;
+    const port = $("source-form").elements.port;
+    if (port.value === port.defaultValue) port.value = controls.smbDefaultPort;
+    port.defaultValue = controls.smbDefaultPort;
+    all('[data-control="seek"], [data-control="offset"]').forEach((node) => {
+      const direction = Math.sign(Number(node.dataset.delta));
+      const offset = node.dataset.control === "offset";
+      const step = offset ? controls.lyricOffsetStepMs : controls.seekStepMs;
+      node.textContent = offset ? `${direction < 0 ? "−" : "+"}${step}ms` : `${direction < 0 ? "快退" : "快进"} ${step / 1000} 秒`;
+    });
+    updateNickname();
   } catch (error) {
     if (generation !== refreshGeneration || !token) return;
     connection("offline", error.message);
@@ -446,7 +460,9 @@ all("[data-tab], [data-page]").forEach((node) => node.addEventListener("click", 
 
 all("[data-control]").forEach((node) => node.addEventListener("click", () => act(async () => {
   let control = node.dataset.control;
-  let body = node.dataset.delta ? { deltaMs: Number(node.dataset.delta) } : {};
+  const controls = state.controls;
+  const delta = node.dataset.delta ? Number(node.dataset.delta) : 0;
+  let body = node.dataset.delta ? { deltaMs: Math.sign(delta) * (control === "offset" ? controls.lyricOffsetStepMs : controls.seekStepMs) } : {};
   if (control === "next") {
     const current = queue.find((song) => song.id === state.queueId);
     if (!current || !await confirmRemoval(current, true)) return;
@@ -456,7 +472,10 @@ all("[data-control]").forEach((node) => node.addEventListener("click", () => act
     if (state.playing || state.buffering) body = { paused: true };
     else control = "play";
   }
-  if (control === "vocal_strength") body = { strength: state.vocalStrength === 0.75 ? 1 : 0.75 };
+  if (control === "vocal_strength") {
+    const strengths = controls.vocalStrengths;
+    body = { strength: state.vocalStrength === strengths[0] ? strengths[1] : strengths[0] };
+  }
   await api("control/" + control, "POST", body);
   await refresh();
   if (control.startsWith("lyrics")) notify("已发送歌词更新请求");
@@ -521,7 +540,7 @@ $("source-form").addEventListener("submit", async (event) => {
   $("source-result").textContent = "正在测试连接…";
   try {
     const values = Object.fromEntries(new FormData(form));
-    if (values.type === "smb") values.port = Number(values.port || 445);
+    if (values.type === "smb") values.port = Number(values.port || state.controls.smbDefaultPort);
     await api("sources", "POST", values);
     form.elements.password.value = "";
     $("source-result").textContent = "已添加，电视正在扫描歌曲。";

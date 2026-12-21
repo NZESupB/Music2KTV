@@ -86,7 +86,7 @@ class SpectrumAnalyzer(
 
     companion object {
         /** 原地基 2 FFT。 */
-        fun fft(
+        private fun fft(
             re: DoubleArray,
             im: DoubleArray,
         ) {

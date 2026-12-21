@@ -1,7 +1,5 @@
 package com.music2ktv.engine.io
 
-import java.util.Locale
-
 /**
  * 远程字节流读取观测接口，供底层文件系统上报增量流字节或整块阻塞读取的耗时与在途状态。
  */
@@ -67,10 +65,7 @@ class BufferingSpeedTracker(
     fun setBuffering(buffering: Boolean) {
         synchronized(lock) {
             if (!buffering) {
-                active = false
-                blockingReadInFlight = false
-                blockingStartedNs = NO_TIME
-                clearWindowLocked()
+                resetLocked()
             } else if (!active) {
                 active = true
                 blockingReadInFlight = false
@@ -83,11 +78,15 @@ class BufferingSpeedTracker(
 
     fun reset() {
         synchronized(lock) {
-            active = false
-            blockingReadInFlight = false
-            blockingStartedNs = NO_TIME
-            clearWindowLocked()
+            resetLocked()
         }
+    }
+
+    private fun resetLocked() {
+        active = false
+        blockingReadInFlight = false
+        blockingStartedNs = NO_TIME
+        clearWindowLocked()
     }
 
     fun resetForSeek() {
@@ -115,27 +114,34 @@ class BufferingSpeedTracker(
     fun onBytesRead(bytes: Int) {
         if (bytes <= 0) return
         synchronized(lock) {
-            if (!active) return
-            val now = clockNs()
-            if (lastSampleNs != NO_TIME && now - lastSampleNs >= stallTimeoutNs) {
-                clearWindowLocked()
-                bufferingStartedNs = now
-            }
-            if (windowStartNs == NO_TIME) {
-                // 若首包等待超过 TTFB 阈值（如建连/TLS），不把握手等待计入吞吐分母
-                windowStartNs =
-                    if (bufferingStartedNs != NO_TIME && now - bufferingStartedNs <= ttfbThresholdNs) {
-                        bufferingStartedNs
-                    } else {
-                        now
-                    }
-            }
-            confirmedBlockDurationNs = 0L
-            addBucketLocked(now, bytes.toLong())
-            totalBytes += bytes
-            lastSampleNs = now
-            evictExpiredLocked(now)
+            recordImmediateLocked(bytes, clockNs(), 0L)
         }
+    }
+
+    private fun recordImmediateLocked(
+        bytes: Int,
+        now: Long,
+        durationNs: Long,
+    ) {
+        if (!active) return
+        val transferStart = now - durationNs
+        if (lastSampleNs != NO_TIME && transferStart - lastSampleNs >= stallTimeoutNs) {
+            clearWindowLocked()
+            bufferingStartedNs = transferStart
+        }
+        if (windowStartNs == NO_TIME) {
+            windowStartNs =
+                if (bufferingStartedNs != NO_TIME && transferStart - bufferingStartedNs <= ttfbThresholdNs) {
+                    minOf(bufferingStartedNs, transferStart)
+                } else {
+                    transferStart
+                }
+        }
+        confirmedBlockDurationNs = 0L
+        addBucketLocked(now, bytes.toLong())
+        totalBytes += bytes
+        lastSampleNs = now
+        evictExpiredLocked(now)
     }
 
     fun onTimedBytesRead(
@@ -147,26 +153,7 @@ class BufferingSpeedTracker(
         if (durationNs <= bucketSpanNs) {
             // 极快整块读取直接走普通滑窗统计；若尚无窗口起点则从本块开始前计时（受 TTFB/最小窗约束）
             synchronized(lock) {
-                if (!active) return
-                val now = clockNs()
-                val transferStart = now - durationNs
-                if (lastSampleNs != NO_TIME && transferStart - lastSampleNs >= stallTimeoutNs) {
-                    clearWindowLocked()
-                    bufferingStartedNs = transferStart
-                }
-                if (windowStartNs == NO_TIME) {
-                    windowStartNs =
-                        if (bufferingStartedNs != NO_TIME && transferStart - bufferingStartedNs <= ttfbThresholdNs) {
-                            minOf(bufferingStartedNs, transferStart)
-                        } else {
-                            transferStart
-                        }
-                }
-                confirmedBlockDurationNs = 0L
-                addBucketLocked(now, bytes.toLong())
-                totalBytes += bytes
-                lastSampleNs = now
-                evictExpiredLocked(now)
+                recordImmediateLocked(bytes, clockNs(), durationNs)
             }
             return
         }
@@ -295,28 +282,5 @@ class BufferingSpeedTracker(
         const val DEFAULT_BUCKET_SPAN_NS = 50_000_000L
         const val DEFAULT_TTFB_THRESHOLD_NS = 500_000_000L
         const val DEFAULT_MAX_IN_FLIGHT_HOLD_NS = 30_000_000_000L
-
-        fun formatSpeed(bytesPerSecond: Long): String {
-            if (bytesPerSecond <= 0L) return ""
-            return when {
-                bytesPerSecond >= 1024L * 1024L ->
-                    String.format(Locale.US, "%.1f MB/s", bytesPerSecond / 1_048_576.0)
-                bytesPerSecond >= 10L * 1024L ->
-                    String.format(Locale.US, "%.0f KB/s", bytesPerSecond / 1024.0)
-                else ->
-                    String.format(Locale.US, "%.1f KB/s", maxOf(0.1, bytesPerSecond / 1024.0))
-            }
-        }
-
-        /**
-         * 持续显示场景用：[bytesPerSecond] 为 null 表示当前没有下载会话（不显示），
-         * 0 表示会话仍在但没有传输，显式显示 `0 KB/s` 而不是沿用历史峰值。
-         */
-        fun formatSpeedOrIdle(bytesPerSecond: Long?): String =
-            when {
-                bytesPerSecond == null -> ""
-                bytesPerSecond <= 0L -> "0 KB/s"
-                else -> formatSpeed(bytesPerSecond)
-            }
     }
 }

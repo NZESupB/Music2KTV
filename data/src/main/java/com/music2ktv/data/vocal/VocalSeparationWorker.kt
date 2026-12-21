@@ -28,6 +28,9 @@ import java.io.File
 internal class VocalSeparationWorker(
     private val context: Context,
     private val scope: CoroutineScope,
+    private val sharedClient: okhttp3.OkHttpClient =
+        com.music2ktv.data.core.HttpClients
+            .shared(),
 ) : VocalStemSource {
     companion object {
         const val SAMPLE_RATE = VocalModelBlock.SAMPLE_RATE
@@ -36,7 +39,7 @@ internal class VocalSeparationWorker(
 
     override val planner = VocalChunkPlanner(blockFrames = 441_000)
     private val store = VocalStemStore(File(context.cacheDir, "vocal-stems"))
-    private val models by lazy { VocalModelRepository(context) }
+    private val models by lazy { VocalModelRepository(context, sharedClient) }
     private var job: Job? = null
     private var separator: IsolatedVocalSeparator? = null
     private var activeSongKey: String? = null

@@ -41,9 +41,6 @@ internal class SmbTransportAbort {
         synchronized(lock) { sockets -= socket }
     }
 
-    /** 已登记 socket 数量（测试观察用：确认取消没有逐个新建线程，而是关掉真实句柄）。 */
-    internal fun trackedCount(): Int = synchronized(lock) { sockets.size }
-
     /** 立即关闭所有已登记 socket（不等协议 CLOSE 应答）；可从任意线程调用，重复调用幂等。 */
     fun cancel() {
         val live =

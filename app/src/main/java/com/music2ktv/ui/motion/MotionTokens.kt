@@ -48,11 +48,6 @@ object MotionTokens {
     const val MEDIUM_MS = 200
     const val EMPHASIZED_MS = 240
 
-    fun duration(
-        baseMs: Int,
-        enabled: Boolean,
-    ): Int = if (enabled) baseMs else 0
-
     fun <T> tweenSpec(
         baseMs: Int,
         easing: Easing = Decelerate,

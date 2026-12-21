@@ -177,6 +177,7 @@ main > section { flex: 1; min-height: 0; display: flex; flex-direction: column; 
 .cover::before, .cover::after { content: ""; position: absolute; inset: 0; background: var(--land); }
 .cover::before { opacity: .6; clip-path: polygon(0 48%, 18% 60%, 38% 44%, 54% 57%, 78% 49%, 100% 61%, 100% 100%, 0 100%); }
 .cover::after { clip-path: polygon(0 71%, 21% 64%, 40% 76%, 67% 67%, 88% 54%, 100% 59%, 100% 100%, 0 100%); }
+/* 六组占位色板与 Android ui/components/SongArt.kt 同步维护。 */
 .cover.v1 { --sky: #2363a0; --glow: #7dcada; --sun: #ffecbc; --land: #164762; }
 .cover.v2 { --sky: #143e45; --glow: #43847b; --sun: #ffbd67; --land: #153739; --spot: 34% 39%; }
 .cover.v3 { --sky: #563681; --glow: #e4629e; --sun: #ffd09a; --land: #301548; --spot: 42% 34%; }

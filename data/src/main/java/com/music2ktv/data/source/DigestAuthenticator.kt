@@ -1,5 +1,7 @@
 package com.music2ktv.data.source
 
+import com.music2ktv.engine.io.Digests
+import com.music2ktv.engine.io.toHexString
 import okhttp3.Authenticator
 import okhttp3.Challenge
 import okhttp3.Credentials
@@ -7,7 +9,6 @@ import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.Route
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -41,7 +42,7 @@ internal object DigestAuth {
         return if (qop == null) hash(name, "$ha1:$nonce:$ha2") else hash(name, "$ha1:$nonce:$nc:$cnonce:$qop:$ha2")
     }
 
-    fun newCnonce(): String = ByteArray(16).also(random::nextBytes).toHex()
+    fun newCnonce(): String = ByteArray(16).also(random::nextBytes).toHexString()
 
     private fun digestName(algorithm: String?): String? =
         when (algorithm?.uppercase()?.removeSuffix("-SESS")) {
@@ -53,9 +54,7 @@ internal object DigestAuth {
     private fun hash(
         name: String,
         text: String,
-    ): String = MessageDigest.getInstance(name).digest(text.toByteArray(Charsets.UTF_8)).toHex()
-
-    private fun ByteArray.toHex(): String = joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    ): String = Digests.hashHex(name, text.toByteArray(Charsets.UTF_8))
 }
 
 /**

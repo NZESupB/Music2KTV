@@ -1,5 +1,6 @@
 package com.music2ktv.data.library
 
+import com.music2ktv.data.db.KnownSong
 import com.music2ktv.data.db.SongEntity
 import com.music2ktv.data.source.SourceConfig
 import com.music2ktv.data.source.SourceFs
@@ -113,30 +114,7 @@ class ScanManager(
     suspend fun <T> withExclusiveSource(
         sourceId: Long,
         block: suspend () -> T,
-    ): T {
-        val gate = gateFor(sourceId)
-        return gate.mutex.withLock {
-            val running: Job?
-            synchronized(gate) {
-                gate.editing = true
-                gate.epoch += 1L
-                running = gate.job
-            }
-            try {
-                // 取消旧扫描并等待退出也属于独占期：取消编辑时它会抛 CancellationException，
-                // 必须由 finally 释放 editing，否则该源会被永久误判“正在编辑”。epoch 已推进，
-                // 旧任务即使晚退也不可能再写库。
-                running?.cancelAndJoin()
-                block()
-            } finally {
-                synchronized(gate) {
-                    gate.editing = false
-                    gate.job = null
-                }
-                _states.update { it - sourceId }
-            }
-        }
-    }
+    ): T = withExclusiveSourceAndMaybeScan(sourceId, shouldScan = { false }, block = block).first
 
     /**
      * 独占源并在收尾时**原子**启动重扫：`block` 返回后仍在门禁锁内先释放 editing、再登记扫描，
@@ -194,14 +172,6 @@ class ScanManager(
                 true
             }
         }
-
-    /** 取消失败或不关心的扫描（不进入编辑语义时使用）。 */
-    suspend fun cancelAndJoin(sourceId: Long) {
-        val gate = gateFor(sourceId)
-        val job = synchronized(gate) { gate.job }
-        job?.cancelAndJoin()
-        _states.update { it - sourceId }
-    }
 
     fun cancel(sourceId: Long) {
         val gate = gateFor(sourceId)

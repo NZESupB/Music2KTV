@@ -14,8 +14,8 @@ import java.io.File
  */
 internal open class ApkInstaller(
     private val context: Context,
-) {
-    open fun canRequestPackageInstalls(): Boolean =
+) : AppInstaller {
+    override fun canRequestPackageInstalls(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.packageManager.canRequestPackageInstalls()
         } else {
@@ -27,7 +27,7 @@ internal open class ApkInstaller(
      *
      * @return true 表示已成功拉起系统设置页；false 表示系统无可用设置入口。
      */
-    open fun openUnknownSourcesSettings(): Boolean {
+    override fun openUnknownSourcesSettings(): Boolean {
         val pkgUri = Uri.parse("package:${context.packageName}")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val primary =
@@ -48,7 +48,7 @@ internal open class ApkInstaller(
      *
      * @return null 表示拉起成功；非空字符串为可读错误提示。
      */
-    open fun launchInstall(apkFile: File): String? {
+    override fun launchInstall(apkFile: File): String? {
         if (!apkFile.exists()) return "安装包文件不存在，请重新下载"
         val uri =
             try {
