@@ -6,6 +6,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.Closeable
 import java.io.IOException
 import java.net.URI
+import java.net.URISyntaxException
 
 /**
  * 目录项；[path] 为源内相对路径。
@@ -190,7 +191,13 @@ object SourceConfigValidator {
         when (config) {
             is SourceConfig.Local -> require(config.rootPath.isNotBlank()) { "本地路径不能为空" }
             is SourceConfig.WebDav -> {
-                require(URI(config.baseUrl.trim()).rawUserInfo == null) { "WebDAV 地址不得包含凭据" }
+                val uri =
+                    try {
+                        URI(config.baseUrl.trim())
+                    } catch (error: URISyntaxException) {
+                        throw IllegalArgumentException("WebDAV 地址无效", error)
+                    }
+                require(uri.rawUserInfo == null) { "WebDAV 地址不得包含凭据" }
                 val url = config.baseUrl.trim().toHttpUrlOrNull()
                 require(
                     url != null &&

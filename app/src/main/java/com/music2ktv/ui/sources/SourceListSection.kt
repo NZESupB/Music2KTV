@@ -10,16 +10,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
@@ -36,10 +38,12 @@ import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.ConfirmDialog
 import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassPageHeader
+import com.music2ktv.ui.components.LocalModalInteractive
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.formatDateTime
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
+import com.music2ktv.ui.motion.LocalPageActive
 import com.music2ktv.ui.theme.Palette
 import com.music2ktv.ui.theme.UiTokens
 
@@ -60,8 +64,27 @@ internal fun SourceListSection(
 ) {
     val isTouch = LocalIsTouch.current
     var deleting by remember { mutableStateOf<SourceInfo?>(null) }
-    val addButton = rememberFocusOn(focusKey)
-    val focusManager = LocalFocusManager.current
+    var initialFocusRequested by remember(focusKey) { mutableStateOf(false) }
+    val addButton = rememberFocusOn(focusKey, enabled = !initialFocusRequested, onFocused = { initialFocusRequested = true })
+    var pendingFocusDelete by remember { mutableStateOf<Pair<Long?, Long?>?>(null) }
+    val sourceIds = remember(state.sources) { state.sources.map { it.id } }
+    val deleteFocus = remember(sourceIds) { sourceIds.associateWith { FocusRequester() } }
+    val modalInteractive = LocalModalInteractive.current
+    val pageActive = LocalPageActive.current
+    val listState = rememberLazyListState()
+    LaunchedEffect(sourceIds, modalInteractive, pageActive, pendingFocusDelete) {
+        val pending = pendingFocusDelete ?: return@LaunchedEffect
+        if (pending.first in sourceIds || !modalInteractive || !pageActive || isTouch) return@LaunchedEffect
+        sourceIds.indexOf(pending.second).takeIf { it >= 0 }?.let { listState.scrollToItem(it) }
+        withFrameNanos { }
+        val target = pending.second
+        if (target == null) {
+            runCatching { addButton.requestFocus() }
+        } else {
+            runCatching { deleteFocus[target]?.requestFocus() ?: addButton.requestFocus() }
+        }
+        pendingFocusDelete = null
+    }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch))) {
         GlassPageHeader(title = "数据源", onBack = onBack) {
             CapsuleButton(
@@ -75,6 +98,7 @@ internal fun SourceListSection(
             EmptyHint("还没有数据源", "支持 U 盘/本地存储、WebDAV（坚果云、Alist、群晖等）与 SMB 局域网共享", Modifier.fillMaxSize())
         } else {
             LazyColumn(
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
                 contentPadding = UiTokens.ListContentPadding,
             ) {
@@ -85,6 +109,7 @@ internal fun SourceListSection(
                         onEdit = { onOpenForm(source) },
                         onScan = { actions.onScan(source.id) },
                         onDelete = { deleting = source },
+                        deleteFocus = deleteFocus.getValue(source.id),
                     )
                 }
             }
@@ -96,10 +121,18 @@ internal fun SourceListSection(
             title = "删除数据源？",
             message = "将删除“${source.name}”及其扫描记录，歌曲文件不会被删除。",
             action = "删除",
-            onDismissRequest = { deleting = null },
+            onDismissRequest = {
+                if (!isTouch) pendingFocusDelete = null to source.id
+                deleting = null
+            },
         ) {
             deleting = null
-            if (!isTouch && !focusManager.moveFocus(FocusDirection.Down)) focusManager.moveFocus(FocusDirection.Up)
+            if (!isTouch) {
+                val index = state.sources.indexOfFirst { it.id == source.id }
+                val neighbor =
+                    state.sources.getOrNull(if (index in 0 until state.sources.lastIndex) index + 1 else index - 1)?.id
+                pendingFocusDelete = source.id to neighbor
+            }
             actions.onDelete(source)
         }
     }
@@ -112,6 +145,7 @@ private fun SourceRow(
     onEdit: () -> Unit,
     onScan: () -> Unit,
     onDelete: () -> Unit,
+    deleteFocus: FocusRequester,
 ) {
     val isTouch = LocalIsTouch.current
     GlassPanel(Modifier.fillMaxWidth().height(UiTokens.listRowTripleHeight(isTouch)), style = GlassStyles.Card) {
@@ -145,7 +179,7 @@ private fun SourceRow(
             CapsuleButton(
                 label = "删除",
                 onClick = onDelete,
-                modifier = Modifier.widthIn(min = if (isTouch) 88.dp else 80.dp),
+                modifier = Modifier.widthIn(min = if (isTouch) 88.dp else 80.dp).focusRequester(deleteFocus),
                 size = ButtonSize.Compact,
                 tone = ButtonTone.Default,
             )

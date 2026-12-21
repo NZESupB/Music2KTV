@@ -23,8 +23,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.tv.material3.Text
 import com.music2ktv.data.db.SourceType
 import com.music2ktv.data.source.SourceInfo
+import com.music2ktv.ui.components.GlassScrollPage
 import com.music2ktv.ui.motion.LocalMotionEnabled
 import com.music2ktv.ui.motion.LocalPageActive
 import com.music2ktv.ui.motion.MotionTokens
@@ -44,18 +46,29 @@ fun SourcesScreen(
     onBack: () -> Unit,
 ) {
     var formOpen by rememberSaveable { mutableStateOf(false) }
-    var editing by remember { mutableStateOf<SourceInfo?>(null) }
+    var editingId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var initializedEditingId by remember { mutableStateOf<Long?>(null) }
+    val editing = remember(editingId, state.sources) { state.sources.firstOrNull { it.id == editingId } }
     var localToken by remember { mutableIntStateOf(0) }
     val openForm: (SourceInfo?) -> Unit = { source ->
-        editing = source
+        editingId = source?.id
+        initializedEditingId = source?.id
         formOpen = true
         localToken++
         if (source == null) actions.onBeginAdd() else actions.onBeginEdit(source)
     }
     val closeForm: () -> Unit = {
         formOpen = false
+        editingId = null
+        initializedEditingId = null
         localToken++
         actions.onResetForm()
+    }
+    androidx.compose.runtime.LaunchedEffect(editingId, editing) {
+        if (editingId != null && editing != null && initializedEditingId != editingId) {
+            if (state.formState == com.music2ktv.ui.SourceFormState.Idle) actions.onBeginEdit(editing)
+            initializedEditingId = editingId
+        }
     }
     val handleBack: () -> Unit = { if (formOpen) closeForm() else onBack() }
     val parentActive = LocalPageActive.current
@@ -84,7 +97,13 @@ fun SourcesScreen(
         CompositionLocalProvider(LocalPageActive provides branchActive) {
             Box(Modifier.fillMaxSize().blockFocusWhen(!branchActive)) {
                 if (isForm) {
-                    SourceFormSection(state, actions, focusKey, editing, onBack = handleBack, onDone = closeForm)
+                    if (editingId == null || editing != null) {
+                        SourceFormSection(state, actions, focusKey, editing, onBack = handleBack, onDone = closeForm)
+                    } else {
+                        GlassScrollPage(title = "编辑数据源", onBack = handleBack) {
+                            Text("数据源信息尚未恢复或已删除，请返回列表重试。", style = androidx.tv.material3.MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                 } else {
                     SourceListSection(state, actions, focusKey, onBack = handleBack, onOpenForm = openForm)
                 }

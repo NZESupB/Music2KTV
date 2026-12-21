@@ -36,6 +36,7 @@ import com.music2ktv.ui.components.ButtonTone
 import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.ConfirmDialog
 import com.music2ktv.ui.components.GlassDialog
+import com.music2ktv.ui.components.LocalModalInteractive
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.formatSongSubtitle
 import com.music2ktv.ui.ktv.ArtworkState
@@ -99,9 +100,6 @@ fun KtvScreen(
     }
     var displayNotice by remember(track?.songId, lyric.selected, lyric.lyrics) { mutableStateOf<String?>(null) }
     val root = remember { FocusRequester() }
-    LaunchedEffect(active, overlay, isTouch) {
-        if (active && !isTouch && overlay == PlaybackOverlay.NONE) runCatching { root.requestFocus() }
-    }
     BackHandler(enabled = active && !skip) {
         overlay = if (overlay == PlaybackOverlay.NONE) PlaybackOverlay.HOME else PlaybackOverlay.NONE
     }
@@ -148,6 +146,13 @@ fun KtvScreen(
         topEndQrWidthDp = if (qrUrl != null) qrWidthDp else 0f,
         topEndQrHeightDp = if (qrUrl != null) qrHeightDp else 0f,
     ) {
+        val modalInteractive = LocalModalInteractive.current
+        LaunchedEffect(active, overlay, skip, isTouch, modalInteractive) {
+            if (active && !isTouch && modalInteractive && overlay == PlaybackOverlay.NONE && !skip) {
+                withFrameNanos { }
+                runCatching { root.requestFocus() }
+            }
+        }
         if (isTouch) {
             Box(
                 Modifier

@@ -49,6 +49,7 @@ internal fun SearchSheet(
     GlassModalOverlay(true, onDismiss, maxWidth = 812.dp) {
         val isTouch = LocalIsTouch.current
         val focus = remember { TvPickerFocus() }
+        var initialFocusRequested by remember { mutableStateOf(false) }
         var query by remember { mutableStateOf("") }
         var page by remember { mutableIntStateOf(0) }
         var letter by remember { mutableStateOf('A') }
@@ -58,7 +59,12 @@ internal fun SearchSheet(
             page = 0
             focus.songId = null
         }
-        rememberFocusOn(Unit, focus.search)
+        rememberFocusOn(
+            Unit,
+            focus.search,
+            enabled = !initialFocusRequested,
+            onFocused = { initialFocusRequested = true },
+        )
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val defaultHeight = 356.dp + UiTokens.buttonRegularHeight(false)
             val sheetHeight = maxHeight.coerceAtMost(defaultHeight)

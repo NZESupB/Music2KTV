@@ -12,14 +12,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextAlign
@@ -36,6 +40,7 @@ import com.music2ktv.ui.components.CapsuleButton
 import com.music2ktv.ui.components.ConfirmDialog
 import com.music2ktv.ui.components.EmptyHint
 import com.music2ktv.ui.components.GlassPageHeader
+import com.music2ktv.ui.components.LocalModalInteractive
 import com.music2ktv.ui.components.SongArt
 import com.music2ktv.ui.components.rememberFocusOn
 import com.music2ktv.ui.formatDuration
@@ -43,6 +48,7 @@ import com.music2ktv.ui.formatSongSubtitle
 import com.music2ktv.ui.glass.GlassPanel
 import com.music2ktv.ui.glass.GlassStyles
 import com.music2ktv.ui.motion.LocalMotionEnabled
+import com.music2ktv.ui.motion.LocalPageActive
 import com.music2ktv.ui.motion.MotionTokens
 import com.music2ktv.ui.queue.QueueActions
 import com.music2ktv.ui.queue.QueueUiState
@@ -62,13 +68,34 @@ fun QueueScreen(
 ) {
     val isTouch = LocalIsTouch.current
     val motionEnabled = LocalMotionEnabled.current
-    val primary = rememberFocusOn(focusToken)
+    var initialFocusRequested by remember(focusToken) { mutableStateOf(false) }
+    val primary = rememberFocusOn(focusToken, enabled = !initialFocusRequested, onFocused = { initialFocusRequested = true })
     val focusManager = LocalFocusManager.current
     val queue = uiState.queue
     val playback = uiState.playback
     val pinButtonWidth = if (isTouch) 68.dp else 60.dp
     var removing by remember { mutableStateOf<QueueRow?>(null) }
+    var pendingFocusRemoval by remember { mutableStateOf<Pair<Long?, Long?>?>(null) }
+    val queueIds = remember(queue) { queue.map { it.queueId } }
+    val rowFocus = remember(queueIds) { queueIds.associateWith { FocusRequester() } }
+    val modalInteractive = LocalModalInteractive.current
+    val pageActive = LocalPageActive.current
+    val listState = rememberLazyListState()
     val next = uiState.nextSong
+
+    LaunchedEffect(queueIds, modalInteractive, pageActive, pendingFocusRemoval) {
+        val pending = pendingFocusRemoval ?: return@LaunchedEffect
+        if (pending.first in queueIds || !modalInteractive || !pageActive || isTouch) return@LaunchedEffect
+        queueIds.indexOf(pending.second).takeIf { it >= 0 }?.let { listState.scrollToItem(it) }
+        withFrameNanos { }
+        val target = pending.second
+        if (target == null) {
+            runCatching { primary.requestFocus() }
+        } else {
+            runCatching { rowFocus[target]?.requestFocus() ?: primary.requestFocus() }
+        }
+        pendingFocusRemoval = null
+    }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.sectionSpacing(isTouch))) {
         GlassPageHeader(
@@ -88,6 +115,7 @@ fun QueueScreen(
             )
         } else {
             LazyColumn(
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight),
                 contentPadding = UiTokens.ListContentPadding,
             ) {
@@ -170,6 +198,7 @@ fun QueueScreen(
                             CapsuleButton(
                                 label = "移除",
                                 onClick = { removing = item },
+                                modifier = Modifier.focusRequester(rowFocus.getValue(item.queueId)),
                                 size = ButtonSize.Compact,
                             )
                         }
@@ -181,16 +210,21 @@ fun QueueScreen(
     removing?.let { song ->
         val current = song.queueId == playback.queueId
         val detail = if (current) next?.let { "下一首是《${it.title}》。" } ?: "队列中没有下一首。" else ""
-        ConfirmDialog(true, "移除歌曲？", "将从队列移除《${song.title}》。$detail", "移除", { removing = null }) {
+        ConfirmDialog(true, "移除歌曲？", "将从队列移除《${song.title}》。$detail", "移除", {
+            if (!isTouch) pendingFocusRemoval = null to song.queueId
+            removing = null
+        }) {
             removing = null
             val index = queue.indexOfFirst { it.queueId == song.queueId }
             if (index >= 0) {
                 if (!isTouch) {
-                    when {
-                        queue.size == 1 -> primary.requestFocus()
-                        index == queue.lastIndex -> focusManager.moveFocus(FocusDirection.Up)
-                        else -> focusManager.moveFocus(FocusDirection.Down)
-                    }
+                    pendingFocusRemoval =
+                        song.queueId to
+                        if (queue.size == 1) {
+                            null
+                        } else {
+                            queue.getOrNull(if (index < queue.lastIndex) index + 1 else index - 1)?.queueId
+                        }
                 }
                 actions.removeFromQueue(song)
             }

@@ -15,6 +15,7 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -72,19 +73,30 @@ internal class IsolatedVocalSeparator internal constructor(
                 onRetired()
             }
         }
+        val deathRecipient = IBinder.DeathRecipient { signalRetired() }
         try {
-            remote.linkToDeath({ signalRetired() }, 0)
+            remote.linkToDeath(deathRecipient, 0)
             Process.killProcess(remotePid)
         } catch (_: RemoteException) {
             signalRetired()
-        }
-        try {
-            context.unbindService(connection)
-        } catch (_: IllegalArgumentException) {
-            // 连接建立与取消竞速时，connect 的取消处理可能已先解绑。
         } finally {
-            if (!workDirectory.deleteRecursively() && workDirectory.exists()) {
-                android.util.Log.w("VocalIpc", "failed to remove work directory")
+            try {
+                context.unbindService(connection)
+            } catch (_: IllegalArgumentException) {
+            } finally {
+                retirementFallback.schedule(
+                    {
+                        if (!retirementSignalled.get()) {
+                            runCatching { remote.unlinkToDeath(deathRecipient, 0) }
+                            signalRetired()
+                        }
+                    },
+                    RETIREMENT_CALLBACK_TIMEOUT_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+                if (!workDirectory.deleteRecursively() && workDirectory.exists()) {
+                    android.util.Log.w("VocalIpc", "failed to remove work directory")
+                }
             }
         }
     }
@@ -128,15 +140,21 @@ internal class IsolatedVocalSeparator internal constructor(
     companion object {
         private val executor =
             ThreadPoolExecutor(
-                1,
+                2,
                 2,
                 30L,
                 TimeUnit.SECONDS,
                 ArrayBlockingQueue(8),
                 { runnable -> Thread(runnable, "vocal-ipc").apply { isDaemon = true } },
                 ThreadPoolExecutor.AbortPolicy(),
-            )
+            ).apply { allowCoreThreadTimeOut(true) }
+        private val retirementFallback =
+            Executors.newSingleThreadScheduledExecutor { task ->
+                Thread(task, "vocal-ipc-retirement").apply { isDaemon = true }
+            }
         private val connectionMutex = Mutex()
+
+        private const val RETIREMENT_CALLBACK_TIMEOUT_MS = 1_000L
 
         suspend fun create(
             context: Context,

@@ -33,6 +33,9 @@ internal class PrefetchPump(
         }
         try {
             pump(request, cancellation, isStopped)
+        } catch (error: CancellationException) {
+            if (!request.ready.isCompleted) request.ready.completeExceptionally(error)
+            throw error
         } catch (error: InterruptedException) {
             if (!request.ready.isCompleted) request.ready.completeExceptionally(CancellationException("prefetch interrupted"))
         } catch (error: Exception) {

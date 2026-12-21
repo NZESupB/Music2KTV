@@ -103,6 +103,7 @@ internal fun TvSongPage(
         var pendingRepeat by remember { mutableStateOf<SongRow?>(null) }
         val adding = state.addingSongs
         var enterLast by remember(query) { mutableStateOf(false) }
+        var restoreResultFocus by remember { mutableStateOf(false) }
         val turn: (Int) -> Unit = { step ->
             focus.pendingResultFocus = true
             enterLast = step < 0
@@ -113,8 +114,11 @@ internal fun TvSongPage(
         rememberFocusOn(
             listOf(focusToken, browse, query, page == null, rows.isEmpty()),
             focus.list,
-            enabled = active && page != null && (!keyboard || focus.pendingResultFocus),
-            onFocused = { focus.pendingResultFocus = false },
+            enabled = active && page != null && pendingRepeat == null && (!keyboard || focus.pendingResultFocus || restoreResultFocus),
+            onFocused = {
+                focus.pendingResultFocus = false
+                restoreResultFocus = false
+            },
         )
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(UiTokens.SpacingTight)) {
             Row(
@@ -259,10 +263,14 @@ internal fun TvSongPage(
                 title = "再点一次？",
                 message = if (position != null) "《${song.title}》已经在第 $position 位。再次点歌会追加到队尾。" else "《${song.title}》的排位已变化，确认追加到队尾？",
                 action = "再点一次",
-                onDismissRequest = { pendingRepeat = null },
+                onDismissRequest = {
+                    restoreResultFocus = true
+                    pendingRepeat = null
+                },
                 destructive = false,
             ) {
                 pendingRepeat = null
+                restoreResultFocus = true
                 actions.enqueue(song, null)
             }
         }

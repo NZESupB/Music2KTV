@@ -93,17 +93,14 @@ internal class PrefetchScheduler(
     ) {
         synchronized(lock) {
             if (!clearActiveOwnerLocked(job)) return
-            if (draining) {
-                finishReady(request)
-                return
-            }
+            finishReady(request)
+            if (draining) return
             val next = pending
             if (next != null && stopAll) {
                 pending = null
                 next.ready.completeExceptionally(CancellationException("prefetch cancelled"))
             } else {
                 launchPendingIfIdleLocked()
-                if (next == null) finishReady(request)
             }
         }
     }

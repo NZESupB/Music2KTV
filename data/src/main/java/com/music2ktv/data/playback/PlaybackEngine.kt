@@ -251,6 +251,7 @@ class PlaybackEngine(
         bufferingMonitor.onSeek()
         mutableState.update { it.copy(downloadBytesPerSec = null) }
         trackLoader.seek(positionMs)
+        host.refreshCurrentPosition(positionMs)
         trackLoader.ensureSeparation()
     }
 

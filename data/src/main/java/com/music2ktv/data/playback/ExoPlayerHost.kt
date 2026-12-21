@@ -50,6 +50,7 @@ internal class ExoPlayerHost(
         } finally {
             inEngineSeek = false
         }
+        instance?.let { refreshPosition(it, it.currentPosition.coerceAtLeast(0)) }
     }
 
     fun release() {
@@ -57,6 +58,10 @@ internal class ExoPlayerHost(
         released = true
         instance?.release()
         instance = null
+    }
+
+    fun refreshCurrentPosition(positionMs: Long) {
+        instance?.let { refreshPosition(it, positionMs.coerceAtLeast(0)) }
     }
 
     private fun syncPlaybackFlags(player: ExoPlayer) {
@@ -69,23 +74,47 @@ internal class ExoPlayerHost(
         if (positionPollingJob?.isActive == true) return
         positionPollingJob =
             scope.launch {
-                while (player.isPlaying) {
-                    val positionMs = player.currentPosition.coerceAtLeast(0)
-                    val vocalStatus = sampleVocal(positionMs)
-                    syncPlaybackFlags(player)
-                    val cached = cachedBytes()
-                    state.update {
-                        it.copy(
-                            cachedBytes = cached,
-                            positionMs = positionMs,
-                            durationMs = player.duration.takeIf { duration -> duration > 0 } ?: it.song?.durationMs ?: 0,
-                            sampledAtNs = System.nanoTime(),
-                            vocalStatus = vocalStatus,
-                        )
-                    }
+                while (shouldPollPosition(player)) {
+                    refreshPosition(player)
                     delay(100)
                 }
             }
+    }
+
+    private fun refreshPosition(
+        player: ExoPlayer,
+        positionMs: Long = player.currentPosition.coerceAtLeast(0),
+    ) {
+        val vocalStatus = sampleVocal(positionMs)
+        val cached = cachedBytes()
+        val duration = player.duration.takeIf { it > 0 } ?: state.value.song?.durationMs ?: 0
+        val buffering = isLoading() || (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady)
+        state.update {
+            it.copy(
+                playing = player.isPlaying,
+                buffering = buffering,
+                downloadBytesPerSec = bufferingMonitor.sample(),
+                cachedBytes = cached,
+                positionMs = positionMs,
+                durationMs = duration,
+                sampledAtNs = System.nanoTime(),
+                vocalStatus = vocalStatus,
+            )
+        }
+    }
+
+    private fun shouldPollPosition(player: ExoPlayer): Boolean =
+        !released &&
+            (player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING) || isLoading())
+
+    private fun updatePositionPolling(player: ExoPlayer) {
+        syncPlaybackFlags(player)
+        if (shouldPollPosition(player)) {
+            startPositionPolling(player)
+        } else {
+            stopPositionPolling()
+            refreshPosition(player)
+        }
     }
 
     private fun stopPositionPolling() {
@@ -134,23 +163,12 @@ internal class ExoPlayerHost(
                 player.addListener(
                     object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
-                            syncPlaybackFlags(player)
+                            updatePositionPolling(player)
                             if (playbackState == Player.STATE_ENDED) onPlaybackEnded()
                         }
 
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
-                            if (isPlaying) {
-                                startPositionPolling(player)
-                            } else {
-                                stopPositionPolling()
-                                state.update {
-                                    it.copy(
-                                        playing = false,
-                                        positionMs = player.currentPosition.coerceAtLeast(0),
-                                        sampledAtNs = System.nanoTime(),
-                                    )
-                                }
-                            }
+                            updatePositionPolling(player)
                         }
 
                         override fun onPlayWhenReadyChanged(
@@ -159,7 +177,7 @@ internal class ExoPlayerHost(
                         ) {
                             onPlayWhenReady(playWhenReady)
                             if (!playWhenReady) bufferingMonitor.onPauseOrStop()
-                            syncPlaybackFlags(player)
+                            updatePositionPolling(player)
                         }
 
                         override fun onPositionDiscontinuity(
@@ -167,7 +185,10 @@ internal class ExoPlayerHost(
                             newPosition: Player.PositionInfo,
                             reason: Int,
                         ) {
-                            if (reason == Player.DISCONTINUITY_REASON_SEEK && !inEngineSeek) onExternalSeek(newPosition.positionMs)
+                            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                                if (!inEngineSeek) onExternalSeek(newPosition.positionMs)
+                                refreshPosition(player, newPosition.positionMs.coerceAtLeast(0))
+                            }
                         }
 
                         override fun onPlayerError(error: PlaybackException) = onError(error)
